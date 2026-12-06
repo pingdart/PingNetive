@@ -1,0 +1,4 @@
+module PingNativeBridge {
+    header "pingnative_engine.h"
+    export *
+}

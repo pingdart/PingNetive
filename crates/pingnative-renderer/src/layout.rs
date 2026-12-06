@@ -50,6 +50,12 @@ pub fn estimate_text_size_for_font(
     {
         return size;
     }
+    #[cfg(target_os = "macos")]
+    if let Some(size) =
+        crate::macos_font::measure_text_ct_with_font(text, font_size, bold, font_family)
+    {
+        return size;
+    }
     let count = text.chars().count();
     let char_count = count.max(1) as f32;
     let factor = if font_family == Some("mono") {

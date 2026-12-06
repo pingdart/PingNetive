@@ -9,14 +9,16 @@
 | Check / Target | Last Observed Result | Notes / Blockers |
 | --- | --- | --- |
 | `cargo fmt --all -- --check` | **Passed** (exit code `0`) | Verified across all workspace crates after final edits. |
-| `cargo clippy --workspace --all-targets -- -D warnings` | **Passed** (exit code `0`) | Zero compiler/clippy warnings across all 6 workspace crates (`lib` + `bin` + `test` targets). |
-| `cargo test --workspace` | **Passed (`56/56` tests)** | `13/13` `pingnative-cli`, `16/16` `pingnative-compiler`, `3/3` `pingnative-css`, `9/9` `pingnative-renderer` (including `decodes_utf16_surrogate_pairs_and_bmp_unicode_chars`), `2/2` `pingnative-router`, `13/13` `pingnative-runtime`. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **Passed** (exit code `0`) | Zero compiler/clippy/ObjC (`-Wall -Wextra -Werror`) warnings across all 6 workspace crates (`lib` + `bin` + `test` targets). |
+| `cargo test --workspace` (macOS `arm64`) | **Passed (`59/59` active tests + `1` live TLS check)** | `15/15` `pingnative-cli`, `16/16` `pingnative-compiler`, `3/3` `pingnative-css`, `9/9` `pingnative-renderer` (including `macos_preview_bridge_handles_hidpi_resize_click_and_unicode_input`), `2/2` `pingnative-router`, `14/14` `pingnative-runtime` (plus `macos_live_https_urlsession_post` live `NSURLSession` `POST https://httpbin.org/post` passed via `--ignored`). |
 | `pnpm --filter @pingnative/core build` & `test` | **Passed (`5/5` Node ESM tests, `0` TS errors)** | Verified `defineConfig`, `os`, `stor`, `filesystem`, `native.secureStorage` fail-closed behavior, and bridge checks. |
 | `pnpm --filter my-app exec tsc --noEmit` & `build` | **Passed** (`0` errors, Next.js 16.5.0) | Verified `/`, `/dashboard`, `/customers`, `/customers/[id]`, `/login`, `/api/health`, `/api/auth/login`, `/api/customers`. |
-| Android Multi-ABI Debug + Release Build (`--aab` / `--release --aab`) | **Passed (`arm64-v8a`, `x86_64`, `armeabi-v7a`)** | Built debug (`app-debug.apk`: `10,146,849` bytes) and release (`app-release-unsigned.apk`: `5,156,919` bytes; `app-release.aab`: `5,071,201` bytes). External `PINGNATIVE_ANDROID_KEYSTORE*` env-var signing supported; release signing awaits external keystore credentials. |
-| Android Instrumentation Tests & Cold Launch (`emulator-5554`, `x86_64`) | **Passed (`3/3` in `5.44s`, `358ms`–`518ms` cold launch)** | Lightweight native `android.app.Activity` + async off-UI-thread engine/font/`.so` init eliminated splash-screen freezes and startup ANR/frame-skips; `am instrument -w` passed `3/3` in `5.44s` (`liveTeluguAndEmojiImeCompositionDeletesWholeGraphemeClusters`, `androidKeystoreSealsPipeContainingTokensAndCleanUiRedactsToken`, `liveHttpsPostSucceedsAndInvalidHostReturnsStructuredError`). |
-| Windows Desktop (`build desktop` & `dev desktop`) | **Passed (`1,594,368` byte EXE + `56/56` tests)** | `build desktop` now emits a standalone GUI binary (`examples/my-app/.pingnative/desktop/pingnative.exe`, `1,594,368` bytes) with bundled `public/` assets and fonts. Fixed `WM_CHAR` UTF-16 surrogate pair decoding (emoji input) and wired `set_storage_dir` + `set_device_info` in `win32_preview::run_window`. Both `pingnative.exe` (`STANDALONE_EXE_EXIT=0`) and `dev desktop` (`DEV_DESKTOP_EXIT=0`) opened native Win32 windows, painted cleanly (`WM_PAINT`), and exited cleanly in smoke tests; interactive mouse/IME QA & installer packaging (MSI/MSIX) remain manual. |
-| iOS (`dev ios` / Xcode) & Physical Mobile Hardware | **Blocked on Windows Host / Pending Hardware** | Structured JSON arg parsing & bounded (`depth < 32`) async drain wired in Swift; compilation & Simulator/device execution require macOS + Xcode, and physical ARM64/ARMv7 device verification requires attached phones. |
+| Android Multi-ABI Debug + Release Build (`--aab` / `--release --aab`) | **Passed (`arm64-v8a`, `x86_64`, `armeabi-v7a`)** | Preceding Android report (`4068f3a` / `36ce7e5`): debug (`app-debug.apk`: `10,146,849` bytes), release (`app-release-unsigned.apk`: `5,156,919` bytes; `app-release.aab`: `5,071,201` bytes). External `PINGNATIVE_ANDROID_KEYSTORE*` env-var signing supported; release signing awaits external keystore credentials. |
+| Android Instrumentation Tests & Cold Launch (`emulator-5554`, `x86_64`) | **Passed (`3/3` in `5.44s`, `358ms`–`518ms` cold launch)** | Preceding Android report (`36ce7e5`): `am instrument -w` passed `3/3` (`liveTeluguAndEmojiImeCompositionDeletesWholeGraphemeClusters`, `androidKeystoreSealsPipeContainingTokensAndCleanUiRedactsToken`, `liveHttpsPostSucceedsAndInvalidHostReturnsStructuredError`). |
+| Windows Desktop (`build desktop` / `build windows` & `dev desktop`) | **Passed (`1,594,368` byte EXE + `56/56` Windows tests)** | Preceding Windows report (`4068f3a`): standalone Win32 EXE (`pingnative.exe`), DPAPI `secureStorage`, WinHTTP TLS, `WM_CHAR` UTF-16 surrogates, and `WM_PAINT` smoke runs verified on Windows. Interactive mouse/IME walkthrough, MSI/MSIX installer, and UIA accessibility remain pending. |
+| macOS Native (`build macos --release --arch universal --dmg` & `dev macos`) | **Passed (`1,406,288` B `arm64` / `2,880,848` B universal `.app` + `2,061,697` B `.dmg`)** | Verified standalone offline launch (`env -i HOME=... PATH=/usr/bin:/bin`, `STANDALONE_MACOS_EXIT=0`), `dev macos` & `dev desktop` auto-detected AppKit window smoke runs (`DEV_MACOS_EXIT=0`, `DEV_DESKTOP_AUTO=0`), `AppIcon.icns`, `Info.plist`, custom `Magettas` OTF font registration, Apple Keychain isolation, `NSURLSession` TLS POST, and `macos_crm_keychain_emoji_scroll_resize_and_restart_e2e`. Developer ID signing (`--sign`) and notarization (`--notarize`) await external Apple Developer credentials. |
+| iOS Xcode Compilation & Simulator Execution (`iPhone Duo`, iOS `27.1`) | **Passed (`5/5` XCTests in `1.241s` + Simulator & Device builds)** | Compiled Rust AOT staticlibs for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-apple-ios`; generated `PingNative.xcodeproj` + `UIScene` lifecycle (`PingNativeSceneDelegate`) + Simulator Keychain entitlements (`PingNative.entitlements`); verified `Release` `iphonesimulator` (`3,264,368` B) & `iphoneos` (`1,571,144` B) builds; installed & launched on `iPhone Duo` (`dev.pingnative.myapp`, PID `15602`); `xcodebuild test` passed `5/5` (`PingNativeIosTests`). Physical iPhone execution and `.ipa` export await attached device & `PINGNATIVE_IOS_TEAM_ID`. |
+| Linux Native Host (`dev linux` / `build linux`) | **Pending** | CLI emits explicit diagnostic; Wayland/X11 host & Secret Service bindings remain planned. |
 
 ---
 
@@ -38,12 +40,46 @@
 
 ---
 
-## Phase 4 Stabilization & Hardening Ledger (`PN-401` – `PN-420`)
-- [x] `PN-401`: UAX #29-aligned grapheme cluster cursor/deletion boundaries in Rust `pingnative-renderer` (`Backspace`, `Delete`, `ArrowLeft`, `ArrowRight`) + Android `BaseInputConnection` (`setComposingText`/`finishComposingText`/`commitText`/`BreakIterator`) verified by Rust unit tests & `PingNativeInstrumentedTest`.
-- [x] `PN-402`: Redact raw `pn_tok_*` session tokens from `/login` UI & `PingNativeNativeFeatures.kt` logs (`argLen` only); stop plaintext `stor` token duplication when `secureStorage` is active; add explicit TLS `"Verify HTTPS Session"` button & test live HTTPS `POST` on `emulator-5554`.
-- [x] `PN-403`: Structured JSON arg payloads (`{"key": ..., "value": ..., "args": [...]}`) replace compiler/runtime `"|"` splitting across `parser.rs`, `native.rs`, Kotlin, and Swift (`json_kv_preserves_pipes_and_unicode_across_fs_and_secure_storage` + Android KeyStore instrumentation pass).
-- [x] `PN-404`: Async lifecycle hardening — single-completion guarantee (`in_flight.remove`), `cancel_all_async()` teardown cancellation, `sweep_expired_async()` deadline timeouts (`TIMEOUT: ...`), and bounded (`<= 32`) iterative async drain loops on Android (`PingNativeSurfaceView.kt`) & iOS (`PingNativeView.swift`).
-- [x] `PN-405`: External env-var Android release signing config (`PINGNATIVE_ANDROID_KEYSTORE*` in `build.gradle.kts` template + CLI generator) & verified `--release --aab` build (`app-release-unsigned.apk` + `app-release.aab`, zero secrets in Git).
-- [x] `PN-406`–`PN-408`: Android `androidTest` instrumentation suite (`PingNativeInstrumentedTest.kt`) + documentation & audit sync across `TASKS.md` and `docs/*.md`.
-- [ ] `PN-409`–`PN-412` (**Remaining / External Host Hardware**): iOS Xcode/Simulator build & XCTest suite (`macOS` required); physical `arm64-v8a`/`armeabi-v7a` Android & iOS hardware QA; Google Play Upload Keystore signed AAB smoke install.
-- [ ] `PN-413`–`PN-420` (**Phase 5 Feature & Platform Roadmap**): Hardware SDK async capture (`camera`, `bluetoothLE`, `geolocation`, `microphone`, Android `BiometricPrompt`), standalone Windows `.exe` / macOS / Linux desktop packaging, nested scroll containers & Skia GPU evaluation, accessibility trees (`AccessibilityNodeProvider` / `UIAccessibility` / `UIA`), and optional build-time `tsc` AST verification.
+## macOS Standalone & AppKit Acceptance Checklist (`14 / 15` Verified; Signing/Notarization External)
+- [x] Standalone `.app` bundle & `.dmg` installer generation (`PingNative.app` with `Info.plist`, `AppIcon.icns`, `public/`, `fonts/`, `arm64`, `x86_64`, and universal `lipo` executable + `PingNative.dmg`)
+- [x] Application launches offline without Node.js, Cargo, or dev server (`env -i HOME=... PATH=/usr/bin:/bin` smoke launch exited `0`)
+- [x] Native AppKit `NSWindow` + `NSView` CoreGraphics/CoreText rendering & custom fonts (`Magettas DEMO` registered via `CTFontManagerRegisterFontsForURL`, CoreText `CTLine` text measurement)
+- [x] Retina/HiDPI display scale & window resizing (`backingScaleFactor` + `viewDidChangeBackingProperties` + `windowDidResize:`)
+- [x] Counter and reactive state updates work (`Counter: 0 -> 1`, dynamic route switching across `/`, `/dashboard`, `/customers`, `/login`)
+- [x] Native keyboard & `NSTextInputClient` IME input work (Telugu `"హైదరాబాద్"` + emoji `"🚀👨‍👩‍👧👍🏽🇮🇳"` + grapheme-cluster `Backspace` verified via `macos_crm_keychain_emoji_scroll_resize_and_restart_e2e`)
+- [x] Scrolling and clipping work (`scrollWheel:` + `CGContextClipToRect` + `overflow-hidden`)
+- [x] Local PNG and SVG rendering work (`NSImage` bundle/asset resolution + `CGPath` SVG primitives)
+- [x] Dynamic routing and back navigation work (`/customers` -> `/customers/cust_01` -> `Back`)
+- [x] Persistent storage survives app restart (`~/Library/Application Support/PingNative/<pkg>` + `Stor` verified across engine recreation)
+- [x] Apple Keychain encryption and decryption work (`Security.framework` `kSecClassGenericPassword` scoped per app vault, zero plaintext vault files, verified by `macos_keychain_secure_storage_seals_isolates_and_clears` & CRM E2E)
+- [x] Sandboxed `std::fs` filesystem & traversal/symlink defense work (`14/14` runtime tests)
+- [x] Live HTTPS TLS networking works (`NSURLSession` `POST https://httpbin.org/post` verified by `macos_live_https_urlsession_post`)
+- [x] Clean shutdown and native resource cleanup (`windowWillClose:` invalidates timers, frees `MacWindowState`, terminates `NSApp`)
+- [ ] Developer ID code signing (`--sign`) & Apple notarization (`--notarize`) verified on distribution artifacts (requires external Developer ID certificate & notary credentials)
+
+---
+
+## iOS Xcode & Simulator Acceptance Checklist (`12 / 14` Verified on `iPhone Duo`; Physical iPhone & Signed IPA Pending)
+- [x] Rust AOT static libraries compile for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-apple-ios` (merged into fat simulator `.a`)
+- [x] Xcode project (`PingNative.xcodeproj`) builds cleanly for both `iphonesimulator` and `iphoneos` (`CODE_SIGNING_ALLOWED=NO` when unsigned) in Debug and Release
+- [x] `PingNative.app` installs and launches on iOS Simulator (`iPhone Duo`, `F8E16FF0-4849-4410-8771-B6EE1D61AC2D`, `UIScene` lifecycle, PID `15602`, rendered Home screen verified)
+- [x] AOT C ABI lifecycle & state updates (`testAotEngineLifecycleAndDrawCommands`: `Counter: 0 -> 1`, `pingnative_engine_destroy`)
+- [x] UIKit & CoreGraphics rendering (`testPingNativeViewRendersTeluguEmojiImeRoutingImagesAndSvg` via `UIGraphicsImageRenderer`)
+- [x] Telugu & emoji IME input and grapheme deletion (`insertText("హైదరాబాద్ 🚀🇮🇳")` + `deleteBackward()`)
+- [x] Local PNG & SVG rendering (`pingnative-badge.png` + `<svg>` in `PingNativeView`)
+- [x] Dynamic routing and back navigation (`/customers` -> `/customers/cust_01` -> `Back`)
+- [x] Apple Keychain `secureStorage` seals, unseals, and removes pipe-containing Unicode tokens (`testKeychainSecureStorageSealsUnsealsAndRemoves` with `PingNative.entitlements`)
+- [x] Offline/invalid-host fetch returns structured error (`testAsyncFetchInvalidHostAndSafeArea` verified `NSURLErrorDomain -1004` propagation)
+- [x] Live HTTPS TLS `POST` works (`testLiveHttpsUrlSessionPost` verified `POST https://httpbin.org/post` on Simulator)
+- [x] Safe area & system bar updates (`safeAreaTop`, `safeAreaBottom`, `preferredStatusBarStyle`)
+- [ ] Physical iPhone `arm64` execution & on-device biometrics/camera/torch QA (requires attached physical iPhone + Apple Developer signing team)
+- [ ] Signed `.ipa` archive/export (`build ios --release --ipa` requires `PINGNATIVE_IOS_TEAM_ID` & provisioning profile)
+
+---
+
+## Phase 4–5 Stabilization & Platform Ledger (`PN-401` – `PN-420`)
+- [x] `PN-401`–`PN-408`: UAX #29 grapheme boundaries, token redaction, structured JSON native args, async lifecycle hardening, Android release signing & instrumentation, initial Windows standalone EXE.
+- [x] `PN-409`: iOS Xcode project generation (`PingNative.xcodeproj` + `UIScene` + Simulator Keychain entitlements), `arm64`/`arm64-sim`/`x86_64-sim` AOT staticlibs, `iPhone Duo` Simulator launch, and `5/5` `PingNativeTests` XCTest verification.
+- [x] `PN-410`: macOS native AppKit/CoreGraphics/CoreText host (`NSTextInputClient`, `NSAccessibility`), Apple Keychain/URLSession/NSPasteboard/NSAlert/IOKit/NWPathMonitor/NSOpenPanel/UserNotifications adapters, unified CLI (`dev/build macos|windows|linux|desktop`), and `.app` / universal / `.dmg` packaging.
+- [ ] `PN-411`–`PN-412` (**External Hardware / Signing Credentials**): Physical iPhone `arm64` & physical ARM64 Android QA; Developer ID macOS notarized DMG, Apple `PINGNATIVE_IOS_TEAM_ID` signed IPA, and Google Play keystore-signed AAB upload smoke tests.
+- [ ] `PN-413`–`PN-420` (**Phase 5 Feature & Platform Roadmap**): Linux native host (`Wayland`/`X11` + Secret Service), Windows MSI/MSIX installer & interactive UIA QA, hardware SDK async capture (`camera`, `bluetoothLE`, `geolocation`, `microphone`), nested scroll containers & Skia GPU evaluation, and optional build-time `tsc` AST verification.

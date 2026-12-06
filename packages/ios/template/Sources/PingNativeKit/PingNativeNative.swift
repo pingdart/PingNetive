@@ -149,7 +149,7 @@ public enum PingNativeNative {
                 let m = (obj["method"] as? String ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines)
                 httpMethod = m.isEmpty ? "GET" : m.uppercased()
                 bodyStr = obj["body"] as? String ?? ""
-                if urlStr.isEmpty(), let argsArr = obj["args"] as? [Any], !argsArr.isEmpty {
+                if urlStr.isEmpty, let argsArr = obj["args"] as? [Any], !argsArr.isEmpty {
                     let s0 = "\(argsArr[0])".trimmingCharacters(in: .whitespacesAndNewlines)
                     if argsArr.count == 1 {
                         urlStr = s0
@@ -205,6 +205,8 @@ public enum PingNativeNative {
                 }
                 onResult(true, text, nil)
             }.resume()
+        case "filesystem":
+            handleFilesystem(method: method, arg: arg, onResult: onResult)
         case "secureStorage", "keychain":
             #if canImport(Security)
             handleKeychain(method: method, arg: arg, onResult: onResult)
@@ -246,10 +248,11 @@ public enum PingNativeNative {
             }
             #endif
         case "badge":
-            if method == "clear" {
-                UIApplication.shared.applicationIconBadgeNumber = 0
-            } else if let n = Int(arg) {
-                UIApplication.shared.applicationIconBadgeNumber = n
+            let count = method == "clear" ? 0 : (Int(arg) ?? 0)
+            if #available(iOS 16.0, *) {
+                UNUserNotificationCenter.current().setBadgeCount(count)
+            } else {
+                UIApplication.shared.applicationIconBadgeNumber = count
             }
         case "dialog", "toast":
             if let vc = view.window?.rootViewController {
@@ -276,6 +279,84 @@ public enum PingNativeNative {
             }
         default:
             break
+        }
+    }
+
+    private static func handleFilesystem(
+        method: String,
+        arg: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            onResult(false, "", "UNAVAILABLE: App support directory unavailable")
+            return
+        }
+        let filesRoot = appSupport.appendingPathComponent("PingNative/files", isDirectory: true).standardizedFileURL
+        try? FileManager.default.createDirectory(at: filesRoot, withIntermediateDirectories: true)
+
+        func safeResolve(_ relPath: String) -> URL? {
+            let trimmed = relPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("/") || trimmed.contains("..") {
+                return nil
+            }
+            let target = filesRoot.appendingPathComponent(trimmed).standardizedFileURL
+            guard target.path == filesRoot.path || target.path.hasPrefix(filesRoot.path + "/") else {
+                return nil
+            }
+            return target
+        }
+
+        switch method {
+        case "writeFile":
+            let (rel, content) = parseKeyAndValue(arg)
+            guard let target = safeResolve(rel) else {
+                onResult(false, "false", "INVALID_ARGUMENT: Path must stay inside app files directory")
+                return
+            }
+            do {
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try content.write(to: target, atomically: true, encoding: .utf8)
+                onResult(true, "true", nil)
+            } catch {
+                onResult(false, "false", "HARDWARE_ERROR: \(error.localizedDescription)")
+            }
+        case "readFile":
+            guard let target = safeResolve(arg) else {
+                onResult(false, "", "INVALID_ARGUMENT: Path must stay inside app files directory")
+                return
+            }
+            do {
+                let text = try String(contentsOf: target, encoding: .utf8)
+                onResult(true, text, nil)
+            } catch {
+                onResult(false, "", "HARDWARE_ERROR: \(error.localizedDescription)")
+            }
+        case "deleteFile":
+            guard let target = safeResolve(arg) else {
+                onResult(false, "false", "INVALID_ARGUMENT: Path must stay inside app files directory")
+                return
+            }
+            do {
+                if FileManager.default.fileExists(atPath: target.path) {
+                    try FileManager.default.removeItem(at: target)
+                }
+                onResult(true, "true", nil)
+            } catch {
+                onResult(false, "false", "HARDWARE_ERROR: \(error.localizedDescription)")
+            }
+        case "exists":
+            let exists = safeResolve(arg).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+            onResult(true, exists ? "true" : "false", nil)
+        case "listDir":
+            let target = arg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? filesRoot : safeResolve(arg)
+            guard let dirUrl = target else {
+                onResult(false, "", "INVALID_ARGUMENT: Path must stay inside app files directory")
+                return
+            }
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: dirUrl.path))?.sorted() ?? []
+            onResult(true, names.joined(separator: ", "), nil)
+        default:
+            onResult(false, "", "UNSUPPORTED: Unknown filesystem.\(method)")
         }
     }
 

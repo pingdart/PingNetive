@@ -7,7 +7,7 @@ import { compileToNativeCrate } from "@pingnative/compiler";
 import { syncIosHostTemplate } from "@pingnative/ios";
 import { scanAppRoutes } from "@pingnative/router";
 
-const [, , command = "help", target = "web"] = process.argv;
+const [, , command = "help", target = "web", ...restArgs] = process.argv;
 const cwd = process.cwd();
 
 function setTerminalTitle(label: string) {
@@ -96,9 +96,9 @@ if (command === "dev") {
   if (target === "web") {
     setTerminalTitle(`${appName} • Web`);
     exec("npx", ["next", "dev"]);
-  } else if (target === "desktop") {
-    setTerminalTitle(`${appName} • Desktop`);
-    exec("cargo", ["run", "-p", "pingnative-cli", "--", "dev", "desktop", "--app", cwd]);
+  } else if (target === "desktop" || target === "macos" || target === "windows" || target === "linux") {
+    setTerminalTitle(`${appName} • ${target === "desktop" ? "Desktop" : target}`);
+    exec("cargo", ["run", "-p", "pingnative-cli", "--", "dev", target, "--app", cwd, ...restArgs]);
   } else if (target === "android") {
     setTerminalTitle(`${appName} • Android`);
     compileToNativeCrate({ appDir: cwd });
@@ -127,15 +127,15 @@ if (command === "build") {
     setTerminalTitle(`${appName} • Build (iOS)`);
     syncIosHostTemplate(cwd);
     exec("cargo", ["run", "-p", "pingnative-cli", "--", "build", "ios", "--app", cwd]);
-  } else if (target === "desktop") {
-    setTerminalTitle(`${appName} • Build (Desktop)`);
-    exec("cargo", ["run", "-p", "pingnative-cli", "--", "build", "desktop", "--app", cwd]);
+  } else if (target === "desktop" || target === "macos" || target === "windows" || target === "linux") {
+    setTerminalTitle(`${appName} • Build (${target})`);
+    exec("cargo", ["run", "-p", "pingnative-cli", "--", "build", target, "--app", cwd, ...restArgs]);
   }
 }
 
 console.log(`PingNative CLI
 Usage:
   pingnative init
-  pingnative dev <web|desktop|android|ios>
-  pingnative build <web|desktop|android|ios>
+  pingnative dev <web|desktop|macos|windows|linux|android|ios>
+  pingnative build <web|desktop|macos|windows|linux|android|ios>
   pingnative routes`);

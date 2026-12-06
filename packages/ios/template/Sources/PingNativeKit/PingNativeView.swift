@@ -129,6 +129,9 @@ public final class PingNativeView: UIView, UIKeyInput {
                 tele.networkType,
                 tele.clipboardText
             )
+            if let handle = engineHandle {
+                flushNativeCalls(handle)
+            }
         } else {
             pingnative_engine_resize(engineHandle, w, h)
         }
@@ -234,20 +237,14 @@ public final class PingNativeView: UIView, UIKeyInput {
         guard let handle = engineHandle else { return }
         if text == "\n" {
             if pingnative_engine_key_down(handle, "Enter") {
+                flushNativeCalls(handle)
                 syncSystemBarFromEngine()
                 setNeedsDisplay()
             }
             return
         }
         if pingnative_engine_text_input(handle, text) {
-            setNeedsDisplay()
-        }
-    }
-
-    public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, let handle = engineHandle else { return }
-        let dy = Float(touch.previousLocation(in: self).y - touch.location(in: self).y)
-        if abs(dy) > 0.5 && pingnative_engine_scroll_by(handle, dy) {
+            flushNativeCalls(handle)
             setNeedsDisplay()
         }
     }
@@ -255,6 +252,7 @@ public final class PingNativeView: UIView, UIKeyInput {
     public func deleteBackward() {
         guard let handle = engineHandle else { return }
         if pingnative_engine_key_down(handle, "Backspace") {
+            flushNativeCalls(handle)
             setNeedsDisplay()
         }
     }
@@ -418,13 +416,20 @@ public final class PingNativeView: UIView, UIKeyInput {
         if !src.hasPrefix("http://") && !src.hasPrefix("https://") {
             let trimmed = src.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let ns = trimmed as NSString
+            let dirPart = ns.deletingLastPathComponent
             let name = (ns.lastPathComponent as NSString).deletingPathExtension
             let ext = ns.pathExtension
-            if let url = Bundle.main.url(forResource: name, withExtension: ext.isEmpty ? nil : ext),
-               let data = try? Data(contentsOf: url),
-               let img = UIImage(data: data) {
-                imageCache.setObject(img, forKey: src as NSString)
-                return img
+            let extOpt: String? = ext.isEmpty ? nil : ext
+            let subdirs: [String?] = dirPart.isEmpty
+                ? ["public", nil]
+                : ["public/\(dirPart)", dirPart, "public", nil]
+            for sub in subdirs {
+                if let url = Bundle.main.url(forResource: name, withExtension: extOpt, subdirectory: sub),
+                   let data = try? Data(contentsOf: url),
+                   let img = UIImage(data: data) {
+                    imageCache.setObject(img, forKey: src as NSString)
+                    return img
+                }
             }
             return nil
         }
@@ -505,6 +510,35 @@ public final class PingNativeView: UIView, UIKeyInput {
                 ctx.restoreGState()
             }
         }
+    }
+
+    public func engineCommandSnapshotForTesting() -> [(kind: CCommandKind, text: String, x: Float, y: Float, w: Float, h: Float)] {
+        guard let handle = engineHandle else { return [] }
+        let count = pingnative_engine_command_count(handle)
+        var out: [(CCommandKind, String, Float, Float, Float, Float)] = []
+        for idx in 0..<count {
+            guard let ptr = pingnative_engine_command_at(handle, idx) else { continue }
+            let cmd = ptr.pointee
+            let txt = cmd.text.map { String(cString: $0) } ?? ""
+            let bx = cmd.box_width > 0 ? cmd.box_x : cmd.x
+            let by = cmd.box_height > 0 ? cmd.box_y : cmd.y
+            let bw = cmd.box_width > 0 ? cmd.box_width : cmd.width
+            let bh = cmd.box_height > 0 ? cmd.box_height : cmd.height
+            out.append((cmd.kind, txt, bx, by, bw, bh))
+        }
+        return out
+    }
+
+    @discardableResult
+    public func dispatchTapForTesting(x: Float, y: Float) -> Bool {
+        guard let handle = engineHandle else { return false }
+        let changed = pingnative_engine_touch_down(handle, x, y)
+        flushNativeCalls(handle)
+        syncSystemBarFromEngine()
+        if changed {
+            setNeedsDisplay()
+        }
+        return changed
     }
 
     deinit {

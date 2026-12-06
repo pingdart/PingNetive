@@ -1,5 +1,5 @@
 //! Universal `native` device API runtime, honest capability reporting,
-//! async request/callback queue, and Win32 bindings.
+//! async request/callback queue, and Win32/macOS bindings.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -464,12 +464,28 @@ impl NativeRuntime {
                         return StateValue::Text(txt);
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    if let Some(txt) = macos::clipboard_read() {
+                        return StateValue::Text(txt);
+                    }
+                }
                 StateValue::Text(self.clipboard_text.clone())
             }
             ("battery", "getInfo") => {
                 #[cfg(target_os = "windows")]
                 if os.target == CompileTarget::Windows {
                     if let Some((pct, charging)) = win32::battery_status() {
+                        return StateValue::Text(format!(
+                            "{}% ({})",
+                            (pct * 100.0).round() as i64,
+                            if charging { "charging" } else { "battery" }
+                        ));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    if let Some((pct, charging)) = macos::battery_status() {
                         return StateValue::Text(format!(
                             "{}% ({})",
                             (pct * 100.0).round() as i64,
@@ -491,11 +507,22 @@ impl NativeRuntime {
                 "{} {} ({})",
                 os.device_manufacturer, os.device_model, os.os_version
             )),
-            ("network", "getStatus") => StateValue::Text(if self.network_connected {
-                format!("connected ({})", self.network_type)
-            } else {
-                "offline".into()
-            }),
+            ("network", "getStatus") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    let (connected, kind) = macos::network_status();
+                    return StateValue::Text(if connected {
+                        format!("connected ({kind})")
+                    } else {
+                        "offline".into()
+                    });
+                }
+                StateValue::Text(if self.network_connected {
+                    format!("connected ({})", self.network_type)
+                } else {
+                    "offline".into()
+                })
+            }
             ("filesystem", "exists") => StateValue::Bool(self.fs_exists(arg)),
             ("filesystem", "readFile") => match self.fs_read(arg) {
                 Ok(text) => StateValue::Text(text),
@@ -600,6 +627,10 @@ impl NativeRuntime {
                 if os.target == CompileTarget::Windows {
                     let _ = win32::clipboard_write(arg);
                 }
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    let _ = macos::clipboard_write(arg);
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(true)
             }
@@ -610,6 +641,12 @@ impl NativeRuntime {
                         self.clipboard_text = txt;
                     }
                 }
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    if let Some(txt) = macos::clipboard_read() {
+                        self.clipboard_text = txt;
+                    }
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Text(self.clipboard_text.clone())
             }
@@ -617,6 +654,13 @@ impl NativeRuntime {
                 #[cfg(target_os = "windows")]
                 if os.target == CompileTarget::Windows {
                     if let Some((pct, charging)) = win32::battery_status() {
+                        self.battery_level = pct;
+                        self.battery_charging = charging;
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    if let Some((pct, charging)) = macos::battery_status() {
                         self.battery_level = pct;
                         self.battery_charging = charging;
                     }
@@ -636,11 +680,19 @@ impl NativeRuntime {
                 "{} {} ({})",
                 os.device_manufacturer, os.device_model, os.os_version
             )),
-            ("network", "getStatus") => StateValue::Text(if self.network_connected {
-                format!("connected ({})", self.network_type)
-            } else {
-                "offline".into()
-            }),
+            ("network", "getStatus") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    let (connected, kind) = macos::network_status();
+                    self.network_connected = connected;
+                    self.network_type = kind;
+                }
+                StateValue::Text(if self.network_connected {
+                    format!("connected ({})", self.network_type)
+                } else {
+                    "offline".into()
+                })
+            }
             ("haptics", "impact" | "notification" | "selectionChanged")
             | ("vibration", "vibrate" | "pattern" | "cancel") => {
                 self.enqueue(module, method, arg, None);
@@ -708,8 +760,44 @@ impl NativeRuntime {
                 if os.target == CompileTarget::Windows && !arg.is_empty() {
                     win32::alert("PingNative", arg);
                 }
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS && !arg.is_empty() {
+                    macos::alert("PingNative", arg);
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(true)
+            }
+            ("filePicker", "pickFile" | "pickSaveFile") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    if let Some(picked) = macos::pick_file(method == "pickSaveFile") {
+                        self.last_result = picked.clone();
+                        return StateValue::Text(picked);
+                    }
+                    return StateValue::Null;
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("notifications" | "localNotifications", "schedule" | "register") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    let (title, body) = parse_kv_args(arg);
+                    let title = if title.is_empty() {
+                        "PingNative".to_string()
+                    } else {
+                        title
+                    };
+                    match macos::notify(&title, &body) {
+                        Ok(()) => return StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            return StateValue::Bool(false);
+                        }
+                    }
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
             }
             ("secureStorage" | "keystore" | "keychain", "set") => {
                 let (key, val) = parse_kv_args(arg);
@@ -900,6 +988,7 @@ impl NativeRuntime {
         Err("UNAVAILABLE: Encrypted secure storage directory is not initialized (refusing plaintext fallback)".into())
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn secure_entry_path(&self, key: &str) -> Result<PathBuf, String> {
         let dir = self.resolve_secure_dir()?;
         let trimmed = key.trim();
@@ -914,10 +1003,30 @@ impl NativeRuntime {
         Ok(dir.join(format!("{hex_name}.dpapi")))
     }
 
+    #[cfg(target_os = "macos")]
+    fn macos_keychain_service(&self) -> Result<String, String> {
+        let dir = self.resolve_secure_dir()?;
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in dir.to_string_lossy().as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Ok(format!("dev.pingnative.vault.{hash:016x}"))
+    }
+
     pub fn secure_set(&self, key: &str, value: &str) -> Result<(), String> {
-        let path = self.secure_entry_path(key)?;
+        #[cfg(target_os = "macos")]
+        {
+            let service = self.macos_keychain_service()?;
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return Err("INVALID_ARGUMENT: Secure storage key must not be empty".into());
+            }
+            macos::keychain_set(&service, trimmed, value.as_bytes())
+        }
         #[cfg(target_os = "windows")]
         {
+            let path = self.secure_entry_path(key)?;
             let cipher = win32::dpapi_protect(value.as_bytes())?;
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
@@ -928,20 +1037,35 @@ impl NativeRuntime {
                 .map_err(|e| format!("HARDWARE_ERROR: Failed writing encrypted secret: {e}"))?;
             Ok(())
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            let _ = (path, value);
+            let _ = self.secure_entry_path(key)?;
+            let _ = value;
             Err("UNSUPPORTED: Direct Rust secure_set uses Android Keystore or Apple Keychain on mobile".into())
         }
     }
 
     pub fn secure_get(&self, key: &str) -> Result<Option<String>, String> {
-        let path = self.secure_entry_path(key)?;
-        if !path.exists() {
-            return Ok(None);
+        #[cfg(target_os = "macos")]
+        {
+            let service = self.macos_keychain_service()?;
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return Err("INVALID_ARGUMENT: Secure storage key must not be empty".into());
+            }
+            let Some(plain) = macos::keychain_get(&service, trimmed)? else {
+                return Ok(None);
+            };
+            let text = String::from_utf8(plain)
+                .map_err(|_| "HARDWARE_ERROR: Decrypted secret is not valid UTF-8".to_string())?;
+            Ok(Some(text))
         }
         #[cfg(target_os = "windows")]
         {
+            let path = self.secure_entry_path(key)?;
+            if !path.exists() {
+                return Ok(None);
+            }
             let cipher = std::fs::read(&path)
                 .map_err(|e| format!("HARDWARE_ERROR: Failed reading encrypted secret: {e}"))?;
             let plain = win32::dpapi_unprotect(&cipher)?;
@@ -949,34 +1073,64 @@ impl NativeRuntime {
                 .map_err(|_| "HARDWARE_ERROR: Decrypted secret is not valid UTF-8".to_string())?;
             Ok(Some(text))
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
+            let path = self.secure_entry_path(key)?;
+            if !path.exists() {
+                return Ok(None);
+            }
             Err("UNSUPPORTED: Direct Rust secure_get uses Android Keystore or Apple Keychain on mobile".into())
         }
     }
 
     pub fn secure_has(&self, key: &str) -> bool {
-        self.secure_entry_path(key)
-            .map(|p| p.exists())
-            .unwrap_or(false)
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(service) = self.macos_keychain_service() else {
+                return false;
+            };
+            macos::keychain_has(&service, key.trim())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.secure_entry_path(key)
+                .map(|p| p.exists())
+                .unwrap_or(false)
+        }
     }
 
     pub fn secure_remove(&self, key: &str) -> Result<(), String> {
-        let path = self.secure_entry_path(key)?;
-        if path.exists() {
-            std::fs::remove_file(&path)
-                .map_err(|e| format!("HARDWARE_ERROR: Failed removing secure entry: {e}"))?;
+        #[cfg(target_os = "macos")]
+        {
+            let service = self.macos_keychain_service()?;
+            macos::keychain_remove(&service, key.trim())
         }
-        Ok(())
+        #[cfg(not(target_os = "macos"))]
+        {
+            let path = self.secure_entry_path(key)?;
+            if path.exists() {
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("HARDWARE_ERROR: Failed removing secure entry: {e}"))?;
+            }
+            Ok(())
+        }
     }
 
     pub fn secure_clear(&self) -> Result<(), String> {
-        let dir = self.resolve_secure_dir()?;
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)
-                .map_err(|e| format!("HARDWARE_ERROR: Failed clearing secure storage: {e}"))?;
+        #[cfg(target_os = "macos")]
+        {
+            let service = self.macos_keychain_service()?;
+            macos::keychain_clear(&service)
         }
-        Ok(())
+        #[cfg(not(target_os = "macos"))]
+        {
+            let dir = self.resolve_secure_dir()?;
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|e| format!("HARDWARE_ERROR: Failed clearing secure storage: {e}"))?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1119,8 +1273,30 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "speechRecognition"
                 | "textToSpeech"
         ),
-        // macOS and Linux desktop hosts do not have runtime window/binding implementations yet.
-        CompileTarget::MacOS | CompileTarget::Linux => false,
+        CompileTarget::MacOS => matches!(
+            module,
+            "device"
+                | "deviceInfo"
+                | "battery"
+                | "network"
+                | "clipboard"
+                | "dialog"
+                | "filePicker"
+                | "notifications"
+                | "localNotifications"
+                | "app"
+                | "appLifecycle"
+                | "permissions"
+                | "filesystem"
+                | "localStorage"
+                | "preferences"
+                | "cache"
+                | "fetch"
+                | "secureStorage"
+                | "keychain"
+        ),
+        // Linux desktop host does not have runtime window/binding implementations yet.
+        CompileTarget::Linux => false,
     }
 }
 
@@ -1141,28 +1317,60 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
         return false;
     }
     match (target, module, method) {
-        (CompileTarget::Windows, "dialog", m) => m == "alert",
-        (CompileTarget::Android, "dialog", m) => m == "alert",
-        (CompileTarget::Ios, "dialog", m) => m == "alert",
-        (CompileTarget::Ios, "network", m) => m == "getStatus",
-        (CompileTarget::Android, "network", m) => m == "getStatus",
-        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows, "filesystem", m) => {
+        (
+            CompileTarget::Android
+            | CompileTarget::Ios
+            | CompileTarget::Windows
+            | CompileTarget::MacOS,
+            "dialog",
+            m,
+        ) => m == "alert",
+        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::MacOS, "network", m) => {
+            m == "getStatus"
+        }
+        (
+            CompileTarget::Android
+            | CompileTarget::Ios
+            | CompileTarget::Windows
+            | CompileTarget::MacOS,
+            "filesystem",
+            m,
+        ) => {
             matches!(
                 m,
                 "readFile" | "writeFile" | "deleteFile" | "exists" | "listDir"
             )
         }
-        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows, "clipboard", m) => {
+        (
+            CompileTarget::Android
+            | CompileTarget::Ios
+            | CompileTarget::Windows
+            | CompileTarget::MacOS,
+            "clipboard",
+            m,
+        ) => {
             matches!(m, "read" | "write")
         }
-        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows, "battery", m) => {
-            m == "getInfo"
-        }
         (
-            CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows,
+            CompileTarget::Android
+            | CompileTarget::Ios
+            | CompileTarget::Windows
+            | CompileTarget::MacOS,
+            "battery",
+            m,
+        ) => m == "getInfo",
+        (
+            CompileTarget::Android
+            | CompileTarget::Ios
+            | CompileTarget::Windows
+            | CompileTarget::MacOS,
             "device" | "deviceInfo",
             m,
         ) => m == "getInfo",
+        (CompileTarget::MacOS, "filePicker", m) => matches!(m, "pickFile" | "pickSaveFile"),
+        (CompileTarget::MacOS, "notifications" | "localNotifications", m) => {
+            matches!(m, "schedule" | "register")
+        }
         (CompileTarget::Android | CompileTarget::Ios, "flashlight", m) => {
             matches!(m, "turnOn" | "turnOff" | "toggle" | "isOn")
         }
@@ -1173,11 +1381,21 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             matches!(m, "vibrate" | "pattern" | "cancel")
         }
         (CompileTarget::Android | CompileTarget::Ios, "toast", m) => m == "show",
-        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows, "fetch", m) => {
+        (
+            CompileTarget::Android
+            | CompileTarget::Ios
+            | CompileTarget::Windows
+            | CompileTarget::MacOS,
+            "fetch",
+            m,
+        ) => {
             matches!(m, "request" | "get" | "post" | "json" | "text")
         }
         (
-            CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows,
+            CompileTarget::Android
+            | CompileTarget::Ios
+            | CompileTarget::Windows
+            | CompileTarget::MacOS,
             "secureStorage" | "keystore" | "keychain",
             m,
         ) => matches!(m, "get" | "set" | "remove" | "clear" | "has"),
@@ -1529,7 +1747,12 @@ pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
         {
             return win32::winhttp_fetch_bytes(&spec, host, port, &path, true);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (host, port, path);
+            return macos::urlsession_fetch(&spec);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             let _ = (&spec, host, port, path);
             return Err("UNSUPPORTED: Direct HTTPS fetch in core test runner uses platform URLSession/HttpURLConnection on mobile".into());
@@ -1645,6 +1868,277 @@ pub fn json_extract_field(json: &str, key: &str) -> String {
             .unwrap_or("")
             .trim()
             .to_string()
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod macos {
+    use std::collections::BTreeMap;
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+
+    use super::HttpRequestSpec;
+    use crate::StateValue;
+
+    extern "C" {
+        fn pn_macos_free_str(ptr: *mut c_char);
+        fn pn_macos_free_bytes(ptr: *mut u8);
+        fn pn_macos_keychain_set(
+            service: *const c_char,
+            account: *const c_char,
+            data_ptr: *const u8,
+            data_len: usize,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+        fn pn_macos_keychain_get(
+            service: *const c_char,
+            account: *const c_char,
+            out_len: *mut usize,
+            out_found: *mut i32,
+            err_out: *mut *mut c_char,
+        ) -> *mut u8;
+        fn pn_macos_keychain_has(service: *const c_char, account: *const c_char) -> i32;
+        fn pn_macos_keychain_remove(
+            service: *const c_char,
+            account: *const c_char,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+        fn pn_macos_keychain_clear(service: *const c_char, err_out: *mut *mut c_char) -> i32;
+        fn pn_macos_urlsession_fetch(
+            method: *const c_char,
+            url: *const c_char,
+            headers_json: *const c_char,
+            body_ptr: *const u8,
+            body_len: usize,
+            timeout_ms: u64,
+            out_status: *mut i32,
+            out_len: *mut usize,
+            err_out: *mut *mut c_char,
+        ) -> *mut u8;
+        fn pn_macos_clipboard_read() -> *mut c_char;
+        fn pn_macos_clipboard_write(text: *const c_char) -> i32;
+        fn pn_macos_alert(title: *const c_char, msg: *const c_char);
+        fn pn_macos_pick_file(is_save: i32) -> *mut c_char;
+        fn pn_macos_battery_status(out_pct: *mut f64, out_charging: *mut bool) -> i32;
+        fn pn_macos_network_status(out_connected: *mut bool) -> *mut c_char;
+        fn pn_macos_os_version() -> *mut c_char;
+        fn pn_macos_device_model() -> *mut c_char;
+        fn pn_macos_notify(
+            title: *const c_char,
+            body: *const c_char,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+    }
+
+    fn take_c_string(ptr: *mut c_char) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { pn_macos_free_str(ptr) };
+        Some(s)
+    }
+
+    pub fn keychain_set(service: &str, account: &str, data: &[u8]) -> Result<(), String> {
+        let s_c = CString::new(service).map_err(|_| "INVALID_ARGUMENT: NUL in service")?;
+        let a_c = CString::new(account).map_err(|_| "INVALID_ARGUMENT: NUL in account")?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            pn_macos_keychain_set(
+                s_c.as_ptr(),
+                a_c.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+                &mut err_ptr,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "HARDWARE_ERROR: Keychain write failed".into()))
+        }
+    }
+
+    pub fn keychain_get(service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+        let s_c = CString::new(service).map_err(|_| "INVALID_ARGUMENT: NUL in service")?;
+        let a_c = CString::new(account).map_err(|_| "INVALID_ARGUMENT: NUL in account")?;
+        let mut len: usize = 0;
+        let mut found: i32 = 0;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe {
+            pn_macos_keychain_get(
+                s_c.as_ptr(),
+                a_c.as_ptr(),
+                &mut len,
+                &mut found,
+                &mut err_ptr,
+            )
+        };
+        if let Some(err) = take_c_string(err_ptr) {
+            if !ptr.is_null() {
+                unsafe { pn_macos_free_bytes(ptr) };
+            }
+            return Err(err);
+        }
+        if found == 0 {
+            return Ok(None);
+        }
+        let out = if ptr.is_null() {
+            Vec::new()
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+            let v = slice.to_vec();
+            unsafe { pn_macos_free_bytes(ptr) };
+            v
+        };
+        Ok(Some(out))
+    }
+
+    pub fn keychain_has(service: &str, account: &str) -> bool {
+        let Ok(s_c) = CString::new(service) else {
+            return false;
+        };
+        let Ok(a_c) = CString::new(account) else {
+            return false;
+        };
+        unsafe { pn_macos_keychain_has(s_c.as_ptr(), a_c.as_ptr()) != 0 }
+    }
+
+    pub fn keychain_remove(service: &str, account: &str) -> Result<(), String> {
+        let s_c = CString::new(service).map_err(|_| "INVALID_ARGUMENT: NUL in service")?;
+        let a_c = CString::new(account).map_err(|_| "INVALID_ARGUMENT: NUL in account")?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_macos_keychain_remove(s_c.as_ptr(), a_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "HARDWARE_ERROR: Keychain remove failed".into()))
+        }
+    }
+
+    pub fn keychain_clear(service: &str) -> Result<(), String> {
+        let s_c = CString::new(service).map_err(|_| "INVALID_ARGUMENT: NUL in service")?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_macos_keychain_clear(s_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "HARDWARE_ERROR: Keychain clear failed".into()))
+        }
+    }
+
+    pub fn urlsession_fetch(spec: &HttpRequestSpec) -> Result<Vec<u8>, String> {
+        let m_c = CString::new(spec.method.as_str()).unwrap_or_default();
+        let u_c = CString::new(spec.url.as_str())
+            .map_err(|_| "INVALID_ARGUMENT: NUL byte in URL".to_string())?;
+        let mut hdr_map = BTreeMap::new();
+        for (k, v) in &spec.headers {
+            hdr_map.insert(k.clone(), StateValue::Text(v.clone()));
+        }
+        let hdr_json = crate::json::stringify_json(&StateValue::Object(hdr_map));
+        let h_c = CString::new(hdr_json).unwrap_or_default();
+        let body_bytes = spec.body.as_bytes();
+        let mut status: i32 = 0;
+        let mut out_len: usize = 0;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe {
+            pn_macos_urlsession_fetch(
+                m_c.as_ptr(),
+                u_c.as_ptr(),
+                h_c.as_ptr(),
+                body_bytes.as_ptr(),
+                body_bytes.len(),
+                spec.timeout_ms,
+                &mut status,
+                &mut out_len,
+                &mut err_ptr,
+            )
+        };
+        if let Some(err) = take_c_string(err_ptr) {
+            if !ptr.is_null() {
+                unsafe { pn_macos_free_bytes(ptr) };
+            }
+            return Err(err);
+        }
+        let data = if ptr.is_null() {
+            Vec::new()
+        } else {
+            let slice = unsafe { std::slice::from_raw_parts(ptr, out_len) };
+            let v = slice.to_vec();
+            unsafe { pn_macos_free_bytes(ptr) };
+            v
+        };
+        if status >= 400 {
+            return Err(format!(
+                "HTTP {status}: {}",
+                String::from_utf8_lossy(&data).trim()
+            ));
+        }
+        Ok(data)
+    }
+
+    pub fn clipboard_read() -> Option<String> {
+        take_c_string(unsafe { pn_macos_clipboard_read() })
+    }
+
+    pub fn clipboard_write(text: &str) -> bool {
+        let Ok(c) = CString::new(text.replace('\0', "")) else {
+            return false;
+        };
+        unsafe { pn_macos_clipboard_write(c.as_ptr()) == 0 }
+    }
+
+    pub fn alert(title: &str, message: &str) {
+        let t_c = CString::new(title.replace('\0', "")).unwrap_or_default();
+        let m_c = CString::new(message.replace('\0', "")).unwrap_or_default();
+        unsafe { pn_macos_alert(t_c.as_ptr(), m_c.as_ptr()) };
+    }
+
+    pub fn pick_file(save: bool) -> Option<String> {
+        take_c_string(unsafe { pn_macos_pick_file(i32::from(save)) })
+    }
+
+    pub fn battery_status() -> Option<(f64, bool)> {
+        let mut pct = 1.0f64;
+        let mut charging = true;
+        if unsafe { pn_macos_battery_status(&mut pct, &mut charging) } != 0 {
+            Some((pct, charging))
+        } else {
+            None
+        }
+    }
+
+    pub fn network_status() -> (bool, String) {
+        let mut connected = false;
+        let kind = take_c_string(unsafe { pn_macos_network_status(&mut connected) })
+            .unwrap_or_else(|| "none".into());
+        (connected, kind)
+    }
+
+    pub fn os_version() -> String {
+        take_c_string(unsafe { pn_macos_os_version() }).unwrap_or_else(|| "macOS".into())
+    }
+
+    pub fn device_model() -> String {
+        take_c_string(unsafe { pn_macos_device_model() }).unwrap_or_else(|| "Mac".into())
+    }
+
+    pub fn notify(title: &str, body: &str) -> Result<(), String> {
+        let t_c = CString::new(title.replace('\0', "")).unwrap_or_default();
+        let b_c = CString::new(body.replace('\0', "")).unwrap_or_default();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_macos_notify(t_c.as_ptr(), b_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "UNAVAILABLE: Failed scheduling macOS notification".into()))
+        }
     }
 }
 
@@ -2175,8 +2669,10 @@ mod tests {
         assert!(!web_sec.supported);
         assert!(!web_sec.available);
 
-        // macOS and Linux have no native runtime host yet.
-        assert!(!is_module_available(CompileTarget::MacOS, "clipboard"));
+        // macOS implements clipboard/Keychain/etc.; Linux does not have a host yet,
+        // and macOS still reports honest `false` for hardware without a macOS API (e.g. haptics).
+        assert!(is_module_available(CompileTarget::MacOS, "clipboard"));
+        assert!(!is_module_available(CompileTarget::MacOS, "haptics"));
         assert!(!is_module_available(CompileTarget::Linux, "clipboard"));
     }
 
@@ -2360,6 +2856,67 @@ mod tests {
         assert!(rt.secure_remove("auth_token").is_ok());
         assert!(!rt.secure_has("auth_token"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keychain_secure_storage_seals_isolates_and_clears() {
+        let base =
+            std::env::temp_dir().join(format!("pingnative_keychain_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Must fail closed when storage root is uninitialized (no plaintext fallback).
+        let uninit = NativeRuntime::default();
+        assert!(uninit.secure_set("auth_token", "secret").is_err());
+
+        let rt = NativeRuntime {
+            secure_root: Some(base.clone()),
+            ..Default::default()
+        };
+        let secret = "pn_tok|alpha|β🚀_keychain_secret";
+        rt.secure_set("auth_token", secret)
+            .expect("macOS Keychain secure_set must succeed");
+        assert!(rt.secure_has("auth_token"));
+        assert_eq!(
+            rt.secure_get("auth_token").unwrap().as_deref(),
+            Some(secret)
+        );
+        // Zero plaintext vault files should exist on disk when stored in Apple Keychain.
+        assert!(!base.exists());
+
+        rt.secure_remove("auth_token").unwrap();
+        assert!(!rt.secure_has("auth_token"));
+        assert_eq!(rt.secure_get("auth_token").unwrap(), None);
+
+        rt.secure_set("k1", "v1").unwrap();
+        rt.secure_clear().unwrap();
+        assert!(!rt.secure_has("k1"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_device_network_and_battery_adapters_report_valid_data() {
+        let os_ver = macos::os_version();
+        assert!(!os_ver.trim().is_empty());
+        let model = macos::device_model();
+        assert!(!model.trim().is_empty());
+        let (_conn, net_kind) = macos::network_status();
+        assert!(matches!(
+            net_kind.as_str(),
+            "wifi" | "ethernet" | "cellular" | "other" | "none"
+        ));
+        if let Some((pct, _charging)) = macos::battery_status() {
+            assert!((0.0..=1.0).contains(&pct));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "live external HTTPS check"]
+    fn macos_live_https_urlsession_post() {
+        let spec = r#"{"url":"https://httpbin.org/post","method":"POST","headers":{"X-PingNative-Client":"macos-aot"},"body":"{\"ok\":true}","timeoutMs":8000}"#;
+        let resp = http_fetch_arg(spec).expect("live macOS NSURLSession HTTPS POST should succeed");
+        assert!(resp.contains("macos-aot"));
     }
 
     #[test]

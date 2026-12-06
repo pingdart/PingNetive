@@ -352,7 +352,10 @@ impl StateStore {
             resolve_event,
             reject_event,
         );
-        if self.os.target == CompileTarget::Windows {
+        if matches!(
+            self.os.target,
+            CompileTarget::Windows | CompileTarget::MacOS
+        ) {
             if module == "fetch" {
                 match http_fetch_arg(arg) {
                     Ok(body) => {

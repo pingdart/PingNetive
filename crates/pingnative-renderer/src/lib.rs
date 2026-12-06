@@ -1,7 +1,11 @@
-//! PingRenderer: Flexbox layout solver, GPU display-list builder, C ABI, and Windows preview.
+//! PingRenderer: Flexbox layout solver, GPU display-list builder, C ABI, and desktop previews.
 
 pub mod c_abi;
 pub mod layout;
+#[cfg(target_os = "macos")]
+pub mod macos_font;
+#[cfg(target_os = "macos")]
+pub mod macos_preview;
 pub mod svg;
 #[cfg(target_os = "windows")]
 pub mod win32_font;

@@ -873,4 +873,123 @@ mod tests {
         assert!(engine.touch_down(ox, oy));
         assert!(has_text(&engine, "Sign in"));
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_crm_keychain_emoji_scroll_resize_and_restart_e2e() {
+        let stor_dir =
+            std::env::temp_dir().join(format!("pingnative_macos_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stor_dir);
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app");
+        let manifest = scan_app_dir(&dir.join("app")).expect("scan my-app");
+        let shell =
+            DesktopShellApp::from_app_dir_for_target(dir.clone(), &manifest, CompileTarget::MacOS)
+                .expect("build macOS shell");
+        let mut engine = PingEngine::new(shell, 960.0, 680.0);
+        engine.set_storage_dir(stor_dir.clone());
+        engine.set_device_info(
+            pingnative_runtime::native::macos::os_version(),
+            pingnative_runtime::native::macos::device_model(),
+            "Apple".into(),
+            "0.1.0".into(),
+            false,
+            false,
+        );
+
+        let has_text = |eng: &PingEngine<DesktopShellApp>, needle: &str| -> bool {
+            eng.commands().iter().any(|c| match c {
+                DrawCommand::DrawText { text, .. } => text.contains(needle),
+                _ => false,
+            })
+        };
+        let button_center = |eng: &PingEngine<DesktopShellApp>, label: &str| -> (f32, f32) {
+            eng.commands()
+                .iter()
+                .find_map(|c| match c {
+                    DrawCommand::DrawText { text, box_rect, .. } if text == label => Some((
+                        box_rect.x + box_rect.width / 2.0,
+                        box_rect.y + box_rect.height / 2.0,
+                    )),
+                    _ => None,
+                })
+                .expect(label)
+        };
+
+        // 1. Resize viewport and verify reactive layout + counter
+        engine.resize(1280.0, 800.0);
+        assert_eq!(engine.viewport_width, 1280.0);
+        let (inc_x, inc_y) = button_center(&engine, "Increment");
+        assert!(engine.touch_down(inc_x, inc_y));
+        assert!(has_text(&engine, "Counter: 1"));
+
+        // 2. Navigate to Customers, scroll, test Telugu + Emoji grapheme input
+        let (cx, cy) = button_center(&engine, "Customers");
+        assert!(engine.touch_down(cx, cy));
+        assert!(has_text(&engine, "Customer CRM"));
+        let _ = engine.scroll_by(120.0);
+        let _ = engine.scroll_by(-120.0);
+
+        let input_rect = engine
+            .commands()
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::DrawText { text, box_rect, .. } if text.contains("Search name") => {
+                    Some(*box_rect)
+                }
+                _ => None,
+            })
+            .expect("search input rect");
+        assert!(engine.touch_down(
+            input_rect.x + input_rect.width / 2.0,
+            input_rect.y + input_rect.height / 2.0
+        ));
+        assert!(engine.text_input("హైదరాబాద్ 🚀👨‍👩‍👧👍🏽🇮🇳"));
+        // 1 backspace deletes whole Indian flag or skin-tone grapheme cluster, leaving prefix intact
+        assert!(engine.key_down("Backspace"));
+        assert!(engine.host.state.event_text.contains("హైదరాబాద్ 🚀👨‍👩‍👧👍🏽"));
+        assert!(!engine.host.state.event_text.contains("🇮🇳"));
+
+        // 3. Navigate to Login and verify real Apple Keychain seal/unseal + Stor persistence across restart
+        let (lx, ly) = button_center(&engine, "Login");
+        assert!(engine.touch_down(lx, ly));
+        let (sx, sy) = button_center(&engine, "Sign in");
+        assert!(engine.touch_down(sx, sy));
+        assert!(has_text(&engine, "Signed in as Ravindra"));
+        assert_eq!(
+            engine
+                .host
+                .state
+                .native
+                .secure_get("auth_token")
+                .unwrap()
+                .as_deref(),
+            Some("pn_tok_dev@pingnative.dev")
+        );
+
+        // Recreate fresh PingEngine pointing at same storage dir (simulates app restart)
+        let shell2 =
+            DesktopShellApp::from_app_dir_for_target(dir, &manifest, CompileTarget::MacOS).unwrap();
+        let mut engine2 = PingEngine::new(shell2, 960.0, 680.0);
+        engine2.set_storage_dir(stor_dir.clone());
+        let (lx2, ly2) = button_center(&engine2, "Login");
+        assert!(engine2.touch_down(lx2, ly2));
+        assert!(has_text(&engine2, "Session active for dev@pingnative.dev"));
+        assert_eq!(
+            engine2
+                .host
+                .state
+                .native
+                .secure_get("auth_token")
+                .unwrap()
+                .as_deref(),
+            Some("pn_tok_dev@pingnative.dev")
+        );
+        let _ = engine2.host.state.native.secure_clear();
+        let _ = std::fs::remove_dir_all(&stor_dir);
+    }
 }

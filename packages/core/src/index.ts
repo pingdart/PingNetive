@@ -31,7 +31,7 @@ export type NativePermissionName =
   | "phone"
   | "sms";
 
-export type PingTarget = "web" | "desktop" | "android" | "ios";
+export type PingTarget = "web" | "desktop" | "macos" | "windows" | "linux" | "android" | "ios";
 
 export type AndroidAbi = "arm64-v8a" | "armeabi-v7a" | "x86_64";
 

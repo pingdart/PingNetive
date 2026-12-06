@@ -205,8 +205,8 @@ pub fn sync_ios_icons(app_dir: &Path, ios_out: &Path, cfg: &AppConfig) -> Result
         let label = default_monogram(cfg);
         let bg = parse_hex_rgba(&cfg.icon_bg_color, [0x25, 0x63, 0xEB, 0xFF]);
         let fg = parse_hex_rgba(&cfg.icon_fg_color, [0xFF, 0xFF, 0xFF, 0xFF]);
-        let rgba = render_pingnative_icon(512, bg, fg, &label, IconShape::Square);
-        let png = encode_png_rgba(512, 512, &rgba);
+        let rgba = render_pingnative_icon(1024, bg, fg, &label, IconShape::Square);
+        let png = encode_png_rgba(1024, 1024, &rgba);
         fs::write(&target_png, png).map_err(|e| e.to_string())?;
     }
 
@@ -227,6 +227,101 @@ pub fn sync_ios_icons(app_dir: &Path, ios_out: &Path, cfg: &AppConfig) -> Result
 "#;
     fs::write(iconset_dir.join("Contents.json"), contents_json).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn sync_macos_icns(
+    app_dir: &Path,
+    resources_dir: &Path,
+    cfg: &AppConfig,
+) -> Result<bool, String> {
+    fs::create_dir_all(resources_dir).map_err(|e| e.to_string())?;
+    let icns_dst = resources_dir.join("AppIcon.icns");
+
+    let staging = resources_dir.join(".icon_build");
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let base_png = staging.join("base_1024.png");
+
+    if let Some(src_rel) = cfg.icon_src.as_deref() {
+        let src_path = app_dir.join(src_rel);
+        if !src_path.is_file() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "`icon` in pingnative.config.ts points to `{}`, which was not found",
+                src_path.display()
+            ));
+        }
+        if src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("icns"))
+            .unwrap_or(false)
+        {
+            fs::copy(&src_path, &icns_dst).map_err(|e| e.to_string())?;
+            let _ = fs::remove_dir_all(&staging);
+            return Ok(true);
+        }
+        fs::copy(&src_path, &base_png).map_err(|e| e.to_string())?;
+    } else {
+        let label = default_monogram(cfg);
+        let bg = parse_hex_rgba(&cfg.icon_bg_color, [0x25, 0x63, 0xEB, 0xFF]);
+        let fg = parse_hex_rgba(&cfg.icon_fg_color, [0xFF, 0xFF, 0xFF, 0xFF]);
+        let rgba = render_pingnative_icon(512, bg, fg, &label, IconShape::Squircle);
+        let png = encode_png_rgba(512, 512, &rgba);
+        fs::write(&base_png, png).map_err(|e| e.to_string())?;
+    }
+
+    let iconset_dir = staging.join("AppIcon.iconset");
+    fs::create_dir_all(&iconset_dir).map_err(|e| e.to_string())?;
+
+    let sizes: &[(&str, u32)] = &[
+        ("icon_16x16.png", 16),
+        ("icon_16x16@2x.png", 32),
+        ("icon_32x32.png", 32),
+        ("icon_32x32@2x.png", 64),
+        ("icon_128x128.png", 128),
+        ("icon_128x128@2x.png", 256),
+        ("icon_256x256.png", 256),
+        ("icon_256x256@2x.png", 512),
+        ("icon_512x512.png", 512),
+        ("icon_512x512@2x.png", 1024),
+    ];
+
+    let mut generated_ok = cfg!(target_os = "macos");
+    if generated_ok {
+        for (filename, px) in sizes {
+            let out_png = iconset_dir.join(filename);
+            let status = std::process::Command::new("sips")
+                .args(["-z", &px.to_string(), &px.to_string()])
+                .arg(&base_png)
+                .arg("--out")
+                .arg(&out_png)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if !status.map(|s| s.success()).unwrap_or(false) {
+                generated_ok = false;
+                break;
+            }
+        }
+        if generated_ok {
+            let iconutil_ok = std::process::Command::new("iconutil")
+                .args(["-c", "icns"])
+                .arg(&iconset_dir)
+                .arg("-o")
+                .arg(&icns_dst)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            generated_ok = iconutil_ok && icns_dst.is_file();
+        }
+    }
+    let _ = fs::remove_dir_all(&staging);
+    Ok(generated_ok)
 }
 
 fn clear_android_mipmap_icons(res_dir: &Path) {

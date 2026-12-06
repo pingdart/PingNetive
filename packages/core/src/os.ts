@@ -1,3 +1,12 @@
+declare const process:
+  | {
+      env?: Record<string, string | undefined>;
+      arch?: string;
+      platform: string;
+      version?: string;
+    }
+  | undefined;
+
 export interface PingOS {
   // 1. Operating systems
   readonly isAndroid: boolean;

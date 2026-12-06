@@ -11,13 +11,14 @@ mod config;
 mod desktop_shell;
 mod font_sync;
 mod icon_gen;
+mod ios_proj;
 mod term_log;
 
 use android_dev_server::{start_android_live_server, ANDROID_DEV_PORT};
 use config::{load_app_config, AppConfig};
 use desktop_shell::DesktopShellApp;
 use font_sync::{sync_android_fonts, sync_desktop_fonts, sync_ios_fonts};
-use icon_gen::{sync_android_icons, sync_ios_icons};
+use icon_gen::{sync_android_icons, sync_ios_icons, sync_macos_icns};
 use pingnative_compiler::{
     compile_tsx_file_for_target, emit_full_app_crate, extract_safe_area_from_tsx, AppRouteCodegen,
 };
@@ -52,7 +53,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
 
     let device_flag = find_flag(&args, "--device")?.or(find_flag(&args, "-d")?);
     let abi_flag = find_flag(&args, "--abi")?;
+    let arch_flag = find_flag(&args, "--arch")?;
+    let sign_flag = find_flag(&args, "--sign")?;
     let aab_flag = args.iter().any(|a| a == "--aab");
+    let dmg_flag = args.iter().any(|a| a == "--dmg");
+    let ipa_flag = args.iter().any(|a| a == "--ipa");
+    let notarize_flag = args.iter().any(|a| a == "--notarize");
     let release_flag = args.iter().any(|a| a == "--release");
 
     match cmd {
@@ -79,27 +85,39 @@ fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "dev" => {
-            let target = args.get(1).map(String::as_str).unwrap_or("desktop");
+            let requested = args.get(1).map(String::as_str).unwrap_or("desktop");
+            let target = if requested == "desktop" {
+                match CompileTarget::current_host() {
+                    CompileTarget::Windows => "windows",
+                    CompileTarget::MacOS => "macos",
+                    _ => "linux",
+                }
+            } else {
+                requested
+            };
             match target {
-                "desktop" => {
-                    let cfg = load_app_config(&app_dir);
-                    term_log::set_terminal_title(&format!("{} • Desktop", cfg.app_name));
-                    env::set_var("PINGNATIVE_ASSET_ROOT", &app_dir);
-                    if let Some(dir) = pingnative_runtime::default_app_storage_dir(&cfg.package_name) {
-                        env::set_var("PINGNATIVE_STORAGE_DIR", dir);
-                    }
-                    let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
-                    if let Some(fam) = loaded_fonts.family_name.as_deref() {
-                        println!(
-                            "Loaded custom native font `{fam}` ({} file(s))",
-                            loaded_fonts.files.len()
-                        );
-                    }
-                    let manifest = scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
-                    let shell = DesktopShellApp::from_app_dir(app_dir.clone(), &manifest)?;
-                    let title = format!("{} (Desktop)", cfg.app_name);
+                "windows" => {
                     #[cfg(target_os = "windows")]
                     {
+                        let cfg = load_app_config(&app_dir);
+                        term_log::set_terminal_title(&format!("{} • Windows", cfg.app_name));
+                        env::set_var("PINGNATIVE_ASSET_ROOT", &app_dir);
+                        if let Some(dir) =
+                            pingnative_runtime::default_app_storage_dir(&cfg.package_name)
+                        {
+                            env::set_var("PINGNATIVE_STORAGE_DIR", dir);
+                        }
+                        let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
+                        if let Some(fam) = loaded_fonts.family_name.as_deref() {
+                            println!(
+                                "Loaded custom native font `{fam}` ({} file(s))",
+                                loaded_fonts.files.len()
+                            );
+                        }
+                        let manifest =
+                            scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
+                        let shell = DesktopShellApp::from_app_dir(app_dir.clone(), &manifest)?;
+                        let title = format!("{} (Desktop)", cfg.app_name);
                         println!(
                             "Launching native Win32 preview ({} routes discovered)...",
                             manifest.routes.len()
@@ -109,10 +127,47 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     }
                     #[cfg(not(target_os = "windows"))]
                     {
-                        let _ = (title, shell);
-                        Err("Desktop preview window is currently implemented on Windows".into())
+                        Err("Windows native preview requires a Windows host.".into())
                     }
                 }
+                "macos" => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let cfg = load_app_config(&app_dir);
+                        term_log::set_terminal_title(&format!("{} • macOS", cfg.app_name));
+                        env::set_var("PINGNATIVE_ASSET_ROOT", &app_dir);
+                        if let Some(dir) =
+                            pingnative_runtime::default_app_storage_dir(&cfg.package_name)
+                        {
+                            env::set_var("PINGNATIVE_STORAGE_DIR", dir);
+                        }
+                        let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
+                        if let Some(fam) = loaded_fonts.family_name.as_deref() {
+                            println!(
+                                "Loaded custom native font `{fam}` ({} file(s))",
+                                loaded_fonts.files.len()
+                            );
+                        }
+                        let manifest =
+                            scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
+                        let shell = DesktopShellApp::from_app_dir(app_dir.clone(), &manifest)?;
+                        let title = format!("{} (macOS)", cfg.app_name);
+                        println!(
+                            "Launching native macOS AppKit preview ({} routes discovered)...",
+                            manifest.routes.len()
+                        );
+                        pingnative_renderer::macos_preview::run_window(&title, shell, 960, 680);
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Err("macOS native preview requires a macOS host with Xcode Command Line Tools.".into())
+                    }
+                }
+                "linux" => Err(
+                    "Linux native desktop host is not implemented yet (Wayland/X11 backend pending)."
+                        .into(),
+                ),
                 "android" => {
                     let cfg = load_app_config(&app_dir);
                     term_log::set_terminal_title(&format!("{} • Android", cfg.app_name));
@@ -152,12 +207,23 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
         }
         "build" => {
-            let target = args.get(1).map(String::as_str).unwrap_or("desktop");
+            let requested = args.get(1).map(String::as_str).unwrap_or("desktop");
+            let target = if requested == "desktop" {
+                match CompileTarget::current_host() {
+                    CompileTarget::Windows => "windows",
+                    CompileTarget::MacOS => "macos",
+                    _ => "linux",
+                }
+            } else {
+                requested
+            };
             let cfg = load_app_config(&app_dir);
             let target_label = match target {
                 "android" => "Android",
                 "ios" => "iOS",
-                "desktop" => "Desktop",
+                "macos" => "macOS",
+                "windows" => "Windows",
+                "linux" => "Linux",
                 other => other,
             };
             term_log::set_terminal_title(&format!("{} • Build ({target_label})", cfg.app_name));
@@ -173,93 +239,81 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     )?;
                     Ok(())
                 }
-                "desktop" | "ios" => {
-                    let compile_target = if target == "ios" {
-                        CompileTarget::Ios
-                    } else {
-                        CompileTarget::current_host()
-                    };
-                    let _ = emit_app_from_dir(&app_dir, &out_dir, compile_target)?;
-
-                    if target == "ios" {
-                        sync_ios_config(&app_dir, &cfg)?;
+                "windows" => {
+                    if !cfg!(target_os = "windows") {
+                        return Err(
+                            "Building standalone Windows `.exe` bundles currently requires a Windows host."
+                                .into(),
+                        );
                     }
-
-                    let rust_target = if target == "ios" {
-                        Some("aarch64-apple-ios")
-                    } else {
-                        None
-                    };
+                    let _ = emit_app_from_dir(&app_dir, &out_dir, CompileTarget::Windows)?;
                     let mut cargo = Command::new("cargo");
-                    cargo.arg("build").arg("--release").current_dir(&out_dir);
-                    if target == "desktop" {
-                        cargo.arg("--bin").arg("pingnative_desktop");
-                        cargo.env("PINGNATIVE_APP_NAME", &cfg.app_name);
-                        cargo.env("PINGNATIVE_PACKAGE_NAME", &cfg.package_name);
-                        if let Some(fam) = cfg.fonts_family.as_deref() {
-                            if !fam.trim().is_empty() {
-                                cargo.env("PINGNATIVE_FONT_FAMILY", fam.trim());
-                            }
-                        }
-                    } else {
-                        cargo.arg("--lib");
-                    }
-                    if let Some(triple) = rust_target {
-                        cargo.arg("--target").arg(triple);
+                    cargo
+                        .arg("build")
+                        .arg("--release")
+                        .arg("--bin")
+                        .arg("pingnative_desktop")
+                        .current_dir(&out_dir)
+                        .env("PINGNATIVE_APP_NAME", &cfg.app_name)
+                        .env("PINGNATIVE_PACKAGE_NAME", &cfg.package_name)
+                        .env("PINGNATIVE_BUNDLE_ID", &cfg.bundle_id);
+                    if let Some(fam) = cfg.fonts_family.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        cargo.env("PINGNATIVE_FONT_FAMILY", fam);
                     }
                     println!(
-                        "Building native crate `{}` for `{target}`...",
+                        "Building native crate `{}` for `windows`...",
                         out_dir.display()
                     );
                     let status = cargo.status().map_err(|e| e.to_string())?;
                     if !status.success() {
                         return Err(format!(
-                            "cargo build exited with status {status} (ensure target toolchain is installed for `{target}`)"
+                            "cargo build exited with status {status} (ensure MSVC toolchain is installed)"
                         ));
                     }
-                    if target == "desktop" && cfg!(target_os = "windows") {
-                        let bin_src = out_dir
-                            .join("target")
-                            .join("release")
-                            .join("pingnative_desktop.exe");
-                        if bin_src.is_file() {
-                            let desktop_dir = app_dir.join(".pingnative").join("desktop");
-                            fs::create_dir_all(&desktop_dir).map_err(|e| e.to_string())?;
-                            let raw_slug: String = cfg
-                                .app_name
-                                .chars()
-                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                                .collect();
-                            let trimmed = raw_slug.trim_matches('-').to_ascii_lowercase();
-                            let base_name = if trimmed.is_empty() {
-                                "pingnative"
-                            } else {
-                                trimmed.as_str()
-                            };
-                            let exe_dst = desktop_dir.join(format!("{base_name}.exe"));
-                            fs::copy(&bin_src, &exe_dst).map_err(|e| e.to_string())?;
-                            let public_src = app_dir.join("public");
-                            if public_src.is_dir() {
-                                copy_dir_recursive(&public_src, &desktop_dir.join("public"))
-                                    .map_err(|e| e.to_string())?;
-                            }
-                            let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
-                            if !loaded_fonts.files.is_empty() {
-                                let fonts_dst = desktop_dir.join("fonts");
-                                fs::create_dir_all(&fonts_dst).map_err(|e| e.to_string())?;
-                                for fp in &loaded_fonts.files {
-                                    if let Some(fname) = fp.file_name() {
-                                        let _ = fs::copy(fp, fonts_dst.join(fname));
-                                    }
-                                }
-                            }
-                            let size = fs::metadata(&exe_dst).map(|m| m.len()).unwrap_or(0);
-                            println!(
-                                "Built standalone Windows EXE -> {} ({size} bytes)",
-                                exe_dst.display()
-                            );
-                        }
+                    let bin_src = out_dir
+                        .join("target")
+                        .join("release")
+                        .join("pingnative_desktop.exe");
+                    if bin_src.is_file() {
+                        let desktop_dir = app_dir.join(".pingnative").join("desktop");
+                        fs::create_dir_all(&desktop_dir).map_err(|e| e.to_string())?;
+                        let base_name = sanitize_slug(&cfg.app_name, "pingnative");
+                        let exe_dst = desktop_dir.join(format!("{base_name}.exe"));
+                        fs::copy(&bin_src, &exe_dst).map_err(|e| e.to_string())?;
+                        bundle_desktop_assets(&app_dir, &desktop_dir, &cfg)?;
+                        let size = fs::metadata(&exe_dst).map(|m| m.len()).unwrap_or(0);
+                        println!(
+                            "Built standalone Windows EXE -> {} ({size} bytes)",
+                            exe_dst.display()
+                        );
                     }
+                    Ok(())
+                }
+                "macos" => {
+                    build_macos_app(
+                        &app_dir,
+                        &out_dir,
+                        &cfg,
+                        arch_flag.as_deref(),
+                        dmg_flag,
+                        sign_flag.as_deref(),
+                        notarize_flag,
+                    )?;
+                    Ok(())
+                }
+                "linux" => Err(
+                    "Linux native desktop packaging is not implemented yet (Wayland/X11 host pending)."
+                        .into(),
+                ),
+                "ios" => {
+                    build_ios_app(
+                        &app_dir,
+                        &out_dir,
+                        &cfg,
+                        arch_flag.as_deref(),
+                        release_flag,
+                        ipa_flag,
+                    )?;
                     Ok(())
                 }
                 other => Err(format!("Unknown native build target `{other}`")),
@@ -809,22 +863,420 @@ fn list_avds() -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn sanitize_slug(raw: &str, fallback: &str) -> String {
+    let slug: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = slug.trim_matches('-').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn macos_bundle_base_name(app_name: &str) -> String {
+    let cleaned: String = app_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        "PingNative".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn bundle_desktop_assets(app_dir: &Path, target_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
+    let public_src = app_dir.join("public");
+    if public_src.is_dir() {
+        copy_dir_recursive(&public_src, &target_dir.join("public")).map_err(|e| e.to_string())?;
+    }
+    let loaded_fonts = sync_desktop_fonts(app_dir, cfg);
+    if !loaded_fonts.files.is_empty() {
+        let fonts_dst = target_dir.join("fonts");
+        fs::create_dir_all(&fonts_dst).map_err(|e| e.to_string())?;
+        for fp in &loaded_fonts.files {
+            if let Some(fname) = fp.file_name() {
+                let _ = fs::copy(fp, fonts_dst.join(fname));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn build_macos_info_plist(cfg: &AppConfig, exe_name: &str) -> String {
+    let mut extra_plist = String::new();
+    for p in &cfg.native_permissions {
+        let (key, desc) = match p.as_str() {
+            "camera" => ("NSCameraUsageDescription", "Allow camera access"),
+            "microphone" => ("NSMicrophoneUsageDescription", "Allow microphone access"),
+            "photos" => (
+                "NSPhotoLibraryUsageDescription",
+                "Allow photo library access",
+            ),
+            "bluetooth" => (
+                "NSBluetoothAlwaysUsageDescription",
+                "Allow Bluetooth device connections",
+            ),
+            "location" | "backgroundLocation" => {
+                ("NSLocationUsageDescription", "Allow location access")
+            }
+            "contacts" => ("NSContactsUsageDescription", "Allow contacts access"),
+            "calendar" => ("NSCalendarsUsageDescription", "Allow calendar access"),
+            _ => continue,
+        };
+        extra_plist.push_str(&format!(
+            "    <key>{key}</key>\n    <string>{desc}</string>\n"
+        ));
+    }
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>{display_name}</string>
+    <key>CFBundleExecutable</key>
+    <string>{exe_name}</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>{bundle_id}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>{display_name}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{short_ver}</string>
+    <key>CFBundleVersion</key>
+    <string>{build_ver}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+{extra_plist}</dict>
+</plist>
+"#,
+        display_name = xml_escape(&cfg.app_name),
+        exe_name = xml_escape(exe_name),
+        bundle_id = xml_escape(&cfg.bundle_id),
+        short_ver = xml_escape(&cfg.version),
+        build_ver = cfg.version_code,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_macos_app(
+    app_dir: &Path,
+    out_dir: &Path,
+    cfg: &AppConfig,
+    arch_flag: Option<&str>,
+    build_dmg: bool,
+    sign_identity: Option<&str>,
+    notarize: bool,
+) -> Result<PathBuf, String> {
+    if !cfg!(target_os = "macos") {
+        return Err(
+            "Building macOS `.app` and `.dmg` bundles requires a macOS host with Xcode Command Line Tools."
+                .into(),
+        );
+    }
+    let clang_ok = Command::new("xcrun")
+        .args(["--find", "clang"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !clang_ok {
+        return Err(
+            "Xcode Command Line Tools (`xcrun clang`) not found. Install via `xcode-select --install`."
+                .into(),
+        );
+    }
+
+    let host_triple = if cfg!(target_arch = "aarch64") {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-apple-darwin"
+    };
+    let triples: Vec<&str> = match arch_flag {
+        None => vec![host_triple],
+        Some("arm64" | "aarch64") => vec!["aarch64-apple-darwin"],
+        Some("x86_64" | "intel") => vec!["x86_64-apple-darwin"],
+        Some("universal") => vec!["aarch64-apple-darwin", "x86_64-apple-darwin"],
+        Some(other) => {
+            return Err(format!(
+                "Unsupported macOS arch `{other}` (use `arm64`, `x86_64`, or `universal`)"
+            ))
+        }
+    };
+
+    let _ = emit_app_from_dir(app_dir, out_dir, CompileTarget::MacOS)?;
+
+    let mut built_bins = Vec::new();
+    for triple in &triples {
+        let mut cargo = Command::new("cargo");
+        cargo
+            .arg("build")
+            .arg("--release")
+            .arg("--bin")
+            .arg("pingnative_desktop")
+            .arg("--target")
+            .arg(triple)
+            .current_dir(out_dir)
+            .env("PINGNATIVE_APP_NAME", &cfg.app_name)
+            .env("PINGNATIVE_PACKAGE_NAME", &cfg.package_name)
+            .env("PINGNATIVE_BUNDLE_ID", &cfg.bundle_id);
+        if let Some(fam) = cfg
+            .fonts_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cargo.env("PINGNATIVE_FONT_FAMILY", fam);
+        }
+        println!(
+            "Building native macOS binary `{}` ({triple})...",
+            out_dir.display()
+        );
+        let status = cargo.status().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!(
+                "cargo build failed for `{triple}` (status {status}). If target is missing, run `rustup target add {triple}`."
+            ));
+        }
+        let bin_path = out_dir
+            .join("target")
+            .join(triple)
+            .join("release")
+            .join("pingnative_desktop");
+        if !bin_path.is_file() {
+            return Err(format!(
+                "Expected compiled macOS binary at `{}`",
+                bin_path.display()
+            ));
+        }
+        built_bins.push(bin_path);
+    }
+
+    let bundle_base = macos_bundle_base_name(&cfg.app_name);
+    let macos_out_root = app_dir.join(".pingnative").join("macos");
+    let app_bundle = macos_out_root.join(format!("{bundle_base}.app"));
+    let _ = fs::remove_dir_all(&app_bundle);
+    let contents_dir = app_bundle.join("Contents");
+    let macos_bin_dir = contents_dir.join("MacOS");
+    let resources_dir = contents_dir.join("Resources");
+    fs::create_dir_all(&macos_bin_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&resources_dir).map_err(|e| e.to_string())?;
+
+    let exe_dst = macos_bin_dir.join(&bundle_base);
+    if built_bins.len() == 1 {
+        fs::copy(&built_bins[0], &exe_dst).map_err(|e| e.to_string())?;
+    } else {
+        let mut lipo = Command::new("lipo");
+        lipo.arg("-create");
+        for bin in &built_bins {
+            lipo.arg(bin);
+        }
+        lipo.arg("-output").arg(&exe_dst);
+        let lipo_status = lipo.status().map_err(|e| e.to_string())?;
+        if !lipo_status.success() {
+            return Err(format!(
+                "lipo failed combining universal binary ({lipo_status})"
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&exe_dst)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exe_dst, perms).map_err(|e| e.to_string())?;
+    }
+
+    let plist = build_macos_info_plist(cfg, &bundle_base);
+    fs::write(contents_dir.join("Info.plist"), plist).map_err(|e| e.to_string())?;
+
+    bundle_desktop_assets(app_dir, &resources_dir, cfg)?;
+    let _ = sync_macos_icns(app_dir, &resources_dir, cfg)?;
+
+    let resolved_sign = sign_identity
+        .map(str::to_string)
+        .or_else(|| env::var("PINGNATIVE_MACOS_SIGN_IDENTITY").ok())
+        .filter(|s| !s.trim().is_empty());
+
+    if let Some(identity) = resolved_sign.as_deref() {
+        let sign_status = Command::new("codesign")
+            .args([
+                "--force",
+                "--deep",
+                "--options",
+                "runtime",
+                "--sign",
+                identity,
+            ])
+            .arg(&app_bundle)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !sign_status.success() {
+            return Err(format!(
+                "codesign failed with status {sign_status} for identity `{identity}`"
+            ));
+        }
+        println!("Code-signed macOS bundle with `{identity}`.");
+    } else {
+        println!(
+            "Bundled unsigned macOS .app (pass `--sign <identity>` or set `PINGNATIVE_MACOS_SIGN_IDENTITY` for Developer ID signing)."
+        );
+    }
+
+    let bin_size = fs::metadata(&exe_dst).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "Built standalone macOS .app -> {} (executable: {bin_size} bytes)",
+        app_bundle.display()
+    );
+
+    let mut artifact_for_notary = app_bundle.clone();
+    if build_dmg {
+        let dmg_path = macos_out_root.join(format!("{bundle_base}.dmg"));
+        let _ = fs::remove_file(&dmg_path);
+        let dmg_staging = macos_out_root.join(".dmg_staging");
+        let _ = fs::remove_dir_all(&dmg_staging);
+        fs::create_dir_all(&dmg_staging).map_err(|e| e.to_string())?;
+        copy_dir_recursive(&app_bundle, &dmg_staging.join(format!("{bundle_base}.app")))
+            .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink("/Applications", dmg_staging.join("Applications"));
+        }
+        let hdi_status = Command::new("hdiutil")
+            .args(["create", "-volname", &cfg.app_name, "-srcfolder"])
+            .arg(&dmg_staging)
+            .args(["-ov", "-format", "UDZO"])
+            .arg(&dmg_path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(&dmg_staging);
+        if !hdi_status.success() {
+            return Err(format!("hdiutil failed creating DMG (status {hdi_status})"));
+        }
+        let dmg_size = fs::metadata(&dmg_path).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "Built macOS DMG installer -> {} ({dmg_size} bytes)",
+            dmg_path.display()
+        );
+        artifact_for_notary = dmg_path;
+    }
+
+    if notarize {
+        if resolved_sign.is_none() {
+            return Err(
+                "Notarization requires Developer ID code signing (`--sign <identity>` or `PINGNATIVE_MACOS_SIGN_IDENTITY`)."
+                    .into(),
+            );
+        }
+        if let Some(profile) = env::var("PINGNATIVE_NOTARY_PROFILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let status = Command::new("xcrun")
+                .args(["notarytool", "submit"])
+                .arg(&artifact_for_notary)
+                .args(["--keychain-profile", &profile, "--wait"])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("xcrun notarytool failed with status {status}"));
+            }
+            println!("Notarized artifact -> {}", artifact_for_notary.display());
+        } else {
+            return Err(
+                "Notarization requires `PINGNATIVE_NOTARY_PROFILE` (configured via `xcrun notarytool store-credentials`)."
+                    .into(),
+            );
+        }
+    }
+
+    Ok(app_bundle)
+}
+
+fn query_ios_simulators() -> Vec<String> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    Command::new("xcrun")
+        .args(["simctl", "list", "devices", "available"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.contains('(') && l.contains(')') && !l.starts_with("--"))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn list_devices() {
     let android_devices = find_adb_bin()
         .map(|adb| query_adb_devices(&adb, None))
         .unwrap_or_default();
     let avds = list_avds();
+    let ios_sims = query_ios_simulators();
 
-    let total = 2 + android_devices.len();
-    println!("Found {total} connected devices:");
+    let host_label = if cfg!(target_os = "macos") {
+        ("macOS (macos)", "macos", "AppKit / CoreGraphics")
+    } else if cfg!(target_os = "windows") {
+        ("Windows (windows)", "windows", "Win32 PingEngine")
+    } else {
+        ("Linux (linux)", "linux", "Linux host (planned)")
+    };
+
+    let total = 2 + android_devices.len() + ios_sims.len();
     println!(
-        "  {:<28} • {:<18} • x86_64-pc-windows-msvc • Win32 PingEngine",
-        "Windows (desktop)", "desktop"
+        "Host Platform: {} ({})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("Found {total} available target device(s)/runtimes:");
+    println!(
+        "  {:<28} • {:<18} • {} • {}",
+        host_label.0,
+        host_label.1,
+        std::env::consts::ARCH,
+        host_label.2
     );
     println!(
         "  {:<28} • {:<18} • Next.js SSR • React DOM",
         "Web Browser (web)", "web"
     );
+    for sim in &ios_sims {
+        println!("  {:<28} • {:<18} • iOS Simulator", sim, "ios");
+    }
     for dev in &android_devices {
         if dev.state == "device" {
             let os = if dev.android_version.is_empty() {
@@ -855,6 +1307,17 @@ fn list_devices() {
             println!("  {avd}");
         }
     }
+
+    println!("\nSupported Build Targets on This Host:");
+    println!("  web      • Next.js SSR / React DOM (always available)");
+    println!("  android  • Multi-ABI APK/AAB (requires Android SDK/NDK + JDK)");
+    if cfg!(target_os = "macos") {
+        println!("  macos    • Native AppKit .app / .dmg (arm64, x86_64, universal)");
+        println!("  ios      • Native UIKit staticlib / Xcode (requires iOS Rust targets + Xcode)");
+    } else if cfg!(target_os = "windows") {
+        println!("  windows  • Native Win32 .exe");
+    }
+    println!("  linux    • Planned (Wayland/X11 native host pending)");
 }
 
 fn install_and_launch_android_apk(
@@ -1131,38 +1594,290 @@ fn stream_android_logcat(adb: &Path, adb_port: Option<u16>, serial: &str) {
     }
 }
 
+fn build_ios_static_libs(
+    out_dir: &Path,
+    ios_out: &Path,
+    arch_flag: Option<&str>,
+) -> Result<(bool, bool), String> {
+    let build_device = !matches!(arch_flag, Some("sim" | "simulator" | "sim-x86_64"));
+    let build_sim = !matches!(arch_flag, Some("device" | "arm64"));
+
+    let run_cargo = |triple: &str| -> Result<PathBuf, String> {
+        println!(
+            "Building native crate `{}` for `ios` ({triple})...",
+            out_dir.display()
+        );
+        let status = Command::new("cargo")
+            .args(["build", "--release", "--lib", "--target", triple])
+            .current_dir(out_dir)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!(
+                "cargo build failed for `{triple}` (status {status}; install via `rustup target add {triple}`)"
+            ));
+        }
+        let lib_src = out_dir
+            .join("target")
+            .join(triple)
+            .join("release")
+            .join("libpingnative_app_aot.a");
+        if !lib_src.is_file() {
+            return Err(format!(
+                "Expected iOS static library at `{}`",
+                lib_src.display()
+            ));
+        }
+        Ok(lib_src)
+    };
+
+    if build_device {
+        let dev_lib = run_cargo("aarch64-apple-ios")?;
+        let dev_dir = ios_out.join("Libs").join("iphoneos");
+        fs::create_dir_all(&dev_dir).map_err(|e| e.to_string())?;
+        fs::copy(&dev_lib, dev_dir.join("libpingnative_app_aot.a")).map_err(|e| e.to_string())?;
+    }
+
+    if build_sim {
+        let sim_dir = ios_out.join("Libs").join("iphonesimulator");
+        fs::create_dir_all(&sim_dir).map_err(|e| e.to_string())?;
+        let sim_dst = sim_dir.join("libpingnative_app_aot.a");
+        match arch_flag {
+            Some("sim-x86_64") => {
+                let x86_lib = run_cargo("x86_64-apple-ios")?;
+                fs::copy(&x86_lib, &sim_dst).map_err(|e| e.to_string())?;
+            }
+            Some("sim" | "simulator") => {
+                let triple = if cfg!(target_arch = "aarch64") {
+                    "aarch64-apple-ios-sim"
+                } else {
+                    "x86_64-apple-ios"
+                };
+                let lib = run_cargo(triple)?;
+                fs::copy(&lib, &sim_dst).map_err(|e| e.to_string())?;
+            }
+            _ => {
+                let arm_sim = run_cargo("aarch64-apple-ios-sim")?;
+                let x86_sim = run_cargo("x86_64-apple-ios")?;
+                let lipo_status = Command::new("lipo")
+                    .arg("-create")
+                    .arg(&arm_sim)
+                    .arg(&x86_sim)
+                    .arg("-output")
+                    .arg(&sim_dst)
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                if !lipo_status.success() {
+                    return Err(format!(
+                        "lipo failed creating fat iOS Simulator staticlib ({lipo_status})"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok((build_device, build_sim))
+}
+
+fn build_ios_app(
+    app_dir: &Path,
+    out_dir: &Path,
+    cfg: &AppConfig,
+    arch_flag: Option<&str>,
+    release: bool,
+    build_ipa: bool,
+) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Err(
+            "Building iOS native static libraries and Xcode apps requires macOS with Xcode.".into(),
+        );
+    }
+    let _ = emit_app_from_dir(app_dir, out_dir, CompileTarget::Ios)?;
+    sync_ios_config(app_dir, cfg)?;
+    let ios_out = app_dir.join(".pingnative").join("ios");
+    let (build_device, build_sim) = build_ios_static_libs(out_dir, &ios_out, arch_flag)?;
+
+    let xcode_ok = Command::new("xcodebuild")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !xcode_ok {
+        return Err("Xcode (`xcodebuild`) is required to compile the iOS app bundle.".into());
+    }
+
+    let config_name = if release { "Release" } else { "Debug" };
+    let proj_path = ios_out.join("PingNative.xcodeproj");
+
+    if build_sim {
+        println!("Building iOS Simulator .app via Xcode ({config_name})...");
+        let status = Command::new("xcodebuild")
+            .arg("-project")
+            .arg(&proj_path)
+            .args([
+                "-scheme",
+                "PingNative",
+                "-sdk",
+                "iphonesimulator",
+                "-configuration",
+                config_name,
+                "-derivedDataPath",
+            ])
+            .arg(ios_out.join("build").join("sim"))
+            .arg("build")
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("xcodebuild iphonesimulator failed ({status})"));
+        }
+    }
+
+    if build_device {
+        println!("Building iOS Device (arm64) .app via Xcode ({config_name})...");
+        let mut cmd = Command::new("xcodebuild");
+        cmd.arg("-project")
+            .arg(&proj_path)
+            .args([
+                "-scheme",
+                "PingNative",
+                "-sdk",
+                "iphoneos",
+                "-configuration",
+                config_name,
+                "-derivedDataPath",
+            ])
+            .arg(ios_out.join("build").join("device"));
+        if env::var("PINGNATIVE_IOS_TEAM_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            cmd.args([
+                "CODE_SIGNING_ALLOWED=NO",
+                "CODE_SIGNING_REQUIRED=NO",
+                "CODE_SIGN_IDENTITY=",
+            ]);
+        }
+        cmd.arg("build");
+        let status = cmd.status().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("xcodebuild iphoneos failed ({status})"));
+        }
+    }
+
+    if build_ipa {
+        let team_id = env::var("PINGNATIVE_IOS_TEAM_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                "IPA export requires `PINGNATIVE_IOS_TEAM_ID` (and valid Apple signing certificates/provisioning profile)."
+                    .to_string()
+            })?;
+        let archive_path = ios_out.join("build").join("PingNative.xcarchive");
+        let export_dir = ios_out.join("build").join("ipa");
+        let archive_status = Command::new("xcodebuild")
+            .arg("-project")
+            .arg(&proj_path)
+            .args([
+                "-scheme",
+                "PingNative",
+                "-sdk",
+                "iphoneos",
+                "-configuration",
+                "Release",
+                "-archivePath",
+            ])
+            .arg(&archive_path)
+            .arg("archive")
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !archive_status.success() {
+            return Err(format!("xcodebuild archive failed ({archive_status})"));
+        }
+        let export_plist = ios_out.join("build").join("ExportOptions.plist");
+        let export_plist_body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>development</string>
+    <key>teamID</key>
+    <string>{team_id}</string>
+</dict>
+</plist>
+"#
+        );
+        fs::write(&export_plist, export_plist_body).map_err(|e| e.to_string())?;
+        let export_status = Command::new("xcodebuild")
+            .arg("-exportArchive")
+            .arg("-archivePath")
+            .arg(&archive_path)
+            .arg("-exportPath")
+            .arg(&export_dir)
+            .arg("-exportOptionsPlist")
+            .arg(&export_plist)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !export_status.success() {
+            return Err(format!(
+                "xcodebuild -exportArchive failed ({export_status})"
+            ));
+        }
+        println!("Exported iOS IPA -> {}", export_dir.display());
+    }
+
+    Ok(())
+}
+
 fn run_ios_dev_watcher(app_dir: &Path, out_dir: &Path) -> Result<(), String> {
     let try_ios_build_and_launch = |cfg: &AppConfig| {
         #[cfg(target_os = "macos")]
         {
-            let target_triple = if cfg!(target_arch = "aarch64") {
-                "aarch64-apple-ios-sim"
-            } else {
-                "x86_64-apple-ios"
-            };
-            let cargo_status = Command::new("cargo")
-                .args(["build", "--release", "--target", target_triple])
-                .current_dir(out_dir)
+            let ios_out = app_dir.join(".pingnative").join("ios");
+            if let Err(err) = build_ios_static_libs(out_dir, &ios_out, Some("sim")) {
+                term_log::log_warn(&format!("[PingNative] {err}"));
+                return;
+            }
+            let proj_path = ios_out.join("PingNative.xcodeproj");
+            let sim_build = ios_out.join("build").join("sim");
+            let xcode_status = Command::new("xcodebuild")
+                .arg("-project")
+                .arg(&proj_path)
+                .args([
+                    "-scheme",
+                    "PingNative",
+                    "-sdk",
+                    "iphonesimulator",
+                    "-configuration",
+                    "Debug",
+                    "-derivedDataPath",
+                ])
+                .arg(&sim_build)
+                .arg("build")
                 .status();
-            match cargo_status {
-                Ok(s) if s.success() => {
-                    term_log::log_success(&format!(
-                        "[PingNative] Built iOS static library for `{target_triple}`."
-                    ));
-                }
-                Ok(s) => {
-                    term_log::log_warn(&format!(
-                        "[PingNative] cargo iOS build exited with {s} (continuing watch)."
-                    ));
-                }
-                Err(e) => {
-                    term_log::log_error(&format!(
-                        "[PingNative] Failed to invoke cargo for iOS: {e}"
-                    ));
-                }
+            if !xcode_status.map(|s| s.success()).unwrap_or(false) {
+                term_log::log_warn(
+                    "[PingNative] xcodebuild iphonesimulator failed (continuing watch).",
+                );
+                return;
+            }
+            let sim_app = sim_build
+                .join("Build")
+                .join("Products")
+                .join("Debug-iphonesimulator")
+                .join("PingNative.app");
+            if sim_app.is_dir() {
+                let _ = Command::new("xcrun")
+                    .args(["simctl", "install", "booted"])
+                    .arg(&sim_app)
+                    .status();
             }
             let _ = Command::new("xcrun")
-                .args(["simctl", "launch", "booted", &cfg.package_name])
+                .args(["simctl", "launch", "booted", &cfg.bundle_id])
                 .status();
         }
         #[cfg(not(target_os = "macos"))]
@@ -1563,6 +2278,14 @@ fn sync_ios_config(app_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
     }
     fs::write(swift_path, swift_cfg).map_err(|e| e.to_string())?;
 
+    let public_src = app_dir.join("public");
+    if public_src.is_dir() {
+        copy_dir_recursive(&public_src, &ios_out.join("Resources").join("public"))
+            .map_err(|e| e.to_string())?;
+    } else {
+        fs::create_dir_all(ios_out.join("Resources").join("public")).map_err(|e| e.to_string())?;
+    }
+
     sync_ios_icons(app_dir, &ios_out, cfg)?;
 
     let mut plist_entries = String::new();
@@ -1592,39 +2315,67 @@ fn sync_ios_config(app_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
             "    <key>{key}</key>\n    <string>{desc}</string>\n"
         ));
     }
-    let escaped_ios_name = cfg
-        .app_name
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('"', "&quot;");
-    let escaped_ios_bundle = cfg
-        .bundle_id
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('"', "&quot;");
-    let escaped_ios_ver = cfg
-        .version
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('"', "&quot;");
+    let escaped_ios_name = xml_escape(&cfg.app_name);
+    let escaped_ios_bundle = xml_escape(&cfg.bundle_id);
+    let escaped_ios_ver = xml_escape(&cfg.version);
     let info_plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
     <key>CFBundleDisplayName</key>
     <string>{}</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
     <string>{}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>$(PRODUCT_NAME)</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>{}</string>
+    <key>CFBundleVersion</key>
+    <string>{}</string>
+    <key>LSRequiresIPhoneOS</key>
+    <true/>
+    <key>UILaunchScreen</key>
+    <dict/>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>Default Configuration</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>$(PRODUCT_MODULE_NAME).PingNativeSceneDelegate</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
 {}
 </dict>
 </plist>
 "#,
-        escaped_ios_name, escaped_ios_bundle, escaped_ios_ver, plist_entries
+        escaped_ios_name, escaped_ios_bundle, escaped_ios_ver, cfg.version_code, plist_entries
     );
     fs::write(ios_out.join("Info.plist"), info_plist).map_err(|e| e.to_string())?;
+    ios_proj::write_ios_xcodeproj(&ios_out, cfg)?;
 
     if cfg.firebase_enabled {
         let plist_src = app_dir.join(&cfg.google_service_info_plist);
@@ -1974,7 +2725,33 @@ Usage:
   pingnative devices
   pingnative routes --app <path>
   pingnative compile --app <path> [--out <dir>]
-  pingnative dev <desktop|android> --app <path> [-d <device-id>] [--abi arm64-v8a,x86_64]
-  pingnative build <desktop|android|ios> --app <path> [--out <dir>] [--abi arm64-v8a,x86_64,armeabi-v7a] [--aab] [--release]"
+  pingnative dev <desktop|macos|windows|linux|android|ios> --app <path> [-d <device-id>] [--abi arm64-v8a,x86_64]
+  pingnative build <desktop|macos|windows|linux|android|ios> --app <path> [--out <dir>] [--abi arm64-v8a,x86_64,armeabi-v7a] [--aab] [--release] [--arch arm64|x86_64|universal|device|sim] [--dmg] [--ipa] [--sign <identity>] [--notarize]"
     );
+}
+
+#[cfg(test)]
+mod macos_packaging_tests {
+    use super::*;
+
+    #[test]
+    fn generates_valid_macos_info_plist_with_escaped_fields() {
+        let cfg = AppConfig {
+            app_name: "Acme & Co".into(),
+            bundle_id: "com.acme.app".into(),
+            version: "1.2.3".into(),
+            version_code: 42,
+            native_permissions: vec!["camera".into(), "microphone".into()],
+            ..Default::default()
+        };
+        let exe = macos_bundle_base_name(&cfg.app_name);
+        assert_eq!(exe, "AcmeCo");
+        let plist = build_macos_info_plist(&cfg, &exe);
+        assert!(plist.contains("<string>Acme &amp; Co</string>"));
+        assert!(plist.contains("<string>com.acme.app</string>"));
+        assert!(plist.contains("<string>1.2.3</string>"));
+        assert!(plist.contains("<string>42</string>"));
+        assert!(plist.contains("NSCameraUsageDescription"));
+        assert!(plist.contains("NSHighResolutionCapable"));
+    }
 }
