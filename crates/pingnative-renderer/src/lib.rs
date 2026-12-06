@@ -37,6 +37,10 @@ pub enum DrawCommand {
         bold: bool,
         font_family: Option<String>,
     },
+    PushClip {
+        rect: LayoutRect,
+    },
+    PopClip,
 }
 
 pub fn build_display_list(layout: &LayoutNode) -> Vec<DrawCommand> {
@@ -486,14 +490,18 @@ fn collect_commands<'a>(
         }
     }
 
-    let child_clip = if node.style.overflow_hidden {
-        Some(match clip_rect {
+    let pushed_clip = if node.style.overflow_hidden && !node.children.is_empty() {
+        let clip_r = match clip_rect {
             Some(prev) => intersect_rect(rect, prev).unwrap_or(rect),
             None => rect,
-        })
+        };
+        out.push(DrawCommand::PushClip { rect: clip_r });
+        Some(clip_r)
     } else {
-        clip_rect
+        None
     };
+
+    let child_clip = pushed_clip.or(clip_rect);
 
     for child in &node.children {
         collect_commands(
@@ -506,6 +514,10 @@ fn collect_commands<'a>(
             eff_scroll,
             child_clip,
         );
+    }
+
+    if pushed_clip.is_some() {
+        out.push(DrawCommand::PopClip);
     }
 }
 
@@ -1362,5 +1374,48 @@ mod tests {
         assert!(btn_rect.y < 240.0);
         assert!(engine.touch_down(btn_rect.x + 10.0, btn_rect.y + 10.0));
         assert_eq!(engine.host.state.get_i64(0), 1);
+    }
+
+    #[test]
+    fn emits_push_pop_clip_and_handles_unicode_telugu_emoji_input() {
+        struct UnicodeClipApp;
+        impl NativeApp for UnicodeClipApp {
+            fn init_state(&self, state: &mut StateStore) {
+                state.init_slot(0, StateValue::Text(String::new()));
+            }
+            fn render(&self, state: &StateStore) -> RenderNode {
+                RenderNode::element(1, "div", "overflow-hidden w-64 h-12").with_children(vec![
+                    RenderNode::element(2, "input", "border border-slate-300 px-2 py-1")
+                        .with_text(state.get_text(0))
+                        .with_input_slot(0),
+                ])
+            }
+            fn dispatch(&mut self, _event: EventId, _state: &mut StateStore) {}
+        }
+
+        let mut engine = PingEngine::new(UnicodeClipApp, 400.0, 200.0);
+        assert!(matches!(
+            engine.commands().first(),
+            Some(DrawCommand::PushClip { .. })
+        ));
+        assert!(matches!(
+            engine.commands().last(),
+            Some(DrawCommand::PopClip)
+        ));
+
+        let r = engine.layout().unwrap().children[0].rect;
+        assert!(engine.touch_down(r.x + 8.0, r.y + 8.0));
+        // Insert Telugu script + emoji, navigate cursor cleanly on scalar boundaries:
+        assert!(engine.text_input("తెలుగు🚀"));
+        assert_eq!(engine.host.state.get_text(0), "తెలుగు🚀");
+        assert!(engine.key_down("ArrowLeft"));
+        assert!(engine.key_down("Backspace")); // deletes 'ు' before 🚀
+        assert_eq!(engine.host.state.get_text(0), "తెలుగ🚀");
+        assert!(engine.key_down("Home"));
+        assert!(engine.text_input("A "));
+        assert_eq!(engine.host.state.get_text(0), "A తెలుగ🚀");
+        assert!(engine.key_down("End"));
+        assert!(engine.key_down("Backspace"));
+        assert_eq!(engine.host.state.get_text(0), "A తెలుగ");
     }
 }

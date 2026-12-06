@@ -587,12 +587,33 @@ impl NativeRuntime {
             .files_root
             .as_ref()
             .ok_or_else(|| "UNAVAILABLE: native.filesystem app directory is not set".to_string())?;
+        std::fs::create_dir_all(root)
+            .map_err(|e| format!("HARDWARE_ERROR: Failed initializing app files directory: {e}"))?;
+        let root_canon = std::fs::canonicalize(root)
+            .map_err(|e| format!("HARDWARE_ERROR: Failed resolving app files root: {e}"))?;
+
         let trimmed = rel.trim();
         let candidate = Path::new(trimmed);
-        let mut clean = PathBuf::new();
+        let mut cur = root.clone();
         for comp in candidate.components() {
             match comp {
-                Component::Normal(p) => clean.push(p),
+                Component::Normal(p) => {
+                    cur.push(p);
+                    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            let link_canon = std::fs::canonicalize(&cur).map_err(|_| {
+                                "INVALID_ARGUMENT: Symlink inside app files dir could not be resolved safely"
+                                    .to_string()
+                            })?;
+                            if !link_canon.starts_with(&root_canon) {
+                                return Err(
+                                    "INVALID_ARGUMENT: Symlink escape outside app files directory"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(
@@ -601,7 +622,22 @@ impl NativeRuntime {
                 }
             }
         }
-        Ok(root.join(clean))
+        // Verify deepest existing ancestor is also strictly inside `root_canon`.
+        let mut check = cur.as_path();
+        while !check.exists() {
+            let Some(parent) = check.parent() else {
+                break;
+            };
+            check = parent;
+        }
+        if check.exists() {
+            let check_canon = std::fs::canonicalize(check)
+                .map_err(|e| format!("HARDWARE_ERROR: Failed canonicalizing path: {e}"))?;
+            if !check_canon.starts_with(&root_canon) {
+                return Err("INVALID_ARGUMENT: Resolved path escapes app files directory".into());
+            }
+        }
+        Ok(cur)
     }
 
     pub fn fs_write(&self, rel: &str, content: &str) -> Result<(), String> {
@@ -1087,7 +1123,8 @@ pub fn is_compile_time_unavailable(target: CompileTarget, module: &str) -> bool 
     !caps.supported || !caps.implemented
 }
 
-/// Executes an HTTP request specified as `"url"` or `"METHOD|url|body"` using std TCP HTTP/1.1.
+/// Executes an HTTP/HTTPS request specified as `"url"` or `"METHOD|url|body"`.
+/// Uses WinHTTP (OS certificate store + TLS) for HTTPS on Windows and std TCP HTTP/1.1 for local/plain HTTP.
 pub fn http_fetch_arg(arg: &str) -> Result<String, String> {
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
@@ -1104,12 +1141,14 @@ pub fn http_fetch_arg(arg: &str) -> Result<String, String> {
         _ => ("GET".to_string(), arg.trim(), ""),
     };
 
-    let Some(rest) = url.strip_prefix("http://") else {
-        if url.starts_with("https://") {
-            return Err("UNSUPPORTED: HTTPS fetch on Windows desktop requires native TLS client; use HTTP or mobile Android/iOS host".into());
-        }
-        return Err(format!("INVALID_ARGUMENT: Invalid HTTP URL `{url}`"));
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("INVALID_ARGUMENT: Invalid HTTP(S) URL `{url}`"));
     };
+
     let (host_port, path) = match rest.split_once('/') {
         Some((hp, p)) => (hp, format!("/{p}")),
         None => (rest, "/".to_string()),
@@ -1120,8 +1159,21 @@ pub fn http_fetch_arg(arg: &str) -> Result<String, String> {
             p.parse::<u16>()
                 .map_err(|_| "INVALID_ARGUMENT: Invalid port".to_string())?,
         ),
-        None => (host_port, 80u16),
+        None => (host_port, if https { 443u16 } else { 80u16 }),
     };
+
+    if https {
+        #[cfg(target_os = "windows")]
+        {
+            return win32::winhttp_fetch(&method, host, port, &path, true, req_body);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (method, host, port, path, req_body);
+            return Err("UNSUPPORTED: Direct HTTPS fetch in core test runner uses platform URLSession/HttpURLConnection on mobile".into());
+        }
+    }
+
     let addr = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("HARDWARE_ERROR: DNS lookup failed for {host}: {e}"))?
@@ -1238,6 +1290,197 @@ mod win32 {
         fn GlobalLock(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
         fn GlobalUnlock(hmem: *mut core::ffi::c_void) -> i32;
         fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            h_module: *mut core::ffi::c_void,
+            lp_proc_name: *const u8,
+        ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+
+    pub fn winhttp_fetch(
+        method: &str,
+        host: &str,
+        port: u16,
+        path: &str,
+        https: bool,
+        req_body: &str,
+    ) -> Result<String, String> {
+        use core::ffi::c_void;
+        use std::ptr::null;
+
+        type HInternet = *mut c_void;
+        type FnWinHttpOpen =
+            unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> HInternet;
+        type FnWinHttpSetTimeouts = unsafe extern "system" fn(HInternet, i32, i32, i32, i32) -> i32;
+        type FnWinHttpConnect =
+            unsafe extern "system" fn(HInternet, *const u16, u16, u32) -> HInternet;
+        type FnWinHttpOpenRequest = unsafe extern "system" fn(
+            HInternet,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const *const u16,
+            u32,
+        ) -> HInternet;
+        type FnWinHttpSendRequest = unsafe extern "system" fn(
+            HInternet,
+            *const u16,
+            u32,
+            *mut c_void,
+            u32,
+            u32,
+            usize,
+        ) -> i32;
+        type FnWinHttpReceiveResponse = unsafe extern "system" fn(HInternet, *mut c_void) -> i32;
+        type FnWinHttpQueryHeaders = unsafe extern "system" fn(
+            HInternet,
+            u32,
+            *const u16,
+            *mut c_void,
+            *mut u32,
+            *mut u32,
+        ) -> i32;
+        type FnWinHttpReadData =
+            unsafe extern "system" fn(HInternet, *mut c_void, u32, *mut u32) -> i32;
+        type FnWinHttpCloseHandle = unsafe extern "system" fn(HInternet) -> i32;
+
+        fn to_wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        unsafe {
+            let dll = to_wide("winhttp.dll");
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() {
+                return Err("HARDWARE_ERROR: Failed loading winhttp.dll".into());
+            }
+            macro_rules! sym {
+                ($name:literal, $ty:ty) => {{
+                    let p = GetProcAddress(hmod, concat!($name, "\0").as_ptr());
+                    if p.is_null() {
+                        return Err(concat!("HARDWARE_ERROR: Missing ", $name).into());
+                    }
+                    std::mem::transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+            let open = sym!("WinHttpOpen", FnWinHttpOpen);
+            let set_timeouts = sym!("WinHttpSetTimeouts", FnWinHttpSetTimeouts);
+            let connect = sym!("WinHttpConnect", FnWinHttpConnect);
+            let open_req = sym!("WinHttpOpenRequest", FnWinHttpOpenRequest);
+            let send_req = sym!("WinHttpSendRequest", FnWinHttpSendRequest);
+            let recv_resp = sym!("WinHttpReceiveResponse", FnWinHttpReceiveResponse);
+            let query_hdr = sym!("WinHttpQueryHeaders", FnWinHttpQueryHeaders);
+            let read_data = sym!("WinHttpReadData", FnWinHttpReadData);
+            let close_handle = sym!("WinHttpCloseHandle", FnWinHttpCloseHandle);
+
+            let ua = to_wide("PingNative/1.0");
+            // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY = 4
+            let session = open(ua.as_ptr(), 4, null(), null(), 0);
+            if session.is_null() {
+                return Err(format!(
+                    "HARDWARE_ERROR: WinHttpOpen failed ({})",
+                    GetLastError()
+                ));
+            }
+            let _ = set_timeouts(session, 5000, 5000, 10000, 10000);
+
+            let host_w = to_wide(host);
+            let conn = connect(session, host_w.as_ptr(), port, 0);
+            if conn.is_null() {
+                let err = GetLastError();
+                let _ = close_handle(session);
+                return Err(format!("HARDWARE_ERROR: WinHttpConnect failed ({err})"));
+            }
+
+            let verb_w = to_wide(method);
+            let path_w = to_wide(path);
+            // WINHTTP_FLAG_SECURE = 0x00800000 (uses Windows OS TLS cert validation)
+            let flags = if https { 0x0080_0000 } else { 0 };
+            let req = open_req(
+                conn,
+                verb_w.as_ptr(),
+                path_w.as_ptr(),
+                null(),
+                null(),
+                null(),
+                flags,
+            );
+            if req.is_null() {
+                let err = GetLastError();
+                let _ = close_handle(conn);
+                let _ = close_handle(session);
+                return Err(format!("HARDWARE_ERROR: WinHttpOpenRequest failed ({err})"));
+            }
+
+            let hdr_w = to_wide("Content-Type: application/json\r\n");
+            let has_body = !req_body.is_empty();
+            let (hdr_ptr, hdr_len, body_ptr, body_len) = if has_body {
+                (
+                    hdr_w.as_ptr(),
+                    (hdr_w.len() - 1) as u32,
+                    req_body.as_ptr() as *mut c_void,
+                    req_body.len() as u32,
+                )
+            } else {
+                (null(), 0, null_mut(), 0)
+            };
+
+            if send_req(req, hdr_ptr, hdr_len, body_ptr, body_len, body_len, 0) == 0 {
+                let err = GetLastError();
+                let _ = close_handle(req);
+                let _ = close_handle(conn);
+                let _ = close_handle(session);
+                return Err(format!("HARDWARE_ERROR: TLS/HTTP send failed ({err})"));
+            }
+            if recv_resp(req, null_mut()) == 0 {
+                let err = GetLastError();
+                let _ = close_handle(req);
+                let _ = close_handle(conn);
+                let _ = close_handle(session);
+                return Err(format!("HARDWARE_ERROR: HTTP receive failed ({err})"));
+            }
+
+            // WINHTTP_QUERY_STATUS_CODE (19) | WINHTTP_QUERY_FLAG_NUMBER (0x20000000)
+            let mut status: u32 = 500;
+            let mut status_sz: u32 = std::mem::size_of::<u32>() as u32;
+            let _ = query_hdr(
+                req,
+                19 | 0x2000_0000,
+                null(),
+                (&mut status as *mut u32).cast::<c_void>(),
+                &mut status_sz,
+                null_mut(),
+            );
+
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let mut read: u32 = 0;
+                if read_data(
+                    req,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf.len() as u32,
+                    &mut read,
+                ) == 0
+                    || read == 0
+                {
+                    break;
+                }
+                out.extend_from_slice(&buf[..read as usize]);
+            }
+
+            let _ = close_handle(req);
+            let _ = close_handle(conn);
+            let _ = close_handle(session);
+
+            let body = String::from_utf8_lossy(&out).into_owned();
+            if status >= 400 {
+                return Err(format!("HTTP {status}: {}", body.trim()));
+            }
+            Ok(body)
+        }
     }
 
     pub fn alert(title: &str, message: &str) {
@@ -1454,5 +1697,41 @@ mod tests {
 
         let err = http_fetch_arg(&format!("http://127.0.0.1:{port}/err")).expect_err("500 error");
         assert!(err.contains("HTTP 500"));
+    }
+
+    #[test]
+    fn filesystem_blocks_traversal_and_symlink_escapes() {
+        let base = std::env::temp_dir().join(format!("pingnative_fs_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("sandbox_files");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_secret = outside_dir.join("secret.txt");
+        std::fs::write(&outside_secret, "TOP_SECRET").unwrap();
+
+        let rt = NativeRuntime {
+            files_root: Some(root.clone()),
+            ..Default::default()
+        };
+
+        assert!(rt.fs_write("../pwn.txt", "x").is_err());
+        assert!(rt.fs_write("nested/../../pwn.txt", "x").is_err());
+        assert!(rt.fs_read("/etc/passwd").is_err());
+        assert!(rt.fs_read("C:\\Windows\\win.ini").is_err());
+
+        // Attempt symlink escape (only runs if host OS allows creating symlinks cleanly).
+        let link_path = root.join("escape_link.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside_secret, &link_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside_secret, &link_path).is_ok();
+        if linked {
+            assert!(rt.fs_read("escape_link.txt").is_err());
+            assert!(rt.fs_write("escape_link.txt", "overwrite").is_err());
+            assert!(!rt.fs_exists("escape_link.txt"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

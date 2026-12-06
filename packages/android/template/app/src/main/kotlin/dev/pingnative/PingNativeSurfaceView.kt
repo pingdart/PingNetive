@@ -199,6 +199,15 @@ class PingNativeSurfaceView(context: Context) : View(context) {
             val fontFamily: String?,
             val text: String,
         ) : DevDrawCmd()
+
+        data class PushClip(
+            val x: Float,
+            val y: Float,
+            val w: Float,
+            val h: Float,
+        ) : DevDrawCmd()
+
+        data object PopClip : DevDrawCmd()
     }
 
     private data class DevNativeCall(
@@ -487,6 +496,22 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                             )
                         )
                     }
+                }
+                line.startsWith("CLIP ") -> {
+                    val p = line.split(' ')
+                    if (p.size >= 5) {
+                        cmds.add(
+                            DevDrawCmd.PushClip(
+                                p[1].toFloatOrNull() ?: 0f,
+                                p[2].toFloatOrNull() ?: 0f,
+                                p[3].toFloatOrNull() ?: 0f,
+                                p[4].toFloatOrNull() ?: 0f,
+                            )
+                        )
+                    }
+                }
+                line == "POPCLIP" -> {
+                    cmds.add(DevDrawCmd.PopClip)
                 }
                 line.startsWith("NC ") -> {
                     val p = line.split(" ", limit = 4)
@@ -967,6 +992,7 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         canvas.scale(density, density)
 
         if (activeDev != null) {
+            var clipDepth = 0
             for (cmd in activeDev.commands) {
                 when (cmd) {
                     is DevDrawCmd.FillRect ->
@@ -977,11 +1003,27 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                         canvas, cmd.x, cmd.y, cmd.boxX, cmd.boxY, cmd.boxW, cmd.boxH,
                         cmd.centerX, cmd.centerY, cmd.fontSize, cmd.bold, cmd.argb, cmd.fontFamily, cmd.text
                     )
+                    is DevDrawCmd.PushClip -> {
+                        canvas.save()
+                        canvas.clipRect(cmd.x, cmd.y, cmd.x + cmd.w, cmd.y + cmd.h)
+                        clipDepth++
+                    }
+                    is DevDrawCmd.PopClip -> {
+                        if (clipDepth > 0) {
+                            canvas.restore()
+                            clipDepth--
+                        }
+                    }
                 }
+            }
+            while (clipDepth > 0) {
+                canvas.restore()
+                clipDepth--
             }
         } else {
             val count = PingNativeBridge.nativeCommandCount(handle)
             Log.d(tag, "onDraw frame commands=$count density=$density safeTopPx=$insetTopPx")
+            var clipDepth = 0
             for (i in 0 until count) {
                 val kind = PingNativeBridge.nativeCommandKind(handle, i)
                 PingNativeBridge.nativeCommandMetrics(handle, i, metricsBuf)
@@ -1008,7 +1050,22 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                             fontSize, bold, argb, fontFamily, text
                         )
                     }
+                    3 -> {
+                        canvas.save()
+                        canvas.clipRect(x, y, x + w, y + h)
+                        clipDepth++
+                    }
+                    4 -> {
+                        if (clipDepth > 0) {
+                            canvas.restore()
+                            clipDepth--
+                        }
+                    }
                 }
+            }
+            while (clipDepth > 0) {
+                canvas.restore()
+                clipDepth--
             }
         }
 

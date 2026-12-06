@@ -214,6 +214,9 @@ extern "system" {
     fn GetTextExtentPoint32W(hdc: HDC, lpString: *const u16, c: i32, psizl: *mut SIZE) -> BOOL;
     fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;
+    fn SaveDC(hdc: HDC) -> i32;
+    fn RestoreDC(hdc: HDC, nSavedDC: i32) -> BOOL;
+    fn IntersectClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
 }
 
 #[repr(C)]
@@ -504,6 +507,7 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
         }
 
         let mut graphics: Option<*mut c_void> = None;
+        let mut clip_stack: Vec<i32> = Vec::new();
         let flush_gdip = |gfx_opt: &mut Option<*mut c_void>| {
             if let (Some(g), Some(gfx)) = (gdip, gfx_opt.take()) {
                 unsafe {
@@ -666,9 +670,30 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                     SelectObject(hdc, old_f);
                     DeleteObject(font);
                 },
+                DrawCommand::PushClip { rect } => unsafe {
+                    flush_gdip(&mut graphics);
+                    let saved = SaveDC(hdc);
+                    clip_stack.push(saved);
+                    let x1 = (rect.x * s).floor() as i32;
+                    let y1 = (rect.y * s).floor() as i32;
+                    let x2 = ((rect.x + rect.width) * s).ceil() as i32;
+                    let y2 = ((rect.y + rect.height) * s).ceil() as i32;
+                    let _ = IntersectClipRect(hdc, x1, y1, x2, y2);
+                },
+                DrawCommand::PopClip => unsafe {
+                    flush_gdip(&mut graphics);
+                    if let Some(saved) = clip_stack.pop() {
+                        let _ = RestoreDC(hdc, saved);
+                    }
+                },
             }
         }
 
+        while let Some(saved) = clip_stack.pop() {
+            unsafe {
+                let _ = RestoreDC(hdc, saved);
+            }
+        }
         flush_gdip(&mut graphics);
     }
 }

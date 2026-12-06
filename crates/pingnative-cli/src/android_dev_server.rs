@@ -187,6 +187,15 @@ impl LiveDevState {
                         escaped
                     ));
                 }
+                DrawCommand::PushClip { rect } => {
+                    out.push_str(&format!(
+                        "CLIP {} {} {} {}\n",
+                        rect.x, rect.y, rect.width, rect.height
+                    ));
+                }
+                DrawCommand::PopClip => {
+                    out.push_str("POPCLIP\n");
+                }
             }
         }
         for nc in self.engine.drain_native_calls() {

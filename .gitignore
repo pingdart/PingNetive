@@ -6,13 +6,15 @@
 # Node / pnpm / Next.js
 **/node_modules/
 **/.next/
+**/out/
+**/.pnpm-store/
 **/.pingnative/
 **/*.tsbuildinfo
 next-env.d.ts
 pnpm-debug.log*
 npm-debug.log*
 
-# Android / Gradle / NDK build outputs
+# Android / Gradle / NDK / signing artifacts
 **/.gradle/
 **/build/
 **/.cxx/
@@ -22,11 +24,30 @@ npm-debug.log*
 *.so
 *.a
 *.o
+*.jks
+*.keystore
+
+# iOS / Xcode build & signing artifacts
+DerivedData/
+.build/
+*.ipa
+*.p12
+*.mobileprovision
 
 # Generated app native builds (template lives in packages/android & packages/ios)
 examples/*/android/
 examples/*/ios/
 
-# OS & editor junk
+# Environment variables, certificates & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+google-services.json
+GoogleService-Info.plist
+
+# Logs, OS & editor junk
+*.log
 .DS_Store
 Thumbs.db

@@ -250,14 +250,6 @@ public final class PingNativeView: UIView, UIKeyInput {
         }
     }
 
-    public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard let touch = touches.first, let handle = engineHandle else { return }
-        let dy = Float(touch.previousLocation(in: self).y - touch.location(in: self).y)
-        if abs(dy) > 0.5 && pingnative_engine_scroll_by(handle, dy) {
-            setNeedsDisplay()
-        }
-    }
-
     public override func draw(_ rect: CGRect) {
         _ = PingNativeView.fontsRegistered
         guard let ctx = UIGraphicsGetCurrentContext(), let handle = engineHandle else { return }
@@ -278,6 +270,7 @@ public final class PingNativeView: UIView, UIKeyInput {
         ctx.translateBy(x: insets.left, y: insets.top)
 
         let count = pingnative_engine_command_count(handle)
+        var clipDepth = 0
         for idx in 0..<count {
             guard let cmdPtr = pingnative_engine_command_at(handle, idx) else { continue }
             let cmd = cmdPtr.pointee
@@ -366,9 +359,22 @@ public final class PingNativeView: UIView, UIKeyInput {
                         : CGFloat(cmd.y)
                     str.draw(at: CGPoint(x: drawX, y: drawY), withAttributes: attrs)
                 }
+            case PING_CMD_PUSH_CLIP:
+                ctx.saveGState()
+                ctx.clip(to: CGRect(x: CGFloat(cmd.x), y: CGFloat(cmd.y), width: CGFloat(cmd.width), height: CGFloat(cmd.height)))
+                clipDepth += 1
+            case PING_CMD_POP_CLIP:
+                if clipDepth > 0 {
+                    ctx.restoreGState()
+                    clipDepth -= 1
+                }
             default:
                 break
             }
+        }
+        while clipDepth > 0 {
+            ctx.restoreGState()
+            clipDepth -= 1
         }
         ctx.restoreGState()
     }
