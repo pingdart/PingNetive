@@ -30,7 +30,7 @@
 ## Phase 2 — Compiler, Runtime, Input, Scroll & Network Stabilization (P0)
 > None of the tasks below are marked `[x]` until local `cargo test`, `tsc`, and target device runs pass.
 - [ ] **Task 1 — Compiler correctness (`P0-001`..`P0-002`)** *(Partial: strict `PING-E1001..E1007`, `<`/`<=`/`>`/`>=`/`%`/`.length` implemented & `clippy` clean; official `tsc` compiler API AST/type checking, dynamic objects/arrays, loops, closures, spread still pending)*.
-- [ ] **Task 2 — Async runtime & `fetch` (`P0-003`)** *(Partial: `request_id`/`on_reject_event`/`cancel_async`, HTTP `fetch` (`TcpStream`/`HttpURLConnection`/`URLSession`), `.json()`, and `try/catch` around `fetch` implemented & `clippy` clean; general JS Promise state machines, timeouts/headers config, and Windows HTTPS TLS still pending)*.
+- [ ] **Task 2 — Async runtime & `fetch` (`P0-003`)** *(Partial: `request_id`/`on_reject_event`/`cancel_async`, HTTP/HTTPS `fetch` (`winhttp.dll` OS TLS on Windows, `HttpURLConnection` on Android, `URLSession` on iOS), `.json()`, and `try/catch` around `fetch` implemented & `clippy` clean; general JS Promise state machines, timeouts/headers config, and shared `reqwest`+`rustls` evaluation still pending)*.
 - [ ] **Task 3 — React compatibility** *(Pending: scalar `useState` + controlled `<input onChange>` + `<form onSubmit>` implemented; object/array `useState`, `useEffect`/`useRef`/`useContext`/`useMemo`/`useCallback`/`useReducer`, and dynamic list rendering remain open)*.
 - [ ] **Task 4 — Native API correctness (`P0-004`, `P0-005`)** *(Partial: `NativeCapabilities` method-level honesty (`get_method_capabilities`), `Windows` `haptics`/`toast` honest disablement, `filesystem` `std::fs` sandbox separation from `Stor`, iOS `NWPathMonitor`, and Web `secureStorage` disablement implemented; real Keystore/Keychain/DPAPI, `camera`, `bluetoothLE`, `geolocation`, `microphone`, and Android `BiometricPrompt` remain pending)*.
 - [ ] **Task 5 — Functional Native UI** *(Partial: `<input>` focus/caret/password masking/keyboard/IME & vertical viewport scrolling/`overflow-hidden` culling implemented; image/SVG decoding, nested/horizontal scroll, gradients/animations, text range selection, and accessibility semantics remain pending)*.
@@ -38,8 +38,22 @@
 
 ---
 
-## Phase 3 — Unified Rendering Engine & PingCSS (P0/P1)
-- [ ] **Scroll & Clip**: Add `ScrollContainer` / `ClipRect` `DrawCommand` variants and gesture scroll physics (`overflow-y-auto`, `overflow-x-auto`) in `pingnative-renderer` + host views.
+## Phase 3 — Functional Cross-Platform Application Foundation (`0 / 10 Complete`)
+- [ ] **All Rust workspace tests passing** (`cargo test -p pingnative-compiler compiles_native_device_api_calls_and_runtime_availability` + full `cargo test --workspace`).
+- [ ] **HTTPS and production networking**: Evaluate shared `reqwest` + `rustls` (or complete headers/auth/redirects/timeouts across OS backends).
+- [ ] **React object and array state**: Structured reactive state beyond scalar slots.
+- [ ] **React lifecycle hooks**: `useEffect` + cleanup, `useRef`, `useContext`, `useMemo`, `useCallback`, `useReducer`.
+- [ ] **Dynamic list rendering**: Runtime `.map()`, filtering, and stable keys over fetched arrays.
+- [ ] **Secure storage**: Real Android Keystore / EncryptedSharedPreferences, Apple Keychain, and Windows DPAPI.
+- [ ] **Image rendering**: PNG, JPEG, WebP, and SVG decoding + `DrawCommand::DrawImage`.
+- [ ] **Dynamic routing**: `[param]` route matching, `useRouter`/`useParams`/`useSearchParams`, navigation history stack, and deep linking.
+- [ ] **Android standalone release verification**: Multi-ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`) APK build + physical device verification (offline & online).
+- [ ] **iOS standalone release verification**: Xcode build + Simulator/device execution verification on macOS.
+
+---
+
+## Phase 3B — Unified Rendering Engine & PingCSS (P0/P1)
+- [ ] **Vertical Scroll & Drawing Clipping (Base)** *(Implemented & clippy clean; awaiting `cargo test` & device check)*: Viewport `scroll_y`/`scroll_by` + `PushClip`/`PopClip` implemented (`overflow-hidden` bounds + canvas/DC clip stack); nested `overflow-y-auto` / `overflow-x-auto` containers & inertial fling remain open.
 - [ ] **Images & Icons**: Add image decoding (`<img>`, `next/image` subset, SVG/PNG/JPEG) and `DrawCommand::DrawImage`.
 - [ ] **Visual Fidelity**: Add box shadows, gradients, opacity layers, transforms (`translate`/`scale`/`rotate`), and frame-based transitions/animations (`PingCSS`).
 - [ ] **Text Input & Accessibility**: Add interactive text field caret/selection/IME bridge and semantic accessibility nodes (TalkBack / VoiceOver / UIA).

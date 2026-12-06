@@ -1351,29 +1351,60 @@ mod win32 {
         }
 
         unsafe {
-            let dll = to_wide("winhttp.dll");
-            let hmod = LoadLibraryW(dll.as_ptr());
-            if hmod.is_null() {
-                return Err("HARDWARE_ERROR: Failed loading winhttp.dll".into());
+            struct WinHttpApi {
+                open: FnWinHttpOpen,
+                set_timeouts: FnWinHttpSetTimeouts,
+                connect: FnWinHttpConnect,
+                open_req: FnWinHttpOpenRequest,
+                send_req: FnWinHttpSendRequest,
+                recv_resp: FnWinHttpReceiveResponse,
+                query_hdr: FnWinHttpQueryHeaders,
+                read_data: FnWinHttpReadData,
+                close_handle: FnWinHttpCloseHandle,
             }
-            macro_rules! sym {
-                ($name:literal, $ty:ty) => {{
-                    let p = GetProcAddress(hmod, concat!($name, "\0").as_ptr());
-                    if p.is_null() {
-                        return Err(concat!("HARDWARE_ERROR: Missing ", $name).into());
-                    }
-                    std::mem::transmute::<*mut c_void, $ty>(p)
-                }};
-            }
-            let open = sym!("WinHttpOpen", FnWinHttpOpen);
-            let set_timeouts = sym!("WinHttpSetTimeouts", FnWinHttpSetTimeouts);
-            let connect = sym!("WinHttpConnect", FnWinHttpConnect);
-            let open_req = sym!("WinHttpOpenRequest", FnWinHttpOpenRequest);
-            let send_req = sym!("WinHttpSendRequest", FnWinHttpSendRequest);
-            let recv_resp = sym!("WinHttpReceiveResponse", FnWinHttpReceiveResponse);
-            let query_hdr = sym!("WinHttpQueryHeaders", FnWinHttpQueryHeaders);
-            let read_data = sym!("WinHttpReadData", FnWinHttpReadData);
-            let close_handle = sym!("WinHttpCloseHandle", FnWinHttpCloseHandle);
+
+            static API: std::sync::OnceLock<Result<WinHttpApi, String>> =
+                std::sync::OnceLock::new();
+            let fns = API.get_or_init(|| {
+                let dll = to_wide("winhttp.dll");
+                let hmod = LoadLibraryW(dll.as_ptr());
+                if hmod.is_null() {
+                    return Err("HARDWARE_ERROR: Failed loading winhttp.dll".into());
+                }
+                macro_rules! sym {
+                    ($name:literal, $ty:ty) => {{
+                        let p = GetProcAddress(hmod, concat!($name, "\0").as_ptr());
+                        if p.is_null() {
+                            return Err(concat!("HARDWARE_ERROR: Missing ", $name).into());
+                        }
+                        std::mem::transmute::<*mut c_void, $ty>(p)
+                    }};
+                }
+                Ok(WinHttpApi {
+                    open: sym!("WinHttpOpen", FnWinHttpOpen),
+                    set_timeouts: sym!("WinHttpSetTimeouts", FnWinHttpSetTimeouts),
+                    connect: sym!("WinHttpConnect", FnWinHttpConnect),
+                    open_req: sym!("WinHttpOpenRequest", FnWinHttpOpenRequest),
+                    send_req: sym!("WinHttpSendRequest", FnWinHttpSendRequest),
+                    recv_resp: sym!("WinHttpReceiveResponse", FnWinHttpReceiveResponse),
+                    query_hdr: sym!("WinHttpQueryHeaders", FnWinHttpQueryHeaders),
+                    read_data: sym!("WinHttpReadData", FnWinHttpReadData),
+                    close_handle: sym!("WinHttpCloseHandle", FnWinHttpCloseHandle),
+                })
+            });
+            let fns = match fns {
+                Ok(f) => f,
+                Err(e) => return Err(e.clone()),
+            };
+            let open = fns.open;
+            let set_timeouts = fns.set_timeouts;
+            let connect = fns.connect;
+            let open_req = fns.open_req;
+            let send_req = fns.send_req;
+            let recv_resp = fns.recv_resp;
+            let query_hdr = fns.query_hdr;
+            let read_data = fns.read_data;
+            let close_handle = fns.close_handle;
 
             let ua = to_wide("PingNative/1.0");
             // WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY = 4
