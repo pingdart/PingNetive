@@ -2,6 +2,7 @@
 
 pub mod c_abi;
 pub mod layout;
+pub mod svg;
 #[cfg(target_os = "windows")]
 pub mod win32_font;
 #[cfg(target_os = "windows")]
@@ -41,6 +42,15 @@ pub enum DrawCommand {
         rect: LayoutRect,
     },
     PopClip,
+    DrawImage {
+        rect: LayoutRect,
+        src: String,
+        border_radius: f32,
+    },
+    DrawSvg {
+        rect: LayoutRect,
+        markup: String,
+    },
 }
 
 pub fn build_display_list(layout: &LayoutNode) -> Vec<DrawCommand> {
@@ -268,6 +278,24 @@ fn collect_commands<'a>(
     let mut scrolled_node = node.clone();
     scrolled_node.rect = rect;
     emit_border_commands(&scrolled_node, opacity, out);
+
+    if let Some(src) = &node.image_src {
+        if rect.width > 0.0 && rect.height > 0.0 {
+            out.push(DrawCommand::DrawImage {
+                rect,
+                src: src.clone(),
+                border_radius: node.style.border_radius,
+            });
+        }
+    }
+    if let Some(markup) = &node.svg_markup {
+        if rect.width > 0.0 && rect.height > 0.0 {
+            out.push(DrawCommand::DrawSvg {
+                rect,
+                markup: markup.clone(),
+            });
+        }
+    }
 
     let is_focused = focused_input_id == Some(node.id);
     if is_focused {
@@ -580,6 +608,44 @@ fn hit_test_inner(
     layout.on_click
 }
 
+fn hit_test_nav_scrolled(layout: &LayoutNode, x: f32, y: f32, scroll_y: f32) -> Option<String> {
+    let mut overlays = Vec::new();
+    collect_overlay_nodes(layout, &mut overlays);
+    overlays.sort_by_key(|n| n.style.z_index);
+    for overlay in overlays.into_iter().rev() {
+        if let Some(hit) = hit_test_nav_inner(overlay, x, y, true, 0.0) {
+            return Some(hit);
+        }
+    }
+    hit_test_nav_inner(layout, x, y, false, scroll_y)
+}
+
+fn hit_test_nav_inner(
+    layout: &LayoutNode,
+    x: f32,
+    y: f32,
+    in_overlay: bool,
+    scroll_y: f32,
+) -> Option<String> {
+    if layout.style.display_none || (!in_overlay && is_overlay_node(layout)) {
+        return None;
+    }
+    let eff_scroll = if layout.style.position_fixed {
+        0.0
+    } else {
+        scroll_y
+    };
+    if !layout.rect.contains(x, y + eff_scroll) {
+        return None;
+    }
+    for child in layout.children.iter().rev() {
+        if let Some(hit) = hit_test_nav_inner(child, x, y, in_overlay, eff_scroll) {
+            return Some(hit);
+        }
+    }
+    layout.on_click_nav.clone()
+}
+
 fn find_input_at_point(layout: &LayoutNode, x: f32, y: f32, scroll_y: f32) -> Option<&LayoutNode> {
     if layout.style.display_none {
         return None;
@@ -761,12 +827,16 @@ impl<A: NativeApp> PingEngine<A> {
             .last_layout
             .as_ref()
             .and_then(|layout| hit_test_scrolled(layout, x, y, scroll_y));
+        let nav_href = self
+            .last_layout
+            .as_ref()
+            .and_then(|layout| hit_test_nav_scrolled(layout, x, y, scroll_y));
         let mut dirty = false;
         if let Some(ev) = event {
             dirty = self.host.trigger(ev);
-            for deferred in self.host.state.native.drain_deferred_events() {
-                dirty |= self.host.trigger(EventId(deferred));
-            }
+        } else if let Some(href) = nav_href {
+            self.host.state.nav_push(href);
+            dirty = self.host.trigger(EventId(0)) || self.host.state.is_dirty();
         }
         if dirty || focus_changed {
             self.relayout();
@@ -1417,5 +1487,38 @@ mod tests {
         assert!(engine.key_down("End"));
         assert!(engine.key_down("Backspace"));
         assert_eq!(engine.host.state.get_text(0), "A తెలుగ");
+    }
+
+    #[test]
+    fn emits_draw_image_and_parses_svg_vector_primitives() {
+        struct MediaApp;
+        impl NativeApp for MediaApp {
+            fn init_state(&self, _state: &mut StateStore) {}
+            fn render(&self, _state: &StateStore) -> RenderNode {
+                RenderNode::element(1, "div", "flex flex-col p-4 gap-2").with_children(vec![
+                    RenderNode::element(2, "img", "w-16 h-16 rounded-lg")
+                        .with_image_src("/avatar.png"),
+                    RenderNode::element(3, "svg", "w-6 h-6")
+                        .with_svg_markup("<svg viewBox=\"0 0 24 24\"><rect x=\"2\" y=\"2\" width=\"20\" height=\"20\" fill=\"#2563EB\"/><circle cx=\"12\" cy=\"12\" r=\"6\" fill=\"#FFFFFF\"/><path d=\"M4 12 L10 18 L20 6\" stroke=\"#10B981\"/></svg>"),
+                ])
+            }
+            fn dispatch(&mut self, _event: EventId, _state: &mut StateStore) {}
+        }
+
+        let engine = PingEngine::new(MediaApp, 320.0, 240.0);
+        assert!(engine.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::DrawImage { src, .. } if src == "/avatar.png"
+        )));
+        let svg_cmd = engine.commands().iter().find_map(|c| match c {
+            DrawCommand::DrawSvg { rect, markup } => Some((*rect, markup.as_str())),
+            _ => None,
+        });
+        let (rect, markup) = svg_cmd.expect("expected DrawSvg command");
+        let prims = svg::parse_svg_primitives(markup, rect);
+        assert_eq!(prims.len(), 3);
+        assert!(matches!(prims[0], svg::SvgPrimitive::Rect { .. }));
+        assert!(matches!(prims[1], svg::SvgPrimitive::Circle { .. }));
+        assert!(matches!(prims[2], svg::SvgPrimitive::Polyline { .. }));
     }
 }

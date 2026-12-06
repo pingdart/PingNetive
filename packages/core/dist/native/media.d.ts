@@ -1,4 +1,4 @@
-import { NativeModuleBase } from "./types";
+import { NativeModuleBase } from "./types.js";
 export interface CameraCaptureOptions {
     quality?: number;
     facing?: "front" | "back";

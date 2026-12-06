@@ -65,6 +65,8 @@ pub enum CCommandKind {
     DrawText = 2,
     PushClip = 3,
     PopClip = 4,
+    DrawImage = 5,
+    DrawSvg = 6,
 }
 
 #[repr(C)]
@@ -264,6 +266,70 @@ impl CFrameBuffer {
                             a: 0,
                         },
                         text: std::ptr::null(),
+                        font_family: std::ptr::null(),
+                    });
+                }
+                DrawCommand::DrawImage {
+                    rect,
+                    src,
+                    border_radius,
+                } => {
+                    let cstr = CString::new(src.replace('\0', "")).unwrap_or_default();
+                    let ptr = cstr.as_ptr();
+                    owned_strings.push(cstr);
+                    out.push(CDisplayCommand {
+                        kind: CCommandKind::DrawImage,
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        border_radius: *border_radius,
+                        stroke_width: 0.0,
+                        font_size: 0.0,
+                        bold: 0,
+                        center_x: 0,
+                        center_y: 0,
+                        box_x: 0.0,
+                        box_y: 0.0,
+                        box_width: 0.0,
+                        box_height: 0.0,
+                        color: CColor {
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                            a: 0,
+                        },
+                        text: ptr,
+                        font_family: std::ptr::null(),
+                    });
+                }
+                DrawCommand::DrawSvg { rect, markup } => {
+                    let cstr = CString::new(markup.replace('\0', "")).unwrap_or_default();
+                    let ptr = cstr.as_ptr();
+                    owned_strings.push(cstr);
+                    out.push(CDisplayCommand {
+                        kind: CCommandKind::DrawSvg,
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                        border_radius: 0.0,
+                        stroke_width: 0.0,
+                        font_size: 0.0,
+                        bold: 0,
+                        center_x: 0,
+                        center_y: 0,
+                        box_x: 0.0,
+                        box_y: 0.0,
+                        box_width: 0.0,
+                        box_height: 0.0,
+                        color: CColor {
+                            r: 0,
+                            g: 0,
+                            b: 0,
+                            a: 0,
+                        },
+                        text: ptr,
                         font_family: std::ptr::null(),
                     });
                 }

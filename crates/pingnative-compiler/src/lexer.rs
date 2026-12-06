@@ -23,6 +23,7 @@ pub enum TokenKind {
     Arrow,
     AndAnd,
     OrOr,
+    QuestionQuestion,
     Question,
     Plus,
     Minus,
@@ -31,6 +32,7 @@ pub enum TokenKind {
     Comma,
     Colon,
     Semicolon,
+    DotDotDot,
     Dot,
     Symbol(char),
     Eof,
@@ -289,6 +291,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             });
             continue;
         }
+        if src[i..].starts_with("...") {
+            i += 3;
+            col += 3;
+            tokens.push(Token {
+                kind: TokenKind::DotDotDot,
+                start,
+                end: i,
+                line,
+                col: start_col,
+            });
+            continue;
+        }
         if src[i..].starts_with("===") || src[i..].starts_with("!==") {
             let kind = if src[i..].starts_with("===") {
                 TokenKind::EqEq
@@ -333,6 +347,18 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             col += 2;
             tokens.push(Token {
                 kind,
+                start,
+                end: i,
+                line,
+                col: start_col,
+            });
+            continue;
+        }
+        if src[i..].starts_with("??") {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind: TokenKind::QuestionQuestion,
                 start,
                 end: i,
                 line,

@@ -1,10 +1,10 @@
-import { os } from "../os";
+import { os } from "../os.js";
 import {
   callBridgeOrFallback,
   makeNativeModule,
   NativeModuleBase,
   unavailableError,
-} from "./types";
+} from "./types.js";
 
 export interface AppModule extends NativeModuleBase {
   getInfo(): Promise<{ name: string; version: string; buildNumber: string }>;

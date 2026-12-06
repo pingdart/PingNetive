@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use pingnative_compiler::{compile_tsx_file_for_target, extract_safe_area_from_tsx, IrNativeApp};
-use pingnative_router::{scan_app_dir, RouteManifest};
+use pingnative_router::{scan_app_dir, RouteManifest, RouterHistory};
 use pingnative_runtime::{
-    CompileTarget, EventId, NativeApp, RenderNode, StateStore, StateValue, SystemBarStyle,
+    CompileTarget, EventId, NativeApp, NavCommand, RenderNode, StateStore, StateValue,
+    SystemBarStyle,
 };
 
 const EVENT_NAV_BASE: u32 = 9000;
@@ -26,6 +27,7 @@ struct RoutePage {
 pub struct DesktopShellApp {
     app_dir: Option<PathBuf>,
     target: CompileTarget,
+    manifest: RouteManifest,
     routes: Vec<RoutePage>,
     mtimes: HashMap<PathBuf, SystemTime>,
     dep_mtimes: HashMap<PathBuf, SystemTime>,
@@ -33,6 +35,7 @@ pub struct DesktopShellApp {
     navbar_slot_offset: usize,
     navbar_aot: Option<IrNativeApp>,
     active_route_idx: usize,
+    history: RouterHistory,
 }
 
 impl DesktopShellApp {
@@ -113,7 +116,12 @@ impl DesktopShellApp {
             route.slot_offset = next_slot_offset;
             if let Some(app) = &mut route.aot {
                 let shifted = app.ir.with_slot_offset(next_slot_offset);
-                next_slot_offset += shifted.states.len().max(1);
+                next_slot_offset += shifted
+                    .states
+                    .len()
+                    .max(shifted.refs.len())
+                    .max(shifted.effects.len())
+                    .max(1);
                 *app = IrNativeApp::new(shifted);
             } else {
                 next_slot_offset += 1;
@@ -161,9 +169,20 @@ impl DesktopShellApp {
             dep_mtimes = collect_source_mtimes(dir);
         }
 
+        let mut aligned_manifest = manifest.clone();
+        aligned_manifest
+            .routes
+            .sort_by_key(|r| match r.route_path.as_str() {
+                "/" => 0,
+                "/dashboard" => 1,
+                "/login" => 2,
+                _ => 3,
+            });
+
         Ok(Self {
             app_dir,
             target,
+            manifest: aligned_manifest,
             routes,
             mtimes,
             dep_mtimes,
@@ -171,7 +190,49 @@ impl DesktopShellApp {
             navbar_slot_offset,
             navbar_aot,
             active_route_idx: 0,
+            history: RouterHistory::new("/"),
         })
+    }
+
+    fn navigate_to_url(&mut self, url: &str, state: &mut StateStore, replace: bool) {
+        if let Some(matched) = self.manifest.match_url(url) {
+            if matched.route_index != self.active_route_idx {
+                if let Some(prev) = self.routes[self.active_route_idx].aot.as_mut() {
+                    prev.unmount_effects(state);
+                }
+                self.active_route_idx = matched.route_index;
+                state.reset_effects();
+            }
+            if replace {
+                self.history.replace(url);
+            } else {
+                self.history.push(url);
+            }
+            state.nav_history = vec![self.history.current().to_string()];
+            state.nav_params = matched.params;
+            state.search_params = matched.search_params;
+            if let Some(nav) = &self.navbar_aot {
+                nav.init_state(state);
+            }
+            if let Some(next_app) = self.routes[self.active_route_idx].aot.as_mut() {
+                next_app.sync_effects(state);
+            }
+            Self::bump_shell_revision(state);
+        }
+    }
+
+    fn apply_pending_nav(&mut self, state: &mut StateStore) {
+        if let Some(cmd) = state.pending_nav.take() {
+            match cmd {
+                NavCommand::Push(u) => self.navigate_to_url(&u, state, false),
+                NavCommand::Replace(u) => self.navigate_to_url(&u, state, true),
+                NavCommand::Back => {
+                    if let Some(prev) = self.history.back() {
+                        self.navigate_to_url(&prev, state, true);
+                    }
+                }
+            }
+        }
     }
 
     fn bump_shell_revision(state: &mut StateStore) {
@@ -198,6 +259,7 @@ impl DesktopShellApp {
             .routes
             .iter()
             .enumerate()
+            .filter(|(_, route)| !route.route_path.contains(':') && !route.route_path.contains('*'))
             .map(|(idx, route)| {
                 let active = idx == self.active_route_idx;
                 let cls = match (mobile, active) {
@@ -283,22 +345,36 @@ impl NativeApp for DesktopShellApp {
 
     fn dispatch(&mut self, event: EventId, state: &mut StateStore) {
         if event.0 >= EVENT_NAV_BASE && event.0 < EVENT_NAV_BASE + self.routes.len() as u32 {
-            self.active_route_idx = (event.0 - EVENT_NAV_BASE) as usize;
-            if let Some(nav) = &self.navbar_aot {
-                nav.init_state(state);
-            }
-            Self::bump_shell_revision(state);
+            let idx = (event.0 - EVENT_NAV_BASE) as usize;
+            let path = self.routes[idx].route_path.clone();
+            self.navigate_to_url(&path, state, false);
+            self.apply_pending_nav(state);
             return;
         }
         if event.0 >= NAV_COMP_EVENT_OFFSET {
             if let Some(nav) = self.navbar_aot.as_mut() {
                 nav.dispatch(event, state);
+                self.apply_pending_nav(state);
                 Self::bump_shell_revision(state);
             }
             return;
         }
         if let Some(app) = self.routes[self.active_route_idx].aot.as_mut() {
             app.dispatch(event, state);
+        }
+        self.apply_pending_nav(state);
+    }
+
+    fn sync_effects(&mut self, state: &mut StateStore) {
+        if let Some(app) = self.routes[self.active_route_idx].aot.as_mut() {
+            app.sync_effects(state);
+        }
+        self.apply_pending_nav(state);
+    }
+
+    fn unmount_effects(&mut self, state: &mut StateStore) {
+        if let Some(app) = self.routes[self.active_route_idx].aot.as_mut() {
+            app.unmount_effects(state);
         }
     }
 
@@ -311,6 +387,7 @@ impl NativeApp for DesktopShellApp {
                 self.dep_mtimes = current_deps;
                 if let Ok(manifest) = scan_app_dir(&dir.join("app")) {
                     if let Ok(rebuilt) = Self::build(Some(dir.clone()), &manifest, self.target) {
+                        self.manifest = rebuilt.manifest;
                         self.routes = rebuilt.routes;
                         self.mtimes = rebuilt.mtimes;
                         self.body_classes = rebuilt.body_classes;
@@ -373,6 +450,7 @@ impl NativeApp for DesktopShellApp {
             if let Ok(manifest) = scan_app_dir(&dir.join("app")) {
                 if manifest.routes.len() != self.routes.len() {
                     if let Ok(rebuilt) = Self::build(Some(dir.clone()), &manifest, self.target) {
+                        self.manifest = rebuilt.manifest;
                         self.routes = rebuilt.routes;
                         self.mtimes = rebuilt.mtimes;
                         self.active_route_idx = self.active_route_idx.min(self.routes.len() - 1);
@@ -684,5 +762,110 @@ mod tests {
         assert!(has_text(&engine, "PingNative Dashboard"));
         // Navigating from the side menu closes the drawer automatically:
         assert!(!has_text(&engine, "Login"));
+    }
+
+    #[test]
+    fn crm_customers_directory_search_dynamic_detail_and_media_e2e() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app");
+        let manifest = scan_app_dir(&dir.join("app")).expect("scan my-app");
+        let shell = DesktopShellApp::from_app_dir(dir, &manifest).expect("build CRM shell");
+        let mut engine = PingEngine::new(shell, 1200.0, 820.0);
+
+        let has_text = |eng: &PingEngine<DesktopShellApp>, needle: &str| -> bool {
+            eng.commands().iter().any(|c| match c {
+                DrawCommand::DrawText { text, .. } => text.contains(needle),
+                _ => false,
+            })
+        };
+        let button_center = |eng: &PingEngine<DesktopShellApp>, label: &str| -> (f32, f32) {
+            eng.commands()
+                .iter()
+                .find_map(|c| match c {
+                    DrawCommand::DrawText { text, box_rect, .. } if text == label => Some((
+                        box_rect.x + box_rect.width / 2.0,
+                        box_rect.y + box_rect.height / 2.0,
+                    )),
+                    _ => None,
+                })
+                .expect(label)
+        };
+
+        // 1. Navigate to Customers CRM directory
+        let (cx, cy) = button_center(&engine, "Customers");
+        assert!(engine.touch_down(cx, cy));
+        assert!(has_text(&engine, "Customer CRM"));
+        assert!(has_text(&engine, "Ananya Rao"));
+        assert!(has_text(&engine, "Marcus Chen"));
+        assert!(has_text(&engine, "Kiran Varma"));
+        assert!(engine.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::DrawImage { src, .. } if src.contains("pingnative-badge.png")
+        )));
+        assert!(engine
+            .commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::DrawSvg { .. })));
+
+        // 2. Focus search input and filter with Unicode Telugu city name
+        let input_rect = engine
+            .commands()
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::DrawText { text, box_rect, .. } if text.contains("Search name") => {
+                    Some(*box_rect)
+                }
+                _ => None,
+            })
+            .expect("search input rect");
+        assert!(engine.touch_down(
+            input_rect.x + input_rect.width / 2.0,
+            input_rect.y + input_rect.height / 2.0
+        ));
+        assert!(engine.text_input("హైదరాబాద్"));
+        assert!(has_text(&engine, "Ananya Rao"));
+        assert!(!has_text(&engine, "Marcus Chen"));
+
+        // Clear search and confirm list restores
+        for _ in 0.."హైదరాబాద్".chars().count() {
+            assert!(engine.key_down("Backspace"));
+        }
+        assert!(has_text(&engine, "Marcus Chen"));
+
+        // 3. Click first "View Profile" link -> /customers/cust_01
+        let (vx, vy) = button_center(&engine, "View Profile");
+        assert!(engine.touch_down(vx, vy));
+        assert!(has_text(&engine, "Ananya Rao"));
+        assert!(has_text(&engine, "Deccan Cloud Systems"));
+        assert!(has_text(&engine, "4200"));
+        assert!(engine.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::DrawImage { src, .. } if src.contains("pingnative-badge.png")
+        )));
+        assert!(engine
+            .commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::DrawSvg { .. })));
+
+        // 4. Click Back -> returns via RouterHistory to /customers
+        let (bx, by) = button_center(&engine, "Back");
+        assert!(engine.touch_down(bx, by));
+        assert!(has_text(&engine, "Customer CRM"));
+
+        // 5. Navigate to Login, sign in, and sign out
+        let (lx, ly) = button_center(&engine, "Login");
+        assert!(engine.touch_down(lx, ly));
+        assert!(has_text(&engine, "Sign in to PingNative"));
+
+        let (sx, sy) = button_center(&engine, "Sign in");
+        assert!(engine.touch_down(sx, sy));
+        assert!(has_text(&engine, "Signed in as Ravindra"));
+
+        let (ox, oy) = button_center(&engine, "Sign out");
+        assert!(engine.touch_down(ox, oy));
+        assert!(has_text(&engine, "Sign in"));
     }
 }

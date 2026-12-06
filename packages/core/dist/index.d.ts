@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
-export { os, type PingOS } from "./os";
-export { stor, storage, type PingStorage, type StorPrimitive } from "./stor";
-export { native, NativeApiError, type NativeCapabilities, type NativeErrorCode, type NativeModuleBase, type NativeSupportLevel, type PermissionResult, type PermissionState, type PingNativeBridgeHandler, type PingNativeModules, } from "./native";
+export { os, type PingOS } from "./os.js";
+export { stor, storage, type PingStorage, type StorPrimitive } from "./stor.js";
+export { native, NativeApiError, type NativeCapabilities, type NativeErrorCode, type NativeModuleBase, type NativeSupportLevel, type PermissionResult, type PermissionState, type PingNativeBridgeHandler, type PingNativeModules, } from "./native/index.js";
 export type NativePermissionName = "camera" | "microphone" | "photos" | "bluetooth" | "location" | "backgroundLocation" | "notifications" | "biometrics" | "nfc" | "contacts" | "calendar" | "storage" | "phone" | "sms";
 export type PingTarget = "web" | "desktop" | "android" | "ios";
 export type SafeAreaIconStyle = "dark" | "light" | "auto";

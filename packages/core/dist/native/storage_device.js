@@ -1,6 +1,6 @@
-import { os } from "../os";
-import { stor } from "../stor";
-import { callBridgeOrFallback, makeNativeModule, queryBrowserPermission, unavailableError, } from "./types";
+import { os } from "../os.js";
+import { stor } from "../stor.js";
+import { callBridgeOrFallback, makeNativeModule, queryBrowserPermission, unavailableError, } from "./types.js";
 const FS_PREFIX = "__fs__:";
 const CACHE_PREFIX = "__cache__:";
 export const filesystem = makeNativeModule("filesystem", {

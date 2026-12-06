@@ -1,5 +1,5 @@
-import { os } from "../os";
-import { callBridgeOrFallback, makeNativeModule, unavailableError, } from "./types";
+import { os } from "../os.js";
+import { callBridgeOrFallback, makeNativeModule, unavailableError, } from "./types.js";
 function createBridgeOnlyModule(name) {
     return makeNativeModule(name, {
         isAvailable: async () => false,

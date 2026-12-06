@@ -1,5 +1,5 @@
-import { os } from "../os";
-import { stor } from "../stor";
+import { os } from "../os.js";
+import { stor } from "../stor.js";
 
 export type NativeSupportLevel = "supported" | "limited" | "unavailable";
 

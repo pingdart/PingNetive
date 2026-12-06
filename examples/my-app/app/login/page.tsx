@@ -1,7 +1,8 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import Link from "next/link";
+import { native, stor } from "@pingnative/core";
 import { useAuth } from "../../hooks/useAuth";
 import { DEMO_USERS } from "../../models";
 
@@ -9,17 +10,80 @@ export default function LoginPage() {
   const { user, error, isAuthenticated, login, logout } = useAuth();
   const [email, setEmail] = useState(DEMO_USERS[0].email);
   const [password, setPassword] = useState("pingnative");
+  const [tokenStatus, setTokenStatus] = useState("Not signed in");
+  const [apiNotice, setApiNotice] = useState("");
 
-  function handleSubmit(e: FormEvent) {
+  useEffect(() => {
+    const saved = stor.get("auth_token", "");
+    if (saved) {
+      setTokenStatus(`Session active (${saved})`);
+    }
+    return () => {};
+  }, []);
+
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     login({ email, password });
+
+    const nextToken = `pn_tok_${email}`;
+    stor.set("auth_token", nextToken);
+    stor.set("auth_email", email);
+    setTokenStatus(`Session stored (${nextToken})`);
+
+    try {
+      const hasSecure = await native.secureStorage.isAvailable();
+      if (hasSecure) {
+        await native.secureStorage.set("auth_token", nextToken);
+        setApiNotice("Token sealed in OS secure storage.");
+      } else {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password }),
+        });
+        if (res.ok) {
+          setApiNotice("Authenticated with /api/auth/login.");
+        }
+      }
+    } catch {
+      setApiNotice("Offline demo session active.");
+    }
+  }
+
+  async function handleLogout() {
+    logout();
+    stor.remove("auth_token");
+    stor.remove("auth_email");
+    setTokenStatus("Signed out");
+    setApiNotice("");
+    try {
+      const hasSecure = await native.secureStorage.isAvailable();
+      if (hasSecure) {
+        await native.secureStorage.remove("auth_token");
+      }
+    } catch {
+      // Ignore secureStorage cleanup errors on unsupported targets
+    }
   }
 
   return (
     <div className="mx-auto max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
-      <h1 className="text-xl font-bold text-slate-900">Sign in to PingNative</h1>
-      <p className="mt-1 text-sm text-slate-500">
-        Demo authentication using the local UserModel &amp; useAuth hook.
+      <div className="flex items-center gap-3">
+        <img
+          src="/images/pingnative-badge.png"
+          alt="PingNative Security"
+          width={36}
+          height={36}
+          className="h-9 w-9 rounded-lg"
+        />
+        <div>
+          <h1 className="text-xl font-bold text-slate-900">Sign in to PingNative</h1>
+          <p className="text-xs text-slate-500">{tokenStatus}</p>
+        </div>
+      </div>
+
+      <p className="mt-2 text-sm text-slate-500">
+        Demo authentication using the local UserModel, useAuth hook, and OS secure storage.
       </p>
 
       {isAuthenticated && user ? (
@@ -28,16 +92,19 @@ export default function LoginPage() {
             Signed in as <strong>{user.name}</strong> ({user.email}) · role:{" "}
             <span className="font-mono">{user.role}</span>
           </div>
+          {apiNotice && (
+            <p className="text-xs text-slate-600">{apiNotice}</p>
+          )}
           <div className="flex items-center gap-3">
             <Link
-              href="/dashboard"
+              href="/customers"
               className="flex-1 rounded-lg bg-blue-600 px-4 py-2 text-center text-sm font-medium text-white hover:bg-blue-700"
             >
-              Go to Dashboard
+              Open Customers CRM
             </Link>
             <button
               type="button"
-              onClick={logout}
+              onClick={handleLogout}
               className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
             >
               Sign out

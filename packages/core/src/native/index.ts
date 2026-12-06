@@ -7,7 +7,7 @@ export {
   type PermissionResult,
   type PermissionState,
   type PingNativeBridgeHandler,
-} from "./types";
+} from "./types.js";
 
 import {
   audioPlayer,
@@ -21,7 +21,7 @@ import {
   screenshot,
   videoPlayer,
   videoRecorder,
-} from "./media";
+} from "./media.js";
 import {
   accelerometer,
   ambientLight,
@@ -46,7 +46,7 @@ import {
   usb,
   wifi,
   wifiDirect,
-} from "./connectivity";
+} from "./connectivity.js";
 import {
   battery,
   biometrics,
@@ -84,7 +84,7 @@ import {
   thermalState,
   touchID,
   badge,
-} from "./storage_device";
+} from "./storage_device.js";
 import {
   accessibility,
   alarms,
@@ -140,7 +140,7 @@ import {
   wearable,
   widgets,
   windowModule,
-} from "./system_ui";
+} from "./system_ui.js";
 
 export const native = {
   // Camera & Media

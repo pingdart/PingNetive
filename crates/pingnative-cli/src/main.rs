@@ -27,7 +27,7 @@ use pingnative_runtime::CompileTarget;
 fn main() -> ExitCode {
     term_log::init_console_colors();
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return ExitCode::SUCCESS;
     }
@@ -81,6 +81,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 "desktop" => {
                     let cfg = load_app_config(&app_dir);
                     term_log::set_terminal_title(&format!("{} • Desktop", cfg.app_name));
+                    env::set_var("PINGNATIVE_ASSET_ROOT", &app_dir);
                     if let Some(dir) = pingnative_runtime::default_app_storage_dir(&cfg.package_name) {
                         env::set_var("PINGNATIVE_STORAGE_DIR", dir);
                     }
@@ -213,53 +214,105 @@ fn build_android_apk(
         println!("Synced Android host project -> {}", android_out.display());
     }
     apply_android_config(app_dir, &android_out, cfg)?;
+    let public_src = app_dir.join("public");
+    if public_src.is_dir() {
+        let assets_public = android_out
+            .join("app")
+            .join("src")
+            .join("main")
+            .join("assets")
+            .join("public");
+        copy_dir_recursive(&public_src, &assets_public).map_err(|e| e.to_string())?;
+    }
 
-    let mut cargo = Command::new("cargo");
-    cargo
-        .arg("build")
-        .arg("--release")
-        .arg("--target")
-        .arg("aarch64-linux-android")
-        .current_dir(out_dir);
-    if let Some(clang_linker) = find_android_ndk_clang() {
-        println!("Using Android NDK linker: {}", clang_linker.display());
-        cargo.env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &clang_linker);
-        cargo.env("CC_aarch64_linux_android", &clang_linker);
-    } else {
-        term_log::log_warn(
-            "Warning: Android NDK not detected (set ANDROID_NDK_HOME or install NDK via Android Studio).",
+    let mut targets_to_build = vec![(
+        "aarch64-linux-android",
+        "arm64-v8a",
+        "aarch64-linux-android24-clang",
+    )];
+    if let Ok(out) = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+    {
+        let installed = String::from_utf8_lossy(&out.stdout);
+        if installed
+            .lines()
+            .any(|l| l.trim() == "armv7-linux-androideabi")
+        {
+            targets_to_build.push((
+                "armv7-linux-androideabi",
+                "armeabi-v7a",
+                "armv7a-linux-androideabi24-clang",
+            ));
+        }
+        if installed
+            .lines()
+            .any(|l| l.trim() == "x86_64-linux-android")
+        {
+            targets_to_build.push((
+                "x86_64-linux-android",
+                "x86_64",
+                "x86_64-linux-android24-clang",
+            ));
+        }
+    }
+
+    for (rust_triple, jni_abi, clang_prefix) in targets_to_build {
+        let mut cargo = Command::new("cargo");
+        cargo
+            .arg("build")
+            .arg("--release")
+            .arg("--target")
+            .arg(rust_triple)
+            .current_dir(out_dir);
+        if let Some(clang_linker) = find_android_ndk_clang_for(clang_prefix) {
+            println!(
+                "Using Android NDK linker ({jni_abi}): {}",
+                clang_linker.display()
+            );
+            let env_upper = rust_triple.replace('-', "_").to_ascii_uppercase();
+            cargo.env(format!("CARGO_TARGET_{env_upper}_LINKER"), &clang_linker);
+            cargo.env(
+                format!("CC_{}", rust_triple.replace('-', "_")),
+                &clang_linker,
+            );
+        } else if rust_triple == "aarch64-linux-android" {
+            term_log::log_warn(
+                "Warning: Android NDK not detected (set ANDROID_NDK_HOME or install NDK via Android Studio).",
+            );
+        }
+        let env_upper = rust_triple.replace('-', "_").to_ascii_uppercase();
+        cargo.env(
+            format!("CARGO_TARGET_{env_upper}_RUSTFLAGS"),
+            "-C link-arg=-Wl,-soname,libpingnative_app_aot.so",
         );
-    }
-    cargo.env(
-        "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
-        "-C link-arg=-Wl,-soname,libpingnative_app_aot.so",
-    );
-    println!(
-        "Building native crate `{}` for `android`...",
-        out_dir.display()
-    );
-    let status = cargo.status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!(
-            "cargo build exited with status {status} (ensure `rustup target add aarch64-linux-android` and NDK are installed)"
-        ));
-    }
+        println!(
+            "Building native crate `{}` for `{rust_triple}` ({jni_abi})...",
+            out_dir.display()
+        );
+        let status = cargo.status().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!(
+                "cargo build exited with status {status} (ensure `rustup target add {rust_triple}` and NDK are installed)"
+            ));
+        }
 
-    let so_src = out_dir
-        .join("target")
-        .join("aarch64-linux-android")
-        .join("release")
-        .join("libpingnative_app_aot.so");
-    let jni_dir = android_out
-        .join("app")
-        .join("src")
-        .join("main")
-        .join("jniLibs")
-        .join("arm64-v8a");
-    fs::create_dir_all(&jni_dir).map_err(|e| e.to_string())?;
-    let so_dst = jni_dir.join("libpingnative_app_aot.so");
-    fs::copy(&so_src, &so_dst).map_err(|e| e.to_string())?;
-    println!("Copied native library -> {}", so_dst.display());
+        let so_src = out_dir
+            .join("target")
+            .join(rust_triple)
+            .join("release")
+            .join("libpingnative_app_aot.so");
+        let jni_dir = android_out
+            .join("app")
+            .join("src")
+            .join("main")
+            .join("jniLibs")
+            .join(jni_abi);
+        fs::create_dir_all(&jni_dir).map_err(|e| e.to_string())?;
+        let so_dst = jni_dir.join("libpingnative_app_aot.so");
+        fs::copy(&so_src, &so_dst).map_err(|e| e.to_string())?;
+        println!("Copied native library -> {}", so_dst.display());
+    }
 
     if let Some(sdk_dir) = find_android_sdk() {
         let escaped = sdk_dir
@@ -1565,7 +1618,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn find_android_ndk_clang() -> Option<PathBuf> {
+fn find_android_ndk_clang_for(clang_prefix: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     for var in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"] {
         if let Ok(val) = env::var(var) {
@@ -1594,9 +1647,9 @@ fn find_android_ndk_clang() -> Option<PathBuf> {
         "linux-x86_64"
     };
     let clang_name = if cfg!(target_os = "windows") {
-        "aarch64-linux-android24-clang.cmd"
+        format!("{clang_prefix}.cmd")
     } else {
-        "aarch64-linux-android24-clang"
+        clang_prefix.to_string()
     };
 
     for ndk in candidates {
@@ -1606,7 +1659,7 @@ fn find_android_ndk_clang() -> Option<PathBuf> {
             .join("prebuilt")
             .join(host_tag)
             .join("bin")
-            .join(clang_name);
+            .join(&clang_name);
         if bin.is_file() {
             return Some(bin);
         }

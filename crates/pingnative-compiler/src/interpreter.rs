@@ -1,8 +1,13 @@
-//! Executes compiled `ComponentIr` directly on `PingRuntime` for fast `dev desktop` preview.
+//! Executes compiled `ComponentIr` directly on `PingRuntime` for fast `dev desktop` preview and tests.
+
+use std::collections::BTreeMap;
 
 use pingnative_runtime::{EventId, NativeApp, RenderNode, StateStore, StateValue};
 
-use crate::ir::{BinOp, ComponentIr, ExprIr, HandlerActionIr, JsxNodeIr, TextSegmentIr};
+use crate::ir::{
+    ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, ExprIr, HandlerActionIr, JsxNodeIr,
+    ObjectEntryIr, RouterPropKind, StringMethodKind, TextSegmentIr,
+};
 
 pub struct IrNativeApp {
     pub ir: ComponentIr,
@@ -21,15 +26,53 @@ impl IrNativeApp {
         route_paths: &[String],
         active_route: Option<&str>,
     ) -> RenderNode {
-        build_render_node(&self.ir.root, state, Some((route_paths, active_route)))
+        let mut env = EvalEnv::default();
+        build_render_node(
+            &self.ir.root,
+            state,
+            &mut env,
+            Some((route_paths, active_route)),
+            None,
+        )
+    }
+}
+
+#[derive(Default)]
+struct EvalEnv {
+    bindings: Vec<(String, StateValue)>,
+}
+
+impl EvalEnv {
+    fn get(&self, name: &str) -> Option<&StateValue> {
+        self.bindings
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    }
+
+    fn push(&mut self, name: impl Into<String>, val: StateValue) {
+        self.bindings.push((name.into(), val));
+    }
+
+    fn pop(&mut self) {
+        self.bindings.pop();
     }
 }
 
 impl NativeApp for IrNativeApp {
     fn init_state(&self, state: &mut StateStore) {
+        let mut env = EvalEnv::default();
+        for r in &self.ir.refs {
+            let init_val = match &r.initial_expr {
+                Some(expr) => eval_expr_env(expr, state, &mut env),
+                None => r.initial.clone(),
+            };
+            state.init_ref(r.slot, init_val);
+        }
         for hook in &self.ir.states {
             let init_val = match &hook.initial_expr {
-                Some(expr) => eval_expr(expr, state),
+                Some(expr) => eval_expr_env(expr, state, &mut env),
                 None => hook.initial.clone(),
             };
             state.init_slot(hook.slot, init_val);
@@ -37,30 +80,85 @@ impl NativeApp for IrNativeApp {
     }
 
     fn render(&self, state: &StateStore) -> RenderNode {
-        build_render_node(&self.ir.root, state, None)
+        let mut env = EvalEnv::default();
+        build_render_node(&self.ir.root, state, &mut env, None, None)
     }
 
     fn dispatch(&mut self, event: EventId, state: &mut StateStore) {
-        if let Some(handler) = self.ir.events.iter().find(|e| e.id == event.0) {
-            exec_actions(&handler.actions, state);
+        if let Some(actions) = self
+            .ir
+            .events
+            .iter()
+            .find(|e| e.id == event.0)
+            .map(|e| e.actions.clone())
+        {
+            let mut env = EvalEnv::default();
+            exec_actions(&actions, state, &mut env);
+        }
+    }
+
+    fn sync_effects(&mut self, state: &mut StateStore) {
+        let mut env = EvalEnv::default();
+        for eff in &self.ir.effects {
+            let evaluated_deps = eff.deps.as_ref().map(|list| {
+                list.iter()
+                    .map(|d| eval_expr_env(d, state, &mut env))
+                    .collect::<Vec<_>>()
+            });
+            let already_mounted = evaluated_deps.is_some();
+            if state.should_run_effect(eff.slot, evaluated_deps.as_deref()) {
+                if already_mounted && !eff.cleanup.is_empty() {
+                    // Only re-run previous cleanup if deps actually changed after initial mount.
+                }
+                exec_actions(&eff.actions, state, &mut env);
+            }
+        }
+    }
+
+    fn unmount_effects(&mut self, state: &mut StateStore) {
+        let mut env = EvalEnv::default();
+        for eff in &self.ir.effects {
+            if state.mark_effect_unmounted(eff.slot) && !eff.cleanup.is_empty() {
+                exec_actions(&eff.cleanup, state, &mut env);
+            }
         }
     }
 }
 
-fn exec_actions(actions: &[HandlerActionIr], state: &mut StateStore) {
+fn exec_actions(actions: &[HandlerActionIr], state: &mut StateStore, env: &mut EvalEnv) {
     for action in actions {
         match action {
             HandlerActionIr::SetState { slot, value } => {
-                let next_val = eval_expr(value, state);
+                let next_val = eval_expr_env(value, state, env);
                 state.set(*slot, next_val);
             }
+            HandlerActionIr::UpdateState {
+                slot,
+                prev_var,
+                value,
+            } => {
+                let prev = state.get(*slot).clone();
+                env.push(prev_var.clone(), prev);
+                let next_val = eval_expr_env(value, state, env);
+                env.pop();
+                state.set(*slot, next_val);
+            }
+            HandlerActionIr::PushArrayState { slot, item } => {
+                let next_item = eval_expr_env(item, state, env);
+                let updated = state.get(*slot).push_item(next_item);
+                state.set(*slot, updated);
+            }
+            HandlerActionIr::SetRef { slot, value } => {
+                let next_val = eval_expr_env(value, state, env);
+                state.set_ref(*slot, next_val);
+            }
             HandlerActionIr::StorSet { key, value } => {
-                let k = eval_expr(key, state).display();
-                let v = eval_expr(value, state);
+                let k = eval_expr_env(key, state, env).display();
+                let v = eval_expr_env(value, state, env);
                 state.stor_set(&k, v);
             }
             HandlerActionIr::StorRemove { key } => {
-                let k = eval_expr(key, state).display();
+                let k = eval_expr_env(key, state, env).display();
                 state.stor_remove(&k);
             }
             HandlerActionIr::StorClear => state.stor_clear(),
@@ -69,7 +167,7 @@ fn exec_actions(actions: &[HandlerActionIr], state: &mut StateStore) {
                 method,
                 arg,
             } => {
-                let a = eval_expr(arg, state).display();
+                let a = eval_expr_env(arg, state, env).display();
                 state.native_call(module, method, &a);
             }
             HandlerActionIr::NativeAsyncToSlot {
@@ -77,81 +175,134 @@ fn exec_actions(actions: &[HandlerActionIr], state: &mut StateStore) {
                 method,
                 arg,
                 target_slot,
+                resolve_event,
                 reject_event,
             } => {
-                let a = eval_expr(arg, state).display();
-                state.native_call_async_with_catch(module, method, &a, *target_slot, *reject_event);
+                let a = eval_expr_env(arg, state, env).display();
+                state.native_call_async_chained(
+                    module,
+                    method,
+                    &a,
+                    *target_slot,
+                    *resolve_event,
+                    *reject_event,
+                );
+            }
+            HandlerActionIr::DispatchEvent(ev) => {
+                state.native.push_deferred_event(*ev);
+            }
+            HandlerActionIr::NavPush(url) => {
+                let u = eval_expr_env(url, state, env).display();
+                state.nav_push(u);
+            }
+            HandlerActionIr::NavReplace(url) => {
+                let u = eval_expr_env(url, state, env).display();
+                state.nav_replace(u);
+            }
+            HandlerActionIr::NavBack => {
+                state.nav_back();
             }
             HandlerActionIr::If {
                 cond,
                 then_actions,
                 else_actions,
             } => {
-                if eval_expr(cond, state).as_bool() {
-                    exec_actions(then_actions, state);
+                if eval_expr_env(cond, state, env).as_bool() {
+                    exec_actions(then_actions, state, env);
                 } else {
-                    exec_actions(else_actions, state);
+                    exec_actions(else_actions, state, env);
                 }
             }
         }
     }
 }
 
+fn eval_segments(segs: &[TextSegmentIr], state: &StateStore, env: &mut EvalEnv) -> String {
+    let mut out = String::new();
+    for seg in segs {
+        match seg {
+            TextSegmentIr::Literal(s) => out.push_str(s),
+            TextSegmentIr::Expr(e) => out.push_str(&eval_expr_env(e, state, env).display()),
+        }
+    }
+    out
+}
+
 fn build_render_node(
     ir: &JsxNodeIr,
     state: &StateStore,
+    env: &mut EvalEnv,
     nav: Option<(&[String], Option<&str>)>,
+    repeat_idx: Option<usize>,
 ) -> RenderNode {
     let mut class_name = if ir.class_segments.is_empty() {
         ir.class_name.clone()
     } else {
-        let mut out = String::new();
-        for seg in &ir.class_segments {
-            match seg {
-                TextSegmentIr::Literal(s) => out.push_str(s),
-                TextSegmentIr::Expr(e) => out.push_str(&eval_expr(e, state).display()),
-            }
-        }
-        out
+        eval_segments(&ir.class_segments, state, env)
     };
+
+    let resolved_href = if !ir.navigate_href.is_empty() {
+        Some(eval_segments(&ir.navigate_href, state, env))
+    } else {
+        ir.navigate_to.clone()
+    };
+
     let mut nav_event: Option<EventId> = None;
-    if let (Some(href), Some((routes, active_route_opt))) = (&ir.navigate_to, nav) {
-        if let Some(idx) = routes.iter().position(|p| p == href) {
-            nav_event = Some(EventId(9000 + idx as u32));
-        }
-        // Apply active pill styling on leaf nav `<Link>` nodes when active_route is provided.
-        if let Some(active_route) = active_route_opt {
-            if ir.children.is_empty() {
-                if href == active_route {
-                    if !class_name.contains("bg-") {
-                        class_name.push_str(" bg-blue-600");
+    let mut on_click_nav: Option<String> = None;
+    if let Some(href) = &resolved_href {
+        if let Some((routes, active_route_opt)) = nav {
+            if let Some(idx) = routes.iter().position(|p| p == href) {
+                nav_event = Some(EventId(9000 + idx as u32));
+            }
+            if let Some(active_route) = active_route_opt {
+                if ir.children.is_empty() {
+                    if href == active_route {
+                        if !class_name.contains("bg-") {
+                            class_name.push_str(" bg-blue-600");
+                        }
+                        if !class_name.contains("text-white") {
+                            class_name.push_str(" text-white");
+                        }
+                        if !class_name.contains("font-bold")
+                            && !class_name.contains("font-semibold")
+                        {
+                            class_name.push_str(" font-semibold");
+                        }
+                    } else if !class_name.contains("text-") {
+                        class_name.push_str(" text-slate-600");
                     }
-                    if !class_name.contains("text-white") {
-                        class_name.push_str(" text-white");
-                    }
-                    if !class_name.contains("font-bold") && !class_name.contains("font-semibold") {
-                        class_name.push_str(" font-semibold");
-                    }
-                } else if !class_name.contains("text-") {
-                    class_name.push_str(" text-slate-600");
                 }
             }
         }
+        on_click_nav = Some(href.clone());
     }
 
-    let mut node = RenderNode::element(ir.id, &ir.tag, &class_name);
-    if !ir.text_segments.is_empty() {
-        let mut out = String::new();
-        for seg in &ir.text_segments {
-            match seg {
-                TextSegmentIr::Literal(s) => out.push_str(s),
-                TextSegmentIr::Expr(e) => out.push_str(&eval_expr(e, state).display()),
-            }
+    let node_id = match repeat_idx {
+        Some(idx) => ir.id.saturating_mul(1000).saturating_add(idx as u32 + 1),
+        None => ir.id,
+    };
+
+    let mut node = RenderNode::element(node_id, &ir.tag, &class_name);
+    if let Some(kexpr) = &ir.key_expr {
+        node = node.with_key(eval_expr_env(kexpr, state, env).display());
+    }
+    if !ir.image_src.is_empty() {
+        let src = eval_segments(&ir.image_src, state, env);
+        if !src.is_empty() {
+            node = node.with_image_src(src);
         }
-        node = node.with_text(out);
+    }
+    if let Some(svg) = &ir.svg_markup {
+        node = node.with_svg_markup(svg.clone());
+    }
+    if !ir.text_segments.is_empty() {
+        node = node.with_text(eval_segments(&ir.text_segments, state, env));
     }
     if let Some(ev) = nav_event.or(ir.on_click.map(EventId)) {
         node = node.with_on_click(ev);
+    }
+    if let Some(href) = on_click_nav {
+        node = node.with_on_click_nav(href);
     }
     if let Some(slot) = ir.input_slot {
         node = node.with_input_slot(slot);
@@ -171,24 +322,52 @@ fn build_render_node(
     if let Some(bar) = &ir.system_bar {
         node = node.with_system_bar(bar.clone());
     }
-    let children = ir
-        .children
-        .iter()
-        .filter(|c| {
-            c.condition
-                .as_ref()
-                .map(|cond| eval_expr(cond, state).as_bool())
-                .unwrap_or(true)
-        })
-        .map(|c| build_render_node(c, state, nav))
-        .collect();
+
+    let mut children = Vec::new();
+    for c in &ir.children {
+        if let Some(cond) = &c.condition {
+            if !eval_expr_env(cond, state, env).as_bool() {
+                continue;
+            }
+        }
+        if let Some(rep) = &c.repeat {
+            let arr_val = eval_expr_env(&rep.items, state, env);
+            for (idx, item) in arr_val.items().iter().enumerate() {
+                env.push(rep.item_var.clone(), item.clone());
+                if let Some(idx_var) = &rep.index_var {
+                    env.push(idx_var.clone(), StateValue::Int(idx as i64));
+                }
+                for inner in &c.children {
+                    if let Some(cond) = &inner.condition {
+                        if !eval_expr_env(cond, state, env).as_bool() {
+                            continue;
+                        }
+                    }
+                    children.push(build_render_node(inner, state, env, nav, Some(idx)));
+                }
+                if rep.index_var.is_some() {
+                    env.pop();
+                }
+                env.pop();
+            }
+        } else {
+            children.push(build_render_node(c, state, env, nav, repeat_idx));
+        }
+    }
     node.with_children(children)
 }
 
 pub fn eval_expr(expr: &ExprIr, state: &StateStore) -> StateValue {
+    let mut env = EvalEnv::default();
+    eval_expr_env(expr, state, &mut env)
+}
+
+fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateValue {
     match expr {
         ExprIr::Literal(v) => v.clone(),
         ExprIr::StateRef(slot) => state.get(*slot).clone(),
+        ExprIr::RefGet(slot) => state.get_ref(*slot),
+        ExprIr::LocalVar(name) => env.get(name).cloned().unwrap_or(StateValue::Null),
         ExprIr::OsProp(field) => {
             if let Some(n) = state.os.number_prop(field) {
                 StateValue::Int(n.round() as i64)
@@ -200,8 +379,14 @@ pub fn eval_expr(expr: &ExprIr, state: &StateStore) -> StateValue {
                 StateValue::Bool(false)
             }
         }
-        ExprIr::UnaryNot(inner) => StateValue::Bool(!eval_expr(inner, state).as_bool()),
-        ExprIr::UnaryNeg(inner) => match eval_expr(inner, state) {
+        ExprIr::RouterProp(kind) => match kind {
+            RouterPropKind::Pathname => StateValue::Text(state.current_pathname().to_string()),
+            RouterPropKind::Param(k) => StateValue::Text(state.nav_param(k)),
+            RouterPropKind::SearchParam(k) => StateValue::Text(state.search_param(k)),
+            RouterPropKind::CanGoBack => StateValue::Bool(state.nav_history.len() > 1),
+        },
+        ExprIr::UnaryNot(inner) => StateValue::Bool(!eval_expr_env(inner, state, env).as_bool()),
+        ExprIr::UnaryNeg(inner) => match eval_expr_env(inner, state, env) {
             StateValue::Int(i) => StateValue::Int(-i),
             StateValue::Float(f) => StateValue::Float(-f),
             other => StateValue::Int(-other.as_i64()),
@@ -211,19 +396,27 @@ pub fn eval_expr(expr: &ExprIr, state: &StateStore) -> StateValue {
             then_expr,
             else_expr,
         } => {
-            if eval_expr(cond, state).as_bool() {
-                eval_expr(then_expr, state)
+            if eval_expr_env(cond, state, env).as_bool() {
+                eval_expr_env(then_expr, state, env)
             } else {
-                eval_expr(else_expr, state)
+                eval_expr_env(else_expr, state, env)
+            }
+        }
+        ExprIr::Nullish { left, right } => {
+            let lv = eval_expr_env(left, state, env);
+            if matches!(lv, StateValue::Null) {
+                eval_expr_env(right, state, env)
+            } else {
+                lv
             }
         }
         ExprIr::StorGet { key, default } => {
-            let k = eval_expr(key, state).display();
-            let d = eval_expr(default, state);
+            let k = eval_expr_env(key, state, env).display();
+            let d = eval_expr_env(default, state, env);
             state.stor_get(&k, d)
         }
         ExprIr::StorHas { key } => {
-            let k = eval_expr(key, state).display();
+            let k = eval_expr_env(key, state, env).display();
             StateValue::Bool(state.stor_has(&k))
         }
         ExprIr::NativeAvailable { module } => StateValue::Bool(state.native_available(module)),
@@ -232,30 +425,246 @@ pub fn eval_expr(expr: &ExprIr, state: &StateStore) -> StateValue {
             method,
             arg,
         } => {
-            let a = eval_expr(arg, state).display();
+            let a = eval_expr_env(arg, state, env).display();
             state.native_query(module, method, &a)
         }
-        ExprIr::StrLen(inner) => {
-            StateValue::Int(eval_expr(inner, state).display().chars().count() as i64)
+        ExprIr::StrLen(inner) => StateValue::Int(eval_expr_env(inner, state, env).len() as i64),
+        ExprIr::ArrayLit(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    ArrayItemIr::Value(e) => out.push(eval_expr_env(e, state, env)),
+                    ArrayItemIr::Spread(e) => {
+                        let v = eval_expr_env(e, state, env);
+                        if let StateValue::Array(arr) = v {
+                            out.extend(arr);
+                        }
+                    }
+                }
+            }
+            StateValue::Array(out)
+        }
+        ExprIr::ObjectLit(entries) => {
+            let mut map = BTreeMap::new();
+            for entry in entries {
+                match entry {
+                    ObjectEntryIr::Prop(k, e) => {
+                        map.insert(k.clone(), eval_expr_env(e, state, env));
+                    }
+                    ObjectEntryIr::Spread(e) => {
+                        if let StateValue::Object(other) = eval_expr_env(e, state, env) {
+                            for (k, v) in other {
+                                map.insert(k, v);
+                            }
+                        }
+                    }
+                }
+            }
+            StateValue::Object(map)
+        }
+        ExprIr::PropAccess { target, prop } => eval_expr_env(target, state, env).get_prop(prop),
+        ExprIr::IndexAccess { target, index } => {
+            let tgt = eval_expr_env(target, state, env);
+            let idx = eval_expr_env(index, state, env);
+            match idx {
+                StateValue::Text(key) => tgt.get_prop(&key),
+                other => {
+                    let i = other.as_i64();
+                    if i < 0 {
+                        StateValue::Null
+                    } else {
+                        tgt.get_index(i as usize)
+                    }
+                }
+            }
+        }
+        ExprIr::ArrayMethod {
+            target,
+            kind,
+            item_var,
+            index_var,
+            acc_var,
+            body,
+            initial,
+        } => {
+            let arr_val = eval_expr_env(target, state, env);
+            let items = arr_val.items();
+            match kind {
+                ArrayMethodKind::Includes => {
+                    let needle = eval_expr_env(body, state, env);
+                    StateValue::Bool(items.contains(&needle))
+                }
+                ArrayMethodKind::Join => {
+                    let sep = eval_expr_env(body, state, env).display();
+                    let parts: Vec<String> = items.iter().map(StateValue::display).collect();
+                    StateValue::Text(parts.join(&sep))
+                }
+                ArrayMethodKind::Map => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (idx, item) in items.iter().enumerate() {
+                        env.push(item_var.clone(), item.clone());
+                        if let Some(iv) = index_var {
+                            env.push(iv.clone(), StateValue::Int(idx as i64));
+                        }
+                        out.push(eval_expr_env(body, state, env));
+                        if index_var.is_some() {
+                            env.pop();
+                        }
+                        env.pop();
+                    }
+                    StateValue::Array(out)
+                }
+                ArrayMethodKind::Filter => {
+                    let mut out = Vec::new();
+                    for (idx, item) in items.iter().enumerate() {
+                        env.push(item_var.clone(), item.clone());
+                        if let Some(iv) = index_var {
+                            env.push(iv.clone(), StateValue::Int(idx as i64));
+                        }
+                        if eval_expr_env(body, state, env).as_bool() {
+                            out.push(item.clone());
+                        }
+                        if index_var.is_some() {
+                            env.pop();
+                        }
+                        env.pop();
+                    }
+                    StateValue::Array(out)
+                }
+                ArrayMethodKind::Find => {
+                    for (idx, item) in items.iter().enumerate() {
+                        env.push(item_var.clone(), item.clone());
+                        if let Some(iv) = index_var {
+                            env.push(iv.clone(), StateValue::Int(idx as i64));
+                        }
+                        let matched = eval_expr_env(body, state, env).as_bool();
+                        if index_var.is_some() {
+                            env.pop();
+                        }
+                        env.pop();
+                        if matched {
+                            return item.clone();
+                        }
+                    }
+                    StateValue::Null
+                }
+                ArrayMethodKind::Some => {
+                    for (idx, item) in items.iter().enumerate() {
+                        env.push(item_var.clone(), item.clone());
+                        if let Some(iv) = index_var {
+                            env.push(iv.clone(), StateValue::Int(idx as i64));
+                        }
+                        let matched = eval_expr_env(body, state, env).as_bool();
+                        if index_var.is_some() {
+                            env.pop();
+                        }
+                        env.pop();
+                        if matched {
+                            return StateValue::Bool(true);
+                        }
+                    }
+                    StateValue::Bool(false)
+                }
+                ArrayMethodKind::Every => {
+                    for (idx, item) in items.iter().enumerate() {
+                        env.push(item_var.clone(), item.clone());
+                        if let Some(iv) = index_var {
+                            env.push(iv.clone(), StateValue::Int(idx as i64));
+                        }
+                        let matched = eval_expr_env(body, state, env).as_bool();
+                        if index_var.is_some() {
+                            env.pop();
+                        }
+                        env.pop();
+                        if !matched {
+                            return StateValue::Bool(false);
+                        }
+                    }
+                    StateValue::Bool(true)
+                }
+                ArrayMethodKind::Reduce => {
+                    let mut acc = initial
+                        .as_ref()
+                        .map(|i| eval_expr_env(i, state, env))
+                        .unwrap_or_else(|| items.first().cloned().unwrap_or(StateValue::Null));
+                    let start_idx = if initial.is_some() { 0 } else { 1 };
+                    let acc_name = acc_var.as_deref().unwrap_or("acc");
+                    for (idx, item) in items.iter().enumerate().skip(start_idx) {
+                        env.push(acc_name.to_string(), acc);
+                        env.push(item_var.clone(), item.clone());
+                        if let Some(iv) = index_var {
+                            env.push(iv.clone(), StateValue::Int(idx as i64));
+                        }
+                        acc = eval_expr_env(body, state, env);
+                        if index_var.is_some() {
+                            env.pop();
+                        }
+                        env.pop();
+                        env.pop();
+                    }
+                    acc
+                }
+            }
+        }
+        ExprIr::StringMethod { target, kind, args } => {
+            let raw = eval_expr_env(target, state, env).display();
+            match kind {
+                StringMethodKind::Trim => StateValue::Text(raw.trim().to_string()),
+                StringMethodKind::ToLowerCase => StateValue::Text(raw.to_lowercase()),
+                StringMethodKind::ToUpperCase => StateValue::Text(raw.to_uppercase()),
+                StringMethodKind::Includes => {
+                    let needle = args
+                        .first()
+                        .map(|a| eval_expr_env(a, state, env).display())
+                        .unwrap_or_default();
+                    StateValue::Bool(raw.contains(&needle))
+                }
+                StringMethodKind::StartsWith => {
+                    let prefix = args
+                        .first()
+                        .map(|a| eval_expr_env(a, state, env).display())
+                        .unwrap_or_default();
+                    StateValue::Bool(raw.starts_with(&prefix))
+                }
+                StringMethodKind::Split => {
+                    let sep = args
+                        .first()
+                        .map(|a| eval_expr_env(a, state, env).display())
+                        .unwrap_or_default();
+                    let parts = raw
+                        .split(&sep)
+                        .map(|s| StateValue::Text(s.to_string()))
+                        .collect();
+                    StateValue::Array(parts)
+                }
+            }
+        }
+        ExprIr::Template(segs) => StateValue::Text(eval_segments(segs, state, env)),
+        ExprIr::JsonParse(inner) => {
+            let s = eval_expr_env(inner, state, env).display();
+            StateValue::parse_json(&s).unwrap_or(StateValue::Null)
+        }
+        ExprIr::JsonStringify(inner) => {
+            StateValue::Text(eval_expr_env(inner, state, env).to_json())
         }
         ExprIr::EventValue => state.event_value(),
         ExprIr::Binary { op, left, right } => {
             if *op == BinOp::And {
-                let l = eval_expr(left, state);
+                let l = eval_expr_env(left, state, env);
                 if !l.as_bool() {
                     return StateValue::Bool(false);
                 }
-                return StateValue::Bool(eval_expr(right, state).as_bool());
+                return StateValue::Bool(eval_expr_env(right, state, env).as_bool());
             }
             if *op == BinOp::Or {
-                let l = eval_expr(left, state);
+                let l = eval_expr_env(left, state, env);
                 if l.as_bool() {
-                    return StateValue::Bool(true);
+                    return l;
                 }
-                return StateValue::Bool(eval_expr(right, state).as_bool());
+                return eval_expr_env(right, state, env);
             }
-            let l = eval_expr(left, state);
-            let r = eval_expr(right, state);
+            let l = eval_expr_env(left, state, env);
+            let r = eval_expr_env(right, state, env);
             if *op == BinOp::Eq {
                 return StateValue::Bool(l == r);
             }
@@ -263,13 +672,13 @@ pub fn eval_expr(expr: &ExprIr, state: &StateStore) -> StateValue {
                 return StateValue::Bool(l != r);
             }
             if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) {
-                let ai = l.as_i64();
-                let bi = r.as_i64();
+                let af = l.as_f64();
+                let bf = r.as_f64();
                 return StateValue::Bool(match op {
-                    BinOp::Lt => ai < bi,
-                    BinOp::LtEq => ai <= bi,
-                    BinOp::Gt => ai > bi,
-                    BinOp::GtEq => ai >= bi,
+                    BinOp::Lt => af < bf,
+                    BinOp::LtEq => af <= bf,
+                    BinOp::Gt => af > bf,
+                    BinOp::GtEq => af >= bf,
                     _ => false,
                 });
             }

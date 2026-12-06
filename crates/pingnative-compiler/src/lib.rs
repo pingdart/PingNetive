@@ -503,18 +503,16 @@ export default function DevicePanel() {
 
     #[test]
     fn rejects_unsupported_syntax_with_explicit_diagnostic_codes() {
-        let try_catch_tsx = r#"
-export default function BadTry() {
-  const onSave = async () => {
-    try {
-      await native.toast.show({ text: "ok" });
-    } catch (e) {}
+        let switch_tsx = r#"
+export default function BadSwitch() {
+  const onClick = () => {
+    switch (1) { default: break; }
   };
-  return <button onClick={onSave}>Save</button>;
+  return <button onClick={onClick}>Save</button>;
 }
 "#;
-        let err = compile_tsx(try_catch_tsx).expect_err("try/catch must error explicitly");
-        assert_eq!(err.code, "PING-E1001");
+        let err = compile_tsx(switch_tsx).expect_err("switch must error explicitly");
+        assert_eq!(err.code, "PING-E1002");
 
         let loop_tsx = r#"
 export default function BadLoop() {
@@ -525,14 +523,15 @@ export default function BadLoop() {
         let loop_err = compile_tsx(loop_tsx).expect_err("for loop must error explicitly");
         assert_eq!(loop_err.code, "PING-E1003");
 
-        let effect_tsx = r#"
-export default function BadHook() {
-  useEffect(() => {}, []);
+        let class_tsx = r#"
+export default function BadClass() {
+  class Foo {}
   return <div>Hi</div>;
 }
 "#;
-        let hook_err = compile_tsx(effect_tsx).expect_err("useEffect must error explicitly");
-        assert_eq!(hook_err.code, "PING-E1004");
+        let class_err =
+            compile_tsx(class_tsx).expect_err("class declaration must error explicitly");
+        assert_eq!(class_err.code, "PING-E1007");
     }
 
     #[test]
@@ -679,5 +678,216 @@ export default function CustomersPage() {
         let ev = reject_ev.expect("expected catch rejection event");
         app.dispatch(ev, &mut state);
         assert_eq!(state.get_text(1), "Unable to load customers");
+    }
+
+    #[test]
+    fn compiles_structured_object_array_state_and_dynamic_filtered_lists() {
+        let tsx = r#"
+import { useState } from "react";
+import Link from "next/link";
+
+export default function CustomerList() {
+  const [user, setUser] = useState({ name: "Ada", profile: { tier: "Pro" } });
+  const [query, setQuery] = useState("");
+  const [items, setItems] = useState([
+    { id: "c1", name: "Acme Corp", mrr: 120 },
+    { id: "c2", name: "Globex", mrr: 80 }
+  ]);
+
+  const filtered = items.filter((c) => c.name.toLowerCase().includes(query.toLowerCase()));
+  const totalMrr = filtered.reduce((acc, c) => acc + c.mrr, 0);
+  const firstMatch = items.find((c) => c.id === "c2");
+
+  const promoteUser = () => {
+    setUser((prev) => ({ ...prev, name: "Ada Lovelace" }));
+    items.push({ id: "c3", name: "Initech", mrr: 50 });
+  };
+
+  return (
+    <div className="p-4">
+      <h1>{user.name} ({user.profile.tier})</h1>
+      <p>MRR: {totalMrr} · Second: {firstMatch.name}</p>
+      <input value={query} onChange={(e) => setQuery(e.target.value)} />
+      <div>
+        {filtered.map((c) => (
+          <Link key={c.id} href={`/customers/${c.id}`}>
+            <span>{c.name}</span>
+          </Link>
+        ))}
+      </div>
+      <button onClick={promoteUser}>Promote</button>
+    </div>
+  );
+}
+"#;
+        let ir = compile_tsx_for_target(tsx, pingnative_runtime::CompileTarget::Android)
+            .expect("structured state & dynamic list should compile");
+        let rust = emit_rust_module(&ir);
+        assert!(rust.contains("impl NativeApp for CustomerListNativeApp"));
+        assert!(rust.contains(".with_on_click_nav("));
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        assert_eq!(host.tree().children[0].text.as_deref(), Some("Ada (Pro)"));
+        assert_eq!(
+            host.tree().children[1].text.as_deref(),
+            Some("MRR: 200 · Second: Globex")
+        );
+        // Dynamic list renders both items initially
+        assert_eq!(host.tree().children[3].children.len(), 2);
+        assert_eq!(
+            host.tree().children[3].children[0].on_click_nav.as_deref(),
+            Some("/customers/c1")
+        );
+
+        // Filter query narrows dynamic list live
+        host.state.set_event_text("globex");
+        let on_change = host.tree().children[2].on_change.unwrap();
+        assert!(host.trigger(on_change));
+        assert_eq!(host.tree().children[3].children.len(), 1);
+        assert_eq!(
+            host.tree().children[3].children[0].on_click_nav.as_deref(),
+            Some("/customers/c2")
+        );
+
+        // Functional object spread + array push updates state
+        let promote_ev = host.tree().children[4].on_click.unwrap();
+        assert!(host.trigger(promote_ev));
+        assert_eq!(
+            host.tree().children[0].text.as_deref(),
+            Some("Ada Lovelace (Pro)")
+        );
+    }
+
+    #[test]
+    fn compiles_react_hooks_use_effect_ref_reducer_memo_context_and_router() {
+        let tsx = r#"
+import { useState, useEffect, useRef, useReducer, useMemo, useCallback, useContext, createContext } from "react";
+import { useRouter, useParams, useSearchParams, usePathname } from "next/navigation";
+
+const ThemeContext = createContext("slate");
+
+export default function HookShowcase() {
+  const theme = useContext(ThemeContext);
+  const router = useRouter();
+  const params = useParams();
+  const searchParams = useSearchParams();
+  const pathname = usePathname();
+  const rendersRef = useRef(0);
+  const [ticks, setTicks] = useState(0);
+  const [cleaned, setCleaned] = useState(false);
+  const [step, dispatch] = useReducer((s, a) => (a === "inc" ? s + 1 : 0), 1);
+
+  const summary = useMemo(() => `step=${step}|ticks=${ticks}|theme=${theme}`, [step, ticks]);
+  const goCustomer = useCallback(() => {
+    router.push(`/customers/${params.id}?tab=orders`);
+  }, []);
+
+  useEffect(() => {
+    rendersRef.current = 1;
+    setTicks((t) => t + 1);
+    return () => {
+      setCleaned(true);
+    };
+  }, [step]);
+
+  return (
+    <div>
+      <p>{summary}</p>
+      <p>{pathname}:{params.id}:{searchParams.get("tab")}</p>
+      <button onClick={() => dispatch("inc")}>Inc</button>
+      <button onClick={goCustomer}>Go</button>
+    </div>
+  );
+}
+"#;
+        let ir = compile_tsx_for_target(tsx, pingnative_runtime::CompileTarget::Windows)
+            .expect("full React hooks showcase should compile");
+        let rust = emit_rust_module(&ir);
+        assert!(rust.contains("fn sync_effects"));
+        assert!(rust.contains("fn unmount_effects"));
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        host.state.nav_history = vec!["/customers/cust_99".into()];
+        host.state.nav_params.insert("id".into(), "cust_99".into());
+        host.state
+            .search_params
+            .insert("tab".into(), "orders".into());
+        // Initial mount effect incremented ticks from 0 -> 1 and set ref 0 -> 1
+        assert_eq!(
+            host.state.get_ref(0),
+            pingnative_runtime::StateValue::Int(1)
+        );
+        assert_eq!(
+            host.tree().children[0].text.as_deref(),
+            Some("step=1|ticks=1|theme=slate")
+        );
+        assert_eq!(
+            host.tree().children[1].text.as_deref(),
+            Some("/customers/cust_99:cust_99:orders")
+        );
+
+        let inc_ev = host.tree().children[2].on_click.unwrap();
+        assert!(host.trigger(inc_ev));
+        // Dispatch bumped step 1 -> 2, causing useEffect([step]) to re-run ticks 1 -> 2
+        assert_eq!(
+            host.tree().children[0].text.as_deref(),
+            Some("step=2|ticks=2|theme=slate")
+        );
+
+        use pingnative_runtime::NativeApp;
+        host.app.unmount_effects(&mut host.state);
+        assert!(host.state.get_bool(1));
+    }
+
+    #[test]
+    fn compiles_sequential_async_await_finally_throw_images_and_svg() {
+        let tsx = r##"
+import { useState } from "react";
+import Image from "next/image";
+
+export default function MediaAndAuth() {
+  const [status, setStatus] = useState("idle");
+  const [done, setDone] = useState(false);
+
+  const runFlow = async () => {
+    try {
+      const tok = await native.secureStorage.get("session_token");
+      if (!tok) {
+        throw new Error("Missing token");
+      }
+      setStatus(tok);
+    } catch (err) {
+      setStatus(err);
+    } finally {
+      setDone(true);
+    }
+  };
+
+  return (
+    <div className="p-4">
+      <Image src="/logo.png" width={48} height={48} className="w-12 h-12 rounded-lg" />
+      <svg viewBox="0 0 24 24" className="w-6 h-6"><circle cx="12" cy="12" r="10" fill="#2563EB" /></svg>
+      <p>{status}</p>
+      <button onClick={runFlow}>Run</button>
+    </div>
+  );
+}
+"##;
+        let ir = compile_tsx_for_target(tsx, pingnative_runtime::CompileTarget::Android)
+            .expect("images, SVG, sequential await + throw/finally should compile");
+        let rust = emit_rust_module(&ir);
+        assert!(rust.contains(".with_image_src(\"/logo.png\")"));
+        assert!(rust.contains(".with_svg_markup("));
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        assert_eq!(
+            host.tree().children[0].image_src.as_deref(),
+            Some("/logo.png")
+        );
+        assert!(host.tree().children[1]
+            .svg_markup
+            .as_deref()
+            .unwrap()
+            .contains("<circle"));
     }
 }

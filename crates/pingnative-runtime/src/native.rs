@@ -84,6 +84,7 @@ pub struct PendingAsyncCall {
     pub module: String,
     pub method: String,
     pub target_slot: Option<usize>,
+    pub on_resolve_event: Option<u32>,
     pub on_reject_event: Option<u32>,
 }
 
@@ -99,6 +100,7 @@ pub struct NativeRuntime {
     pub last_status: String,
     pub last_error: Option<String>,
     pub files_root: Option<PathBuf>,
+    pub secure_root: Option<PathBuf>,
     next_request_id: u64,
     pending_calls: Vec<NativeCallRequest>,
     in_flight: HashMap<u64, PendingAsyncCall>,
@@ -120,6 +122,7 @@ impl Default for NativeRuntime {
             last_status: String::new(),
             last_error: None,
             files_root: None,
+            secure_root: None,
             next_request_id: 1,
             pending_calls: Vec::new(),
             in_flight: HashMap::new(),
@@ -208,6 +211,18 @@ impl NativeRuntime {
         target_slot: Option<usize>,
         on_reject_event: Option<u32>,
     ) -> u64 {
+        self.enqueue_async_full(module, method, arg, target_slot, None, on_reject_event)
+    }
+
+    pub fn enqueue_async_full(
+        &mut self,
+        module: impl Into<String>,
+        method: impl Into<String>,
+        arg: impl Into<String>,
+        target_slot: Option<usize>,
+        on_resolve_event: Option<u32>,
+        on_reject_event: Option<u32>,
+    ) -> u64 {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let mod_s = module.into();
@@ -220,6 +235,7 @@ impl NativeRuntime {
                 module: mod_s.clone(),
                 method: meth_s.clone(),
                 target_slot,
+                on_resolve_event,
                 on_reject_event,
             },
         );
@@ -272,6 +288,9 @@ impl NativeRuntime {
             self.last_result = disp;
             self.last_status = format!("{}.{}:ok", entry.module, entry.method);
             self.last_error = None;
+            if let Some(res_ev) = entry.on_resolve_event {
+                self.pending_dispatch_events.push(res_ev);
+            }
             Some((entry.target_slot, None, value))
         } else {
             let err_msg =
@@ -376,6 +395,14 @@ impl NativeRuntime {
                 Ok(items) => StateValue::Text(items.join(", ")),
                 Err(e) => StateValue::Text(e),
             },
+            ("secureStorage" | "keystore" | "keychain", "get") => match self.secure_get(arg) {
+                Ok(Some(secret)) => StateValue::Text(secret),
+                Ok(None) => StateValue::Null,
+                Err(e) => StateValue::Text(e),
+            },
+            ("secureStorage" | "keystore" | "keychain", "has") => {
+                StateValue::Bool(self.secure_has(arg))
+            }
             ("haptics" | "vibration", _) => StateValue::Bool(caps.available),
             _ if !arg.is_empty() && !self.last_result.is_empty() => {
                 StateValue::Text(self.last_result.clone())
@@ -574,6 +601,62 @@ impl NativeRuntime {
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(true)
             }
+            ("secureStorage" | "keystore" | "keychain", "set") => {
+                let (key, val) = arg.split_once('|').unwrap_or((arg, ""));
+                match self.secure_set(key, val) {
+                    Ok(()) => {
+                        self.last_status = format!("{module}.set:{key}");
+                        self.last_error = None;
+                        StateValue::Bool(true)
+                    }
+                    Err(e) => {
+                        self.last_status = format!("{module}:error");
+                        self.last_error = Some(e);
+                        StateValue::Bool(false)
+                    }
+                }
+            }
+            ("secureStorage" | "keystore" | "keychain", "get") => match self.secure_get(arg) {
+                Ok(Some(secret)) => {
+                    self.last_result = secret.clone();
+                    self.last_error = None;
+                    StateValue::Text(secret)
+                }
+                Ok(None) => {
+                    self.last_error = None;
+                    StateValue::Null
+                }
+                Err(e) => {
+                    self.last_status = format!("{module}:error");
+                    self.last_error = Some(e.clone());
+                    StateValue::Text(e)
+                }
+            },
+            ("secureStorage" | "keystore" | "keychain", "remove") => {
+                match self.secure_remove(arg) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        StateValue::Bool(true)
+                    }
+                    Err(e) => {
+                        self.last_error = Some(e);
+                        StateValue::Bool(false)
+                    }
+                }
+            }
+            ("secureStorage" | "keystore" | "keychain", "clear") => match self.secure_clear() {
+                Ok(()) => {
+                    self.last_error = None;
+                    StateValue::Bool(true)
+                }
+                Err(e) => {
+                    self.last_error = Some(e);
+                    StateValue::Bool(false)
+                }
+            },
+            ("secureStorage" | "keystore" | "keychain", "has") => {
+                StateValue::Bool(self.secure_has(arg))
+            }
             _ => {
                 self.last_status = format!("{module}.{method}");
                 self.enqueue(module, method, arg, None);
@@ -694,6 +777,97 @@ impl NativeRuntime {
         names.sort();
         Ok(names)
     }
+
+    fn resolve_secure_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.secure_root {
+            return Ok(dir.clone());
+        }
+        if let Some(files) = &self.files_root {
+            if let Some(parent) = files.parent() {
+                return Ok(parent.join("secure"));
+            }
+        }
+        Err("UNAVAILABLE: Encrypted secure storage directory is not initialized (refusing plaintext fallback)".into())
+    }
+
+    fn secure_entry_path(&self, key: &str) -> Result<PathBuf, String> {
+        let dir = self.resolve_secure_dir()?;
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return Err("INVALID_ARGUMENT: Secure storage key must not be empty".into());
+        }
+        let hex_name: String = trimmed
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(dir.join(format!("{hex_name}.dpapi")))
+    }
+
+    pub fn secure_set(&self, key: &str, value: &str) -> Result<(), String> {
+        let path = self.secure_entry_path(key)?;
+        #[cfg(target_os = "windows")]
+        {
+            let cipher = win32::dpapi_protect(value.as_bytes())?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!("HARDWARE_ERROR: Failed creating secure vault dir: {e}")
+                })?;
+            }
+            std::fs::write(&path, cipher)
+                .map_err(|e| format!("HARDWARE_ERROR: Failed writing encrypted secret: {e}"))?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (path, value);
+            Err("UNSUPPORTED: Direct Rust secure_set uses Android Keystore or Apple Keychain on mobile".into())
+        }
+    }
+
+    pub fn secure_get(&self, key: &str) -> Result<Option<String>, String> {
+        let path = self.secure_entry_path(key)?;
+        if !path.exists() {
+            return Ok(None);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let cipher = std::fs::read(&path)
+                .map_err(|e| format!("HARDWARE_ERROR: Failed reading encrypted secret: {e}"))?;
+            let plain = win32::dpapi_unprotect(&cipher)?;
+            let text = String::from_utf8(plain)
+                .map_err(|_| "HARDWARE_ERROR: Decrypted secret is not valid UTF-8".to_string())?;
+            Ok(Some(text))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("UNSUPPORTED: Direct Rust secure_get uses Android Keystore or Apple Keychain on mobile".into())
+        }
+    }
+
+    pub fn secure_has(&self, key: &str) -> bool {
+        self.secure_entry_path(key)
+            .map(|p| p.exists())
+            .unwrap_or(false)
+    }
+
+    pub fn secure_remove(&self, key: &str) -> Result<(), String> {
+        let path = self.secure_entry_path(key)?;
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("HARDWARE_ERROR: Failed removing secure entry: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn secure_clear(&self) -> Result<(), String> {
+        let dir = self.resolve_secure_dir()?;
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| format!("HARDWARE_ERROR: Failed clearing secure storage: {e}"))?;
+        }
+        Ok(())
+    }
 }
 
 /// Returns whether PingNative has a real runtime implementation for `module` on `target`
@@ -725,6 +899,8 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "preferences"
                 | "cache"
                 | "fetch"
+                | "secureStorage"
+                | "keystore"
         ),
         CompileTarget::Ios => matches!(
             module,
@@ -750,9 +926,11 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "preferences"
                 | "cache"
                 | "fetch"
+                | "secureStorage"
+                | "keychain"
         ),
         // Desktop preview on Windows wires real clipboard, battery, device info, dialog.alert,
-        // sandboxed filesystem, and HTTP fetch; audio MessageBeep and status-bar toast are NOT full haptics/toast.
+        // sandboxed filesystem, DPAPI secureStorage, and WinHTTP fetch; audio MessageBeep and status-bar toast are NOT full haptics/toast.
         CompileTarget::Windows => matches!(
             module,
             "device"
@@ -765,6 +943,7 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "preferences"
                 | "cache"
                 | "fetch"
+                | "secureStorage"
         ),
         CompileTarget::Web => matches!(
             module,
@@ -887,6 +1066,11 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
         (CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows, "fetch", m) => {
             matches!(m, "request" | "get" | "post" | "json" | "text")
         }
+        (
+            CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows,
+            "secureStorage" | "keystore" | "keychain",
+            m,
+        ) => matches!(m, "get" | "set" | "remove" | "clear" | "has"),
         _ => true,
     }
 }
@@ -1123,24 +1307,92 @@ pub fn is_compile_time_unavailable(target: CompileTarget, module: &str) -> bool 
     !caps.supported || !caps.implemented
 }
 
-/// Executes an HTTP/HTTPS request specified as `"url"` or `"METHOD|url|body"`.
+/// Parsed HTTP/HTTPS request configuration supporting both legacy `"METHOD|url|body"`
+/// and structured JSON `{"url":"...","method":"POST","headers":{...},"body":"...","timeoutMs":8000}`.
+#[derive(Debug, Clone)]
+pub struct HttpRequestSpec {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub timeout_ms: u64,
+}
+
+pub fn parse_http_request_arg(arg: &str) -> HttpRequestSpec {
+    let trimmed = arg.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(StateValue::Object(obj)) = crate::json::parse_json(trimmed) {
+            let url = obj
+                .get("url")
+                .map(StateValue::display)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let method = obj
+                .get("method")
+                .map(StateValue::display)
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| "GET".to_string())
+                .trim()
+                .to_ascii_uppercase();
+            let body = obj.get("body").map(StateValue::display).unwrap_or_default();
+            let timeout_ms = obj
+                .get("timeoutMs")
+                .map(|v| v.as_i64().max(100) as u64)
+                .unwrap_or(10_000);
+            let mut headers = Vec::new();
+            if let Some(StateValue::Object(hdrs)) = obj.get("headers") {
+                for (k, v) in hdrs {
+                    headers.push((k.clone(), v.display()));
+                }
+            }
+            return HttpRequestSpec {
+                method,
+                url,
+                headers,
+                body,
+                timeout_ms,
+            };
+        }
+    }
+    let parts: Vec<&str> = arg.splitn(3, '|').collect();
+    let (method, url, body) = match parts.len() {
+        3 => (
+            parts[0].trim().to_ascii_uppercase(),
+            parts[1].trim().to_string(),
+            parts[2].to_string(),
+        ),
+        2 => (
+            "POST".to_string(),
+            parts[0].trim().to_string(),
+            parts[1].to_string(),
+        ),
+        _ => ("GET".to_string(), trimmed.to_string(), String::new()),
+    };
+    HttpRequestSpec {
+        method,
+        url,
+        headers: Vec::new(),
+        body,
+        timeout_ms: 10_000,
+    }
+}
+
+/// Executes an HTTP/HTTPS request and returns response UTF-8 text.
 /// Uses WinHTTP (OS certificate store + TLS) for HTTPS on Windows and std TCP HTTP/1.1 for local/plain HTTP.
 pub fn http_fetch_arg(arg: &str) -> Result<String, String> {
+    let bytes = http_fetch_bytes(arg)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Executes an HTTP/HTTPS request and returns raw response bytes (shared by `fetch` and image caching).
+pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
 
-    let parts: Vec<&str> = arg.splitn(3, '|').collect();
-    let (method, url, req_body) = match parts.len() {
-        3 => (
-            parts[0].trim().to_ascii_uppercase(),
-            parts[1].trim(),
-            parts[2],
-        ),
-        2 => ("POST".to_string(), parts[0].trim(), parts[1]),
-        _ => ("GET".to_string(), arg.trim(), ""),
-    };
-
+    let spec = parse_http_request_arg(arg);
+    let url = spec.url.as_str();
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -1165,45 +1417,76 @@ pub fn http_fetch_arg(arg: &str) -> Result<String, String> {
     if https {
         #[cfg(target_os = "windows")]
         {
-            return win32::winhttp_fetch(&method, host, port, &path, true, req_body);
+            return win32::winhttp_fetch_bytes(&spec, host, port, &path, true);
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (method, host, port, path, req_body);
+            let _ = (&spec, host, port, path);
             return Err("UNSUPPORTED: Direct HTTPS fetch in core test runner uses platform URLSession/HttpURLConnection on mobile".into());
         }
     }
 
+    let timeout = Duration::from_millis(spec.timeout_ms.max(100));
     let addr = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("HARDWARE_ERROR: DNS lookup failed for {host}: {e}"))?
         .next()
         .ok_or_else(|| format!("HARDWARE_ERROR: No address found for {host}"))?;
 
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("TIMEOUT: Connect to {host_port} failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 
-    let content_len = req_body.len();
-    let req = if content_len > 0 {
-        format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {content_len}\r\n\r\n{req_body}"
-        )
-    } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
-    };
+    let mut req = format!(
+        "{} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n",
+        spec.method
+    );
+    let mut has_content_type = false;
+    for (k, v) in &spec.headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            has_content_type = true;
+        }
+        let clean_k = k.replace(['\r', '\n'], "");
+        let clean_v = v.replace(['\r', '\n'], "");
+        req.push_str(&format!("{clean_k}: {clean_v}\r\n"));
+    }
+    if !spec.body.is_empty() {
+        if !has_content_type {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        req.push_str(&format!("Content-Length: {}\r\n", spec.body.len()));
+    }
+    req.push_str("\r\n");
+    if !spec.body.is_empty() {
+        req.push_str(&spec.body);
+    }
+
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("HARDWARE_ERROR: Write failed: {e}"))?;
-    let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("HARDWARE_ERROR: Read failed: {e}"))?;
-    let (head, body) = raw
-        .split_once("\r\n\r\n")
-        .or_else(|| raw.split_once("\n\n"))
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
+            format!("TIMEOUT: Request timed out after {}ms", spec.timeout_ms)
+        } else {
+            format!("HARDWARE_ERROR: Read failed: {e}")
+        }
+    })?;
+
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| (p, p + 4))
+        .or_else(|| {
+            raw.windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|p| (p, p + 2))
+        })
         .ok_or_else(|| "HARDWARE_ERROR: Malformed HTTP response".to_string())?;
+
+    let head = String::from_utf8_lossy(&raw[..split_pos.0]);
+    let body = raw[split_pos.1..].to_vec();
     let status = head
         .lines()
         .next()
@@ -1211,9 +1494,12 @@ pub fn http_fetch_arg(arg: &str) -> Result<String, String> {
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(500);
     if status >= 400 {
-        return Err(format!("HTTP {status}: {}", body.trim()));
+        return Err(format!(
+            "HTTP {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        ));
     }
-    Ok(body.to_string())
+    Ok(body)
 }
 
 /// Minimal dependency-free JSON field lookup for flat JSON objects (`"key":"val"` or numbers/bools).
@@ -1295,17 +1581,163 @@ mod win32 {
             h_module: *mut core::ffi::c_void,
             lp_proc_name: *const u8,
         ) -> *mut core::ffi::c_void;
+        fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
         fn GetLastError() -> u32;
     }
 
-    pub fn winhttp_fetch(
-        method: &str,
+    pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+        use core::ffi::c_void;
+        use std::ptr::null;
+
+        #[repr(C)]
+        struct DataBlob {
+            cb_data: u32,
+            pb_data: *mut u8,
+        }
+
+        type FnCryptProtectData = unsafe extern "system" fn(
+            *mut DataBlob,
+            *const u16,
+            *mut DataBlob,
+            *mut c_void,
+            *mut c_void,
+            u32,
+            *mut DataBlob,
+        ) -> i32;
+
+        static FN: std::sync::OnceLock<Result<FnCryptProtectData, String>> =
+            std::sync::OnceLock::new();
+        let protect_fn = FN.get_or_init(|| unsafe {
+            let dll: Vec<u16> = "crypt32.dll\0".encode_utf16().collect();
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() {
+                return Err("HARDWARE_ERROR: Failed loading crypt32.dll for Windows DPAPI".into());
+            }
+            let p = GetProcAddress(hmod, c"CryptProtectData".as_ptr().cast());
+            if p.is_null() {
+                return Err("HARDWARE_ERROR: Missing CryptProtectData in crypt32.dll".into());
+            }
+            Ok(std::mem::transmute::<*mut c_void, FnCryptProtectData>(p))
+        });
+        let protect = protect_fn.as_ref().map_err(Clone::clone)?;
+
+        let mut in_buf = plain.to_vec();
+        let mut in_blob = DataBlob {
+            cb_data: in_buf.len() as u32,
+            pb_data: in_buf.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: null_mut(),
+        };
+        let desc: Vec<u16> = "PingNativeSecure\0".encode_utf16().collect();
+        let ok = unsafe {
+            protect(
+                &mut in_blob,
+                desc.as_ptr(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0x01, // CRYPTPROTECT_UI_FORBIDDEN
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err(format!(
+                "HARDWARE_ERROR: DPAPI CryptProtectData failed ({})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+                .to_vec();
+        unsafe {
+            let _ = LocalFree(out_blob.pb_data.cast::<c_void>());
+        }
+        let _ = null::<u16>();
+        Ok(bytes)
+    }
+
+    pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        use core::ffi::c_void;
+
+        #[repr(C)]
+        struct DataBlob {
+            cb_data: u32,
+            pb_data: *mut u8,
+        }
+
+        type FnCryptUnprotectData = unsafe extern "system" fn(
+            *mut DataBlob,
+            *mut *mut u16,
+            *mut DataBlob,
+            *mut c_void,
+            *mut c_void,
+            u32,
+            *mut DataBlob,
+        ) -> i32;
+
+        static FN: std::sync::OnceLock<Result<FnCryptUnprotectData, String>> =
+            std::sync::OnceLock::new();
+        let unprotect_fn = FN.get_or_init(|| unsafe {
+            let dll: Vec<u16> = "crypt32.dll\0".encode_utf16().collect();
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() {
+                return Err("HARDWARE_ERROR: Failed loading crypt32.dll for Windows DPAPI".into());
+            }
+            let p = GetProcAddress(hmod, c"CryptUnprotectData".as_ptr().cast());
+            if p.is_null() {
+                return Err("HARDWARE_ERROR: Missing CryptUnprotectData in crypt32.dll".into());
+            }
+            Ok(std::mem::transmute::<*mut c_void, FnCryptUnprotectData>(p))
+        });
+        let unprotect = unprotect_fn.as_ref().map_err(Clone::clone)?;
+
+        let mut in_buf = cipher.to_vec();
+        let mut in_blob = DataBlob {
+            cb_data: in_buf.len() as u32,
+            pb_data: in_buf.as_mut_ptr(),
+        };
+        let mut out_blob = DataBlob {
+            cb_data: 0,
+            pb_data: null_mut(),
+        };
+        let ok = unsafe {
+            unprotect(
+                &mut in_blob,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0x01, // CRYPTPROTECT_UI_FORBIDDEN
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err(format!(
+                "HARDWARE_ERROR: DPAPI CryptUnprotectData failed ({})",
+                unsafe { GetLastError() }
+            ));
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+                .to_vec();
+        unsafe {
+            let _ = LocalFree(out_blob.pb_data.cast::<c_void>());
+        }
+        Ok(bytes)
+    }
+
+    pub fn winhttp_fetch_bytes(
+        spec: &super::HttpRequestSpec,
         host: &str,
         port: u16,
         path: &str,
         https: bool,
-        req_body: &str,
-    ) -> Result<String, String> {
+    ) -> Result<Vec<u8>, String> {
+        let method = spec.method.as_str();
+        let req_body = spec.body.as_str();
+        let timeout_ms = spec.timeout_ms.min(i32::MAX as u64) as i32;
         use core::ffi::c_void;
         use std::ptr::null;
 
@@ -1415,7 +1847,7 @@ mod win32 {
                     GetLastError()
                 ));
             }
-            let _ = set_timeouts(session, 5000, 5000, 10000, 10000);
+            let _ = set_timeouts(session, 5000, 5000, timeout_ms, timeout_ms);
 
             let host_w = to_wide(host);
             let conn = connect(session, host_w.as_ptr(), port, 0);
@@ -1445,17 +1877,31 @@ mod win32 {
                 return Err(format!("HARDWARE_ERROR: WinHttpOpenRequest failed ({err})"));
             }
 
-            let hdr_w = to_wide("Content-Type: application/json\r\n");
+            let mut header_block = String::new();
+            let mut has_content_type = false;
+            for (k, v) in &spec.headers {
+                if k.eq_ignore_ascii_case("content-type") {
+                    has_content_type = true;
+                }
+                let clean_k = k.replace(['\r', '\n'], "");
+                let clean_v = v.replace(['\r', '\n'], "");
+                header_block.push_str(&format!("{clean_k}: {clean_v}\r\n"));
+            }
+            if !req_body.is_empty() && !has_content_type {
+                header_block.push_str("Content-Type: application/json\r\n");
+            }
+            let hdr_w = to_wide(&header_block);
+            let has_hdrs = !header_block.is_empty();
             let has_body = !req_body.is_empty();
-            let (hdr_ptr, hdr_len, body_ptr, body_len) = if has_body {
-                (
-                    hdr_w.as_ptr(),
-                    (hdr_w.len() - 1) as u32,
-                    req_body.as_ptr() as *mut c_void,
-                    req_body.len() as u32,
-                )
+            let (hdr_ptr, hdr_len) = if has_hdrs {
+                (hdr_w.as_ptr(), (hdr_w.len() - 1) as u32)
             } else {
-                (null(), 0, null_mut(), 0)
+                (null(), 0)
+            };
+            let (body_ptr, body_len) = if has_body {
+                (req_body.as_ptr() as *mut c_void, req_body.len() as u32)
+            } else {
+                (null_mut(), 0)
             };
 
             if send_req(req, hdr_ptr, hdr_len, body_ptr, body_len, body_len, 0) == 0 {
@@ -1506,11 +1952,11 @@ mod win32 {
             let _ = close_handle(conn);
             let _ = close_handle(session);
 
-            let body = String::from_utf8_lossy(&out).into_owned();
             if status >= 400 {
+                let body = String::from_utf8_lossy(&out);
                 return Err(format!("HTTP {status}: {}", body.trim()));
             }
-            Ok(body)
+            Ok(out)
         }
     }
 
@@ -1764,5 +2210,100 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_dpapi_secure_storage_encrypts_and_rejects_tampering() {
+        let base =
+            std::env::temp_dir().join(format!("pingnative_dpapi_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let rt = NativeRuntime {
+            secure_root: Some(base.clone()),
+            ..Default::default()
+        };
+
+        let secret = "jwt_eyJhbGciOiJIUzI1NiJ9_top_secret";
+        rt.secure_set("auth_token", secret)
+            .expect("Windows DPAPI secure_set must succeed");
+        assert!(rt.secure_has("auth_token"));
+        assert_eq!(
+            rt.secure_get("auth_token").unwrap().as_deref(),
+            Some(secret)
+        );
+
+        // Ensure ciphertext on disk never contains the plaintext secret.
+        let disk_files: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(disk_files.len(), 1);
+        let raw_bytes = std::fs::read(disk_files[0].path()).unwrap();
+        assert!(!raw_bytes
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()));
+
+        // Tampering with ciphertext must fail instead of returning corrupted/plaintext data.
+        std::fs::write(disk_files[0].path(), b"corrupted_cipher").unwrap();
+        assert!(rt.secure_get("auth_token").is_err());
+
+        assert!(rt.secure_remove("auth_token").is_ok());
+        assert!(!rt.secure_has("auth_token"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn http_fetch_supports_json_spec_headers_post_and_timeout() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (idx, stream) in listener.incoming().take(2).enumerate() {
+                if let Ok(mut s) = stream {
+                    if idx == 1 {
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                        continue;
+                    }
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_auth = req.contains("Authorization: Bearer tok_123");
+                    let has_body = req.contains("\"email\":\"dev@pingnative.dev\"");
+                    let body = if has_auth && has_body {
+                        "{\"ok\":true,\"user\":{\"name\":\"Ada\"}}"
+                    } else {
+                        "{\"ok\":false}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let req_spec = format!(
+            "{{\"url\":\"http://127.0.0.1:{port}/login\",\"method\":\"POST\",\"headers\":{{\"Authorization\":\"Bearer tok_123\"}},\"body\":\"{{\\\"email\\\":\\\"dev@pingnative.dev\\\"}}\"}}"
+        );
+        let resp = http_fetch_arg(&req_spec).expect("authenticated POST should succeed");
+        let parsed = StateValue::parse_json(&resp).expect("parse structured JSON response");
+        assert_eq!(parsed.get_prop("ok"), StateValue::Bool(true));
+        assert_eq!(
+            parsed.get_prop("user").get_prop("name"),
+            StateValue::Text("Ada".into())
+        );
+
+        let timeout_spec = format!(
+            "{{\"url\":\"http://127.0.0.1:{port}/slow\",\"method\":\"GET\",\"timeoutMs\":120}}"
+        );
+        let timeout_err = http_fetch_arg(&timeout_spec).expect_err("slow endpoint should timeout");
+        assert!(
+            timeout_err.contains("TIMEOUT") || timeout_err.contains("HARDWARE_ERROR"),
+            "unexpected timeout error: {timeout_err}"
+        );
     }
 }

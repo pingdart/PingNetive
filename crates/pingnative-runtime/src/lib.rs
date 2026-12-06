@@ -1,16 +1,20 @@
 //! PingRuntime: Zero-JS-engine reactive state and RenderNode tree runtime.
 
+pub mod json;
 pub mod native;
 pub mod os;
 pub mod stor;
 
+use std::collections::BTreeMap;
+
 use pingnative_css::{parse_tag_with_classes, Color, Style};
 
 pub use native::{
-    get_method_capabilities, get_module_capabilities, http_fetch_arg, is_compile_time_unavailable,
-    is_method_implemented, is_module_available, is_module_implemented, json_extract_field,
-    NativeCallRequest, NativeCapabilities, NativeErrorCode, NativeRuntime, NativeSupportLevel,
-    PendingAsyncCall, PermissionState,
+    get_method_capabilities, get_module_capabilities, http_fetch_arg, http_fetch_bytes,
+    is_compile_time_unavailable, is_method_implemented, is_module_available, is_module_implemented,
+    json_extract_field, parse_http_request_arg, HttpRequestSpec, NativeCallRequest,
+    NativeCapabilities, NativeErrorCode, NativeRuntime, NativeSupportLevel, PendingAsyncCall,
+    PermissionState,
 };
 pub use os::{eval_compile_time_bool, eval_compile_time_string, CompileTarget, OsInfo};
 pub use stor::{default_app_storage_dir, Stor};
@@ -34,57 +38,210 @@ pub struct SystemBarStyle {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StateValue {
+    Null,
     Int(i64),
     Float(f64),
     Bool(bool),
     Text(String),
+    Array(Vec<StateValue>),
+    Object(BTreeMap<String, StateValue>),
 }
 
 impl StateValue {
+    pub fn parse_json(input: &str) -> Result<Self, String> {
+        json::parse_json(input)
+    }
+
+    pub fn to_json(&self) -> String {
+        json::stringify_json(self)
+    }
+
     pub fn as_i64(&self) -> i64 {
         match self {
+            StateValue::Null => 0,
             StateValue::Int(v) => *v,
             StateValue::Float(v) => *v as i64,
             StateValue::Bool(v) => i64::from(*v),
-            StateValue::Text(s) => s.parse().unwrap_or(0),
+            StateValue::Text(s) => s.trim().parse().unwrap_or(0),
+            StateValue::Array(items) => items.len() as i64,
+            StateValue::Object(map) => map.len() as i64,
+        }
+    }
+
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            StateValue::Null => 0.0,
+            StateValue::Int(v) => *v as f64,
+            StateValue::Float(v) => *v,
+            StateValue::Bool(v) => {
+                if *v {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            StateValue::Text(s) => s.trim().parse().unwrap_or(0.0),
+            StateValue::Array(items) => items.len() as f64,
+            StateValue::Object(map) => map.len() as f64,
         }
     }
 
     pub fn as_bool(&self) -> bool {
         match self {
+            StateValue::Null => false,
             StateValue::Bool(v) => *v,
             StateValue::Int(v) => *v != 0,
-            StateValue::Float(v) => *v != 0.0,
+            StateValue::Float(v) => *v != 0.0 && !v.is_nan(),
             StateValue::Text(s) => !s.is_empty(),
+            StateValue::Array(_) | StateValue::Object(_) => true,
         }
     }
 
     pub fn display(&self) -> String {
         match self {
+            StateValue::Null => String::new(),
             StateValue::Int(v) => v.to_string(),
             StateValue::Float(v) => v.to_string(),
             StateValue::Bool(v) => v.to_string(),
             StateValue::Text(s) => s.clone(),
+            StateValue::Array(_) | StateValue::Object(_) => json::stringify_json(self),
         }
     }
+
+    pub fn len(&self) -> usize {
+        match self {
+            StateValue::Text(s) => s.chars().count(),
+            StateValue::Array(items) => items.len(),
+            StateValue::Object(map) => map.len(),
+            _ => 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get_prop(&self, key: &str) -> StateValue {
+        if key == "length" {
+            return StateValue::Int(self.len() as i64);
+        }
+        match self {
+            StateValue::Object(map) => map.get(key).cloned().unwrap_or(StateValue::Null),
+            StateValue::Array(items) => key
+                .parse::<usize>()
+                .ok()
+                .and_then(|idx| items.get(idx).cloned())
+                .unwrap_or(StateValue::Null),
+            StateValue::Text(raw) => {
+                // Backward-compatible transparent lookup when a JSON string sits in a text slot.
+                if let Ok(parsed @ StateValue::Object(_)) = json::parse_json(raw) {
+                    parsed.get_prop(key)
+                } else {
+                    StateValue::Null
+                }
+            }
+            _ => StateValue::Null,
+        }
+    }
+
+    pub fn get_index(&self, idx: usize) -> StateValue {
+        match self {
+            StateValue::Array(items) => items.get(idx).cloned().unwrap_or(StateValue::Null),
+            StateValue::Text(s) => s
+                .chars()
+                .nth(idx)
+                .map(|c| StateValue::Text(c.to_string()))
+                .unwrap_or(StateValue::Null),
+            _ => StateValue::Null,
+        }
+    }
+
+    pub fn with_prop(mut self, key: impl Into<String>, value: StateValue) -> StateValue {
+        match &mut self {
+            StateValue::Object(map) => {
+                map.insert(key.into(), value);
+                self
+            }
+            _ => {
+                let mut map = BTreeMap::new();
+                map.insert(key.into(), value);
+                StateValue::Object(map)
+            }
+        }
+    }
+
+    pub fn merge_object(&self, other: &StateValue) -> StateValue {
+        let mut merged = match self {
+            StateValue::Object(map) => map.clone(),
+            _ => BTreeMap::new(),
+        };
+        if let StateValue::Object(other_map) = other {
+            for (k, v) in other_map {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        StateValue::Object(merged)
+    }
+
+    pub fn push_item(&self, item: StateValue) -> StateValue {
+        let mut items = match self {
+            StateValue::Array(existing) => existing.clone(),
+            StateValue::Null => Vec::new(),
+            other => vec![other.clone()],
+        };
+        items.push(item);
+        StateValue::Array(items)
+    }
+
+    pub fn items(&self) -> &[StateValue] {
+        match self {
+            StateValue::Array(items) => items.as_slice(),
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EffectSlotState {
+    pub mounted: bool,
+    pub last_deps: Option<Vec<StateValue>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct StateStore {
     slots: Vec<StateValue>,
+    refs: Vec<StateValue>,
+    effects: Vec<EffectSlotState>,
     dirty: bool,
     pub event_text: String,
+    pub nav_history: Vec<String>,
+    pub nav_params: BTreeMap<String, String>,
+    pub search_params: BTreeMap<String, String>,
+    pub pending_nav: Option<NavCommand>,
     pub os: OsInfo,
     pub stor: Stor,
     pub native: NativeRuntime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavCommand {
+    Push(String),
+    Replace(String),
+    Back,
 }
 
 impl Default for StateStore {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
+            refs: Vec::new(),
+            effects: Vec::new(),
             dirty: false,
             event_text: String::new(),
+            nav_history: vec!["/".to_string()],
+            nav_params: BTreeMap::new(),
+            search_params: BTreeMap::new(),
+            pending_nav: None,
             os: OsInfo::default(),
             stor: Stor::with_default_dir(),
             native: NativeRuntime::default(),
@@ -99,6 +256,7 @@ impl StateStore {
 
     pub fn set_storage_dir(&mut self, dir: std::path::PathBuf) {
         self.native.files_root = Some(dir.join("files"));
+        self.native.secure_root = Some(dir.join("secure"));
         self.stor.set_dir(dir);
         self.dirty = true;
     }
@@ -161,6 +319,18 @@ impl StateStore {
         target_slot: usize,
         reject_event: Option<u32>,
     ) -> u64 {
+        self.native_call_async_chained(module, method, arg, target_slot, None, reject_event)
+    }
+
+    pub fn native_call_async_chained(
+        &mut self,
+        module: &str,
+        method: &str,
+        arg: &str,
+        target_slot: usize,
+        resolve_event: Option<u32>,
+        reject_event: Option<u32>,
+    ) -> u64 {
         let caps = self.native.module_capabilities(&self.os, module);
         if !caps.implemented {
             let msg = format!(
@@ -169,38 +339,48 @@ impl StateStore {
             );
             self.native.last_error = Some(msg.clone());
             self.set(target_slot, StateValue::Text(msg));
+            if let Some(rej_ev) = reject_event {
+                self.native.push_deferred_event(rej_ev);
+            }
             return 0;
         }
-        // On desktop synchronous targets (like Windows clipboard/battery/fetch), resolve immediately too.
-        let req_id =
-            self.native
-                .enqueue_with_reject(module, method, arg, Some(target_slot), reject_event);
+        let req_id = self.native.enqueue_async_full(
+            module,
+            method,
+            arg,
+            Some(target_slot),
+            resolve_event,
+            reject_event,
+        );
         if self.os.target == CompileTarget::Windows {
             if module == "fetch" {
                 match http_fetch_arg(arg) {
                     Ok(body) => {
-                        if let Some((Some(slot), _, val)) = self.native.resolve_async_full(
-                            req_id,
-                            true,
-                            StateValue::Text(body),
-                            None,
-                        ) {
+                        let parsed = json::parse_json(&body).unwrap_or(StateValue::Text(body));
+                        if let Some((Some(slot), _, val)) =
+                            self.native.resolve_async_full(req_id, true, parsed, None)
+                        {
                             self.set(slot, val);
                         }
                     }
                     Err(e) => {
-                        if let Some((_, Some(rej_ev), _)) = self.native.resolve_async_full(
-                            req_id,
-                            false,
-                            StateValue::Text(String::new()),
-                            Some(e),
-                        ) {
+                        if let Some((Some(slot), Some(rej_ev), val)) =
+                            self.native.resolve_async_full(
+                                req_id,
+                                false,
+                                StateValue::Text(String::new()),
+                                Some(e.clone()),
+                            )
+                        {
+                            self.set(slot, val);
                             self.native.push_deferred_event(rej_ev);
+                        } else {
+                            self.native.last_error = Some(e);
                         }
                     }
                 }
             } else {
-                let sync_val = self.native.query_module(&self.os, module, method, arg);
+                let sync_val = self.native.call_module(&self.os, module, method, arg);
                 if let Some((Some(slot), _, val)) =
                     self.native.resolve_async_full(req_id, true, sync_val, None)
                 {
@@ -230,7 +410,12 @@ impl StateStore {
         value_text: &str,
         error: Option<&str>,
     ) -> (bool, Option<EventId>) {
-        let val = StateValue::Text(value_text.to_string());
+        let val = if ok && (value_text.starts_with('{') || value_text.starts_with('[')) {
+            json::parse_json(value_text)
+                .unwrap_or_else(|_| StateValue::Text(value_text.to_string()))
+        } else {
+            StateValue::Text(value_text.to_string())
+        };
         if let Some((maybe_slot, reject_ev, resolved_val)) =
             self.native
                 .resolve_async_full(request_id, ok, val, error.map(str::to_string))
@@ -243,6 +428,97 @@ impl StateStore {
         } else {
             (false, None)
         }
+    }
+
+    pub fn init_ref(&mut self, index: usize, initial: StateValue) {
+        if self.refs.len() <= index {
+            self.refs.resize(index + 1, StateValue::Null);
+            self.refs[index] = initial;
+        }
+    }
+
+    pub fn get_ref(&self, index: usize) -> StateValue {
+        self.refs.get(index).cloned().unwrap_or(StateValue::Null)
+    }
+
+    pub fn set_ref(&mut self, index: usize, value: StateValue) {
+        if self.refs.len() <= index {
+            self.refs.resize(index + 1, StateValue::Null);
+        }
+        self.refs[index] = value;
+    }
+
+    pub fn nav_push(&mut self, url: impl Into<String>) {
+        self.pending_nav = Some(NavCommand::Push(url.into()));
+        self.dirty = true;
+    }
+
+    pub fn nav_replace(&mut self, url: impl Into<String>) {
+        self.pending_nav = Some(NavCommand::Replace(url.into()));
+        self.dirty = true;
+    }
+
+    pub fn nav_back(&mut self) {
+        self.pending_nav = Some(NavCommand::Back);
+        self.dirty = true;
+    }
+
+    pub fn current_pathname(&self) -> &str {
+        self.nav_history.last().map(String::as_str).unwrap_or("/")
+    }
+
+    pub fn nav_param(&self, key: &str) -> String {
+        self.nav_params.get(key).cloned().unwrap_or_default()
+    }
+
+    pub fn search_param(&self, key: &str) -> String {
+        self.search_params.get(key).cloned().unwrap_or_default()
+    }
+
+    pub fn reset_effects(&mut self) {
+        self.effects.clear();
+    }
+
+    pub fn should_run_effect(&mut self, index: usize, deps: Option<&[StateValue]>) -> bool {
+        if self.effects.len() <= index {
+            self.effects
+                .resize_with(index + 1, EffectSlotState::default);
+        }
+        let slot = &mut self.effects[index];
+        if !slot.mounted {
+            slot.mounted = true;
+            slot.last_deps = deps.map(|d| d.to_vec());
+            return true;
+        }
+        match (deps, &slot.last_deps) {
+            (Some(new_deps), Some(old_deps)) if new_deps != old_deps.as_slice() => {
+                slot.last_deps = Some(new_deps.to_vec());
+                true
+            }
+            (Some(new_deps), None) => {
+                slot.last_deps = Some(new_deps.to_vec());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn mark_effect_unmounted(&mut self, index: usize) -> bool {
+        if let Some(slot) = self.effects.get_mut(index) {
+            if slot.mounted {
+                slot.mounted = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn drain_deferred_events(&mut self) -> Vec<EventId> {
+        self.native
+            .drain_deferred_events()
+            .into_iter()
+            .map(EventId)
+            .collect()
     }
 
     pub fn drain_native_calls(&mut self) -> Vec<NativeCallRequest> {
@@ -312,10 +588,14 @@ pub struct EventId(pub u32);
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderNode {
     pub id: u32,
+    pub key: Option<String>,
     pub tag: String,
     pub style: Style,
     pub text: Option<String>,
+    pub image_src: Option<String>,
+    pub svg_markup: Option<String>,
     pub on_click: Option<EventId>,
+    pub on_click_nav: Option<String>,
     pub input_slot: Option<usize>,
     pub on_change: Option<EventId>,
     pub on_submit: Option<EventId>,
@@ -329,10 +609,14 @@ impl RenderNode {
     pub fn element(id: u32, tag: &str, class_name: &str) -> Self {
         Self {
             id,
+            key: None,
             tag: tag.to_string(),
             style: parse_tag_with_classes(tag, class_name),
             text: None,
+            image_src: None,
+            svg_markup: None,
             on_click: None,
+            on_click_nav: None,
             input_slot: None,
             on_change: None,
             on_submit: None,
@@ -343,6 +627,21 @@ impl RenderNode {
         }
     }
 
+    pub fn with_key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    pub fn with_image_src(mut self, src: impl Into<String>) -> Self {
+        self.image_src = Some(src.into());
+        self
+    }
+
+    pub fn with_svg_markup(mut self, svg: impl Into<String>) -> Self {
+        self.svg_markup = Some(svg.into());
+        self
+    }
+
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
         self
@@ -350,6 +649,11 @@ impl RenderNode {
 
     pub fn with_on_click(mut self, event: EventId) -> Self {
         self.on_click = Some(event);
+        self
+    }
+
+    pub fn with_on_click_nav(mut self, href: impl Into<String>) -> Self {
+        self.on_click_nav = Some(href.into());
         self
     }
 
@@ -404,6 +708,8 @@ pub trait NativeApp {
     fn init_state(&self, state: &mut StateStore);
     fn render(&self, state: &StateStore) -> RenderNode;
     fn dispatch(&mut self, event: EventId, state: &mut StateStore);
+    fn sync_effects(&mut self, _state: &mut StateStore) {}
+    fn unmount_effects(&mut self, _state: &mut StateStore) {}
     fn poll_reload(&mut self, _state: &mut StateStore) -> bool {
         false
     }
@@ -417,9 +723,10 @@ pub struct RuntimeHost<A: NativeApp> {
 }
 
 impl<A: NativeApp> RuntimeHost<A> {
-    pub fn new(app: A) -> Self {
+    pub fn new(mut app: A) -> Self {
         let mut state = StateStore::new();
         app.init_state(&mut state);
+        app.sync_effects(&mut state);
         Self {
             app,
             state,
@@ -428,12 +735,31 @@ impl<A: NativeApp> RuntimeHost<A> {
     }
 
     pub fn set_storage_dir(&mut self, dir: std::path::PathBuf) {
+        self.app.unmount_effects(&mut self.state);
+        self.state.reset_effects();
         self.state.set_storage_dir(dir);
         self.app.init_state(&mut self.state);
+        self.app.sync_effects(&mut self.state);
+        self.pump_deferred();
         self.cached_tree = None;
     }
 
+    pub fn pump_deferred(&mut self) {
+        for _ in 0..32 {
+            let pending = self.state.drain_deferred_events();
+            if pending.is_empty() {
+                break;
+            }
+            for ev in pending {
+                self.app.dispatch(ev, &mut self.state);
+            }
+        }
+    }
+
     pub fn tree(&mut self) -> &RenderNode {
+        self.pump_deferred();
+        self.app.sync_effects(&mut self.state);
+        self.pump_deferred();
         if self.cached_tree.is_none() || self.state.is_dirty() {
             self.cached_tree = Some(self.app.render(&self.state));
             self.state.clear_dirty();
@@ -443,6 +769,9 @@ impl<A: NativeApp> RuntimeHost<A> {
 
     pub fn trigger(&mut self, event: EventId) -> bool {
         self.app.dispatch(event, &mut self.state);
+        self.pump_deferred();
+        self.app.sync_effects(&mut self.state);
+        self.pump_deferred();
         self.state.is_dirty()
     }
 

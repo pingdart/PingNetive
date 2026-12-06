@@ -1,4 +1,4 @@
-import { callBridgeOrFallback, makeNativeModule, NativeApiError, permissionDeniedError, queryBrowserPermission, unavailableError, } from "./types";
+import { callBridgeOrFallback, makeNativeModule, NativeApiError, permissionDeniedError, queryBrowserPermission, unavailableError, } from "./types.js";
 async function scanWebBluetooth(options) {
     const nav = typeof navigator !== "undefined" ? navigator : undefined;
     if (!nav?.bluetooth?.requestDevice) {

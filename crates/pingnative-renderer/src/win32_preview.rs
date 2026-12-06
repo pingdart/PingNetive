@@ -248,6 +248,17 @@ type FnGdipFillRectangle =
     unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
 type FnGdipDrawRectangle =
     unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
+type FnGdipFillEllipse =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
+type FnGdipDrawEllipse =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
+type FnGdipDrawLine =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
+type FnGdipAddPathLine = unsafe extern "system" fn(*mut c_void, f32, f32, f32, f32) -> i32;
+type FnGdipLoadImageFromFile = unsafe extern "system" fn(*const u16, *mut *mut c_void) -> i32;
+type FnGdipLoadImageFromStream = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+type FnGdipDrawImageRect =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
 
 struct GdiPlusApi {
     token: usize,
@@ -268,6 +279,13 @@ struct GdiPlusApi {
     draw_path: FnGdipDrawPath,
     fill_rectangle: FnGdipFillRectangle,
     draw_rectangle: FnGdipDrawRectangle,
+    fill_ellipse: FnGdipFillEllipse,
+    draw_ellipse: FnGdipDrawEllipse,
+    draw_line: FnGdipDrawLine,
+    add_path_line: FnGdipAddPathLine,
+    load_image_file: FnGdipLoadImageFromFile,
+    load_image_stream: FnGdipLoadImageFromStream,
+    draw_image_rect: FnGdipDrawImageRect,
 }
 
 impl GdiPlusApi {
@@ -317,7 +335,104 @@ impl GdiPlusApi {
             draw_path: load_sym!("GdipDrawPath", FnGdipDrawPath),
             fill_rectangle: load_sym!("GdipFillRectangle", FnGdipFillRectangle),
             draw_rectangle: load_sym!("GdipDrawRectangle", FnGdipDrawRectangle),
+            fill_ellipse: load_sym!("GdipFillEllipse", FnGdipFillEllipse),
+            draw_ellipse: load_sym!("GdipDrawEllipse", FnGdipDrawEllipse),
+            draw_line: load_sym!("GdipDrawLine", FnGdipDrawLine),
+            add_path_line: load_sym!("GdipAddPathLine", FnGdipAddPathLine),
+            load_image_file: load_sym!("GdipLoadImageFromFile", FnGdipLoadImageFromFile),
+            load_image_stream: load_sym!("GdipLoadImageFromStream", FnGdipLoadImageFromStream),
+            draw_image_rect: load_sym!("GdipDrawImageRect", FnGdipDrawImageRect),
         })
+    }
+
+    unsafe fn cached_image(&self, src: &str) -> Option<*mut c_void> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        static CACHE: OnceLock<Mutex<HashMap<String, Option<usize>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.get(src) {
+                return entry.map(|p| p as *mut c_void);
+            }
+        }
+
+        let loaded = self.load_image_uncached(src);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(src.to_string(), loaded.map(|p| p as usize));
+        }
+        loaded
+    }
+
+    unsafe fn load_image_uncached(&self, src: &str) -> Option<*mut c_void> {
+        if src.starts_with("http://") || src.starts_with("https://") {
+            let bytes = pingnative_runtime::http_fetch_bytes(src).ok()?;
+            return self.load_image_from_bytes(&bytes);
+        }
+        let rel = src.trim_start_matches('/');
+        let mut candidates = Vec::new();
+        if let Some(root) = std::env::var_os("PINGNATIVE_ASSET_ROOT") {
+            let base = std::path::PathBuf::from(root);
+            candidates.push(base.join("public").join(rel));
+            candidates.push(base.join(rel));
+        }
+        candidates.push(std::path::PathBuf::from("public").join(rel));
+        candidates.push(std::path::PathBuf::from(src));
+        let path = candidates.into_iter().find(|p| p.is_file())?;
+        let wide = to_wide(&path.to_string_lossy());
+        let mut img = null_mut();
+        if (self.load_image_file)(wide.as_ptr(), &mut img) == 0 && !img.is_null() {
+            Some(img)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn load_image_from_bytes(&self, bytes: &[u8]) -> Option<*mut c_void> {
+        type FnGlobalAlloc = unsafe extern "system" fn(u32, usize) -> *mut c_void;
+        type FnGlobalLock = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+        type FnGlobalUnlock = unsafe extern "system" fn(*mut c_void) -> i32;
+        type FnCreateStreamOnHGlobal =
+            unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32;
+
+        let k32 = LoadLibraryW(to_wide("kernel32.dll").as_ptr());
+        let ole = LoadLibraryW(to_wide("ole32.dll").as_ptr());
+        if k32.is_null() || ole.is_null() {
+            return None;
+        }
+        let p_alloc = GetProcAddress(k32, c"GlobalAlloc".as_ptr().cast());
+        let p_lock = GetProcAddress(k32, c"GlobalLock".as_ptr().cast());
+        let p_unlock = GetProcAddress(k32, c"GlobalUnlock".as_ptr().cast());
+        let p_stream = GetProcAddress(ole, c"CreateStreamOnHGlobal".as_ptr().cast());
+        if p_alloc.is_null() || p_lock.is_null() || p_unlock.is_null() || p_stream.is_null() {
+            return None;
+        }
+        let g_alloc: FnGlobalAlloc = std::mem::transmute(p_alloc);
+        let g_lock: FnGlobalLock = std::mem::transmute(p_lock);
+        let g_unlock: FnGlobalUnlock = std::mem::transmute(p_unlock);
+        let mk_stream: FnCreateStreamOnHGlobal = std::mem::transmute(p_stream);
+
+        let hmem = g_alloc(0x0002, bytes.len());
+        if hmem.is_null() {
+            return None;
+        }
+        let dst = g_lock(hmem) as *mut u8;
+        if dst.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        let _ = g_unlock(hmem);
+
+        let mut stream = null_mut();
+        if mk_stream(hmem, 1, &mut stream) != 0 || stream.is_null() {
+            return None;
+        }
+        let mut img = null_mut();
+        if (self.load_image_stream)(stream, &mut img) == 0 && !img.is_null() {
+            Some(img)
+        } else {
+            None
+        }
     }
 
     unsafe fn rounded_rect_path(&self, x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut c_void {
@@ -684,6 +799,184 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                     flush_gdip(&mut graphics);
                     if let Some(saved) = clip_stack.pop() {
                         let _ = RestoreDC(hdc, saved);
+                    }
+                },
+                DrawCommand::DrawImage {
+                    rect,
+                    src,
+                    border_radius: _,
+                } => unsafe {
+                    let x = rect.x * s;
+                    let y = rect.y * s;
+                    let w = rect.width * s;
+                    let h = rect.height * s;
+                    if let (Some(g), Some(gfx)) = (gdip, get_gdip(&mut graphics)) {
+                        if let Some(img) = g.cached_image(src) {
+                            let _ = (g.draw_image_rect)(gfx, img, x, y, w, h);
+                            continue;
+                        }
+                    }
+                    // Clean visual placeholder when local/remote asset cannot be decoded yet.
+                    let bg = CreateSolidBrush(colorref(Color::rgb(226, 232, 240)));
+                    let r = RECT {
+                        left: x.round() as i32,
+                        top: y.round() as i32,
+                        right: (x + w).round() as i32,
+                        bottom: (y + h).round() as i32,
+                    };
+                    FillRect(hdc, &r, bg);
+                    DeleteObject(bg);
+                },
+                DrawCommand::DrawSvg { rect, markup } => unsafe {
+                    let scaled_rect = crate::LayoutRect {
+                        x: rect.x * s,
+                        y: rect.y * s,
+                        width: rect.width * s,
+                        height: rect.height * s,
+                    };
+                    let prims = crate::svg::parse_svg_primitives(markup, scaled_rect);
+                    if let (Some(g), Some(gfx)) = (gdip, get_gdip(&mut graphics)) {
+                        for prim in prims {
+                            match prim {
+                                crate::svg::SvgPrimitive::Rect {
+                                    x,
+                                    y,
+                                    w,
+                                    h,
+                                    fill,
+                                    stroke,
+                                    stroke_width,
+                                    ..
+                                } => {
+                                    if let Some(c) = fill {
+                                        let mut br = null_mut();
+                                        if (g.create_solid_fill)(argb_u32(c), &mut br) == 0 {
+                                            let _ = (g.fill_rectangle)(gfx, br, x, y, w, h);
+                                            let _ = (g.delete_brush)(br);
+                                        }
+                                    }
+                                    if let Some(c) = stroke {
+                                        let mut pen = null_mut();
+                                        if (g.create_pen1)(
+                                            argb_u32(c),
+                                            stroke_width.max(1.0),
+                                            2,
+                                            &mut pen,
+                                        ) == 0
+                                        {
+                                            let _ = (g.draw_rectangle)(gfx, pen, x, y, w, h);
+                                            let _ = (g.delete_pen)(pen);
+                                        }
+                                    }
+                                }
+                                crate::svg::SvgPrimitive::Circle {
+                                    cx,
+                                    cy,
+                                    r,
+                                    fill,
+                                    stroke,
+                                    stroke_width,
+                                } => {
+                                    if let Some(c) = fill {
+                                        let mut br = null_mut();
+                                        if (g.create_solid_fill)(argb_u32(c), &mut br) == 0 {
+                                            let _ = (g.fill_ellipse)(
+                                                gfx,
+                                                br,
+                                                cx - r,
+                                                cy - r,
+                                                r * 2.0,
+                                                r * 2.0,
+                                            );
+                                            let _ = (g.delete_brush)(br);
+                                        }
+                                    }
+                                    if let Some(c) = stroke {
+                                        let mut pen = null_mut();
+                                        if (g.create_pen1)(
+                                            argb_u32(c),
+                                            stroke_width.max(1.0),
+                                            2,
+                                            &mut pen,
+                                        ) == 0
+                                        {
+                                            let _ = (g.draw_ellipse)(
+                                                gfx,
+                                                pen,
+                                                cx - r,
+                                                cy - r,
+                                                r * 2.0,
+                                                r * 2.0,
+                                            );
+                                            let _ = (g.delete_pen)(pen);
+                                        }
+                                    }
+                                }
+                                crate::svg::SvgPrimitive::Line {
+                                    x1,
+                                    y1,
+                                    x2,
+                                    y2,
+                                    stroke,
+                                    stroke_width,
+                                } => {
+                                    let mut pen = null_mut();
+                                    if (g.create_pen1)(
+                                        argb_u32(stroke),
+                                        stroke_width.max(1.0),
+                                        2,
+                                        &mut pen,
+                                    ) == 0
+                                    {
+                                        let _ = (g.draw_line)(gfx, pen, x1, y1, x2, y2);
+                                        let _ = (g.delete_pen)(pen);
+                                    }
+                                }
+                                crate::svg::SvgPrimitive::Polyline {
+                                    points,
+                                    closed,
+                                    fill,
+                                    stroke,
+                                    stroke_width,
+                                } => {
+                                    let mut path = null_mut();
+                                    if points.len() >= 2
+                                        && (g.create_path)(0, &mut path) == 0
+                                        && !path.is_null()
+                                    {
+                                        for win in points.windows(2) {
+                                            let _ = (g.add_path_line)(
+                                                path, win[0].0, win[0].1, win[1].0, win[1].1,
+                                            );
+                                        }
+                                        if closed {
+                                            let _ = (g.close_path_figure)(path);
+                                        }
+                                        if let Some(c) = fill {
+                                            let mut br = null_mut();
+                                            if (g.create_solid_fill)(argb_u32(c), &mut br) == 0 {
+                                                let _ = (g.fill_path)(gfx, br, path);
+                                                let _ = (g.delete_brush)(br);
+                                            }
+                                        }
+                                        if let Some(c) = stroke {
+                                            let mut pen = null_mut();
+                                            if (g.create_pen1)(
+                                                argb_u32(c),
+                                                stroke_width.max(1.0),
+                                                2,
+                                                &mut pen,
+                                            ) == 0
+                                            {
+                                                let _ = (g.draw_path)(gfx, pen, path);
+                                                let _ = (g.delete_pen)(pen);
+                                            }
+                                        }
+                                        let _ = (g.delete_path)(path);
+                                    }
+                                }
+                            }
+                        }
                     }
                 },
             }

@@ -6,7 +6,7 @@ import {
   permissionDeniedError,
   queryBrowserPermission,
   unavailableError,
-} from "./types";
+} from "./types.js";
 
 export interface CameraCaptureOptions {
   quality?: number;

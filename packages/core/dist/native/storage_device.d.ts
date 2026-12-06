@@ -1,4 +1,4 @@
-import { NativeModuleBase } from "./types";
+import { NativeModuleBase } from "./types.js";
 export interface FilesystemModule extends NativeModuleBase {
     readFile(path: string): Promise<string>;
     writeFile(path: string, data: string): Promise<void>;

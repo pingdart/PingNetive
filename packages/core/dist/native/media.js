@@ -1,4 +1,4 @@
-import { callBridgeOrFallback, makeNativeModule, NativeApiError, permissionDeniedError, queryBrowserPermission, unavailableError, } from "./types";
+import { callBridgeOrFallback, makeNativeModule, NativeApiError, permissionDeniedError, queryBrowserPermission, unavailableError, } from "./types.js";
 let activeAudioEl = null;
 let activeRecorder = null;
 let recordedChunks = [];

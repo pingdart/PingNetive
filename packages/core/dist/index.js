@@ -1,6 +1,6 @@
-export { os } from "./os";
-export { stor, storage } from "./stor";
-export { native, NativeApiError, } from "./native";
+export { os } from "./os.js";
+export { stor, storage } from "./stor.js";
+export { native, NativeApiError, } from "./native/index.js";
 export function defineConfig(config) {
     const safeArea = typeof config.native?.safeArea === "boolean"
         ? {

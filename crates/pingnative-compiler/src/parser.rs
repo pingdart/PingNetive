@@ -1,6 +1,6 @@
 //! Recursive-descent TypeScript/TSX parser lowering into `ComponentIr`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,8 +11,9 @@ use pingnative_runtime::{
 };
 
 use crate::ir::{
-    BinOp, ComponentIr, EventHandlerIr, ExprIr, HandlerActionIr, JsxNodeIr, StateHookIr,
-    TextSegmentIr,
+    offset_expr_slots, ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, EffectIr, EventHandlerIr,
+    ExprIr, HandlerActionIr, JsxNodeIr, JsxRepeatIr, ObjectEntryIr, RefHookIr, RouterPropKind,
+    StateHookIr, StringMethodKind, TextSegmentIr,
 };
 use crate::lexer::{tokenize, CompileError, Token, TokenKind};
 
@@ -116,11 +117,20 @@ fn compile_tsx_impl(
         derived_exprs: HashMap::new(),
         object_props: HashMap::new(),
         local_handlers: HashMap::new(),
+        local_vars: HashSet::new(),
+        contexts: HashMap::new(),
+        reducers: HashMap::new(),
+        router_vars: HashSet::new(),
+        params_vars: HashSet::new(),
+        search_params_vars: HashSet::new(),
+        active_catch_stack: Vec::new(),
         imported_components: imports.components,
         imported_hooks: imports.hooks,
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),
+        refs: Vec::new(),
+        effects: Vec::new(),
         events: Vec::new(),
         next_node_id: 1,
         next_event_id: 1,
@@ -131,6 +141,14 @@ fn compile_tsx_impl(
         }
         e
     })
+}
+
+#[derive(Debug, Clone)]
+struct ReducerDef {
+    slot: usize,
+    state_var: String,
+    action_var: String,
+    body: ExprIr,
 }
 
 struct Parser<'a> {
@@ -146,11 +164,20 @@ struct Parser<'a> {
     derived_exprs: HashMap<String, ExprIr>,
     object_props: HashMap<String, HashMap<String, ExprIr>>,
     local_handlers: HashMap<String, Vec<HandlerActionIr>>,
+    local_vars: HashSet<String>,
+    contexts: HashMap<String, ExprIr>,
+    reducers: HashMap<String, ReducerDef>,
+    router_vars: HashSet<String>,
+    params_vars: HashSet<String>,
+    search_params_vars: HashSet<String>,
+    active_catch_stack: Vec<(u32, Option<String>, Option<usize>)>,
     imported_components: HashMap<String, LoadedComponent>,
     imported_hooks: HashMap<String, LoadedHook>,
     active_form_submit: Option<u32>,
     event_param: Option<String>,
     states: Vec<StateHookIr>,
+    refs: Vec<RefHookIr>,
+    effects: Vec<EffectIr>,
     events: Vec<EventHandlerIr>,
     next_node_id: u32,
     next_event_id: u32,
@@ -193,24 +220,14 @@ impl<'a> Parser<'a> {
             return Ok(());
         };
         match kw.as_str() {
-            "try" | "catch" | "finally" | "throw" => Err(self.err_code(
-                "PING-E1001",
-                format!("Unsupported syntax: `{kw}` (structured exception handling is not yet supported in Native AOT)"),
-            )),
             "switch" => Err(self.err_code(
                 "PING-E1002",
                 "Unsupported syntax: `switch` statement (use `if / else if / else`)",
             )),
             "for" | "while" | "do" => Err(self.err_code(
                 "PING-E1003",
-                format!("Unsupported syntax: `{kw}` loop (use constant array `.map()` for lists)"),
+                format!("Unsupported syntax: `{kw}` loop (use `.map()`, `.filter()`, `.reduce()` for lists)"),
             )),
-            "useEffect" | "useRef" | "useContext" | "useReducer" | "useMemo" | "useCallback" => {
-                Err(self.err_code(
-                    "PING-E1004",
-                    format!("Unsupported React hook `{kw}` in Native AOT"),
-                ))
-            }
             "class" | "yield" => Err(self.err_code(
                 "PING-E1007",
                 format!("Unsupported syntax: `{kw}` in Native AOT"),
@@ -268,14 +285,18 @@ impl<'a> Parser<'a> {
                 }
                 self.bump(); // export
                 if self.eat_ident("const") {
-                    self.try_parse_array_const();
+                    if !self.try_parse_create_context() {
+                        self.try_parse_array_const();
+                    }
                 } else {
                     self.skip_statement();
                 }
                 continue;
             }
             if self.eat_ident("const") {
-                self.try_parse_array_const();
+                if !self.try_parse_create_context() {
+                    self.try_parse_array_const();
+                }
                 continue;
             }
             if self.is_ident("function") {
@@ -317,11 +338,15 @@ impl<'a> Parser<'a> {
                     self.parse_use_state_decl()?;
                 } else if self.peek().kind == TokenKind::LBrace {
                     self.try_parse_os_or_hook_destructure();
+                } else if self.try_parse_component_hook_const() {
+                    // Handled useRef, useContext, useMemo, useCallback, useRouter, useParams, useSearchParams, usePathname
                 } else if self.is_arrow_handler_decl() {
                     self.try_parse_local_handler()?;
                 } else {
                     self.try_parse_local_const_expr();
                 }
+            } else if self.eat_ident("useEffect") {
+                self.parse_use_effect()?;
             } else if self.eat_ident("function") {
                 self.try_parse_local_handler()?;
             } else if self.is_ident("async")
@@ -363,6 +388,8 @@ impl<'a> Parser<'a> {
         Ok(ComponentIr {
             name,
             states: self.states.clone(),
+            refs: self.refs.clone(),
+            effects: self.effects.clone(),
             events: self.events.clone(),
             root,
         })
@@ -421,24 +448,44 @@ impl<'a> Parser<'a> {
         self.expect_kind(&TokenKind::RBracket)?;
         self.expect_kind(&TokenKind::Equal)?;
 
+        if self.eat_ident("useReducer") {
+            let mut _hint = false;
+            self.skip_generic_angle_brackets(&mut _hint);
+            self.expect_kind(&TokenKind::LParen)?;
+            let (state_var, action_var, body) = self.parse_reducer_fn()?;
+            self.expect_kind(&TokenKind::Comma)?;
+            let (initial, initial_expr) = self.parse_state_init_value(false)?;
+            self.expect_kind(&TokenKind::RParen)?;
+            if self.peek().kind == TokenKind::Semicolon {
+                self.bump();
+            }
+            let slot = self.states.len();
+            self.states.push(StateHookIr {
+                slot,
+                var_name,
+                setter_name: format!("__reducer_set_{slot}"),
+                initial,
+                initial_expr,
+            });
+            self.reducers.insert(
+                setter_name,
+                ReducerDef {
+                    slot,
+                    state_var,
+                    action_var,
+                    body,
+                },
+            );
+            return Ok(());
+        }
+
         if !self.eat_ident("useState") {
-            return Err(self.err("Only `useState(...)` destructuring is supported in v0.1"));
+            return Err(self.err("Expected `useState(...)` or `useReducer(...)` destructuring"));
         }
 
         // Optional generic type parameter: `useState<number>(0)` or `useState<string | null>(null)`
         let mut is_string_hint = false;
-        if self.peek().kind == TokenKind::LAngle {
-            self.bump();
-            let mut depth = 1usize;
-            while depth > 0 && self.peek().kind != TokenKind::Eof {
-                match &self.bump().kind {
-                    TokenKind::LAngle => depth += 1,
-                    TokenKind::RAngle => depth -= 1,
-                    TokenKind::Ident(id) if id == "string" => is_string_hint = true,
-                    _ => {}
-                }
-            }
-        }
+        self.skip_generic_angle_brackets(&mut is_string_hint);
 
         self.expect_kind(&TokenKind::LParen)?;
         let (initial, initial_expr) = self.parse_state_init_value(is_string_hint)?;
@@ -456,6 +503,68 @@ impl<'a> Parser<'a> {
             initial_expr,
         });
         Ok(())
+    }
+
+    fn skip_generic_angle_brackets(&mut self, is_string_hint: &mut bool) {
+        if self.peek().kind == TokenKind::LAngle {
+            self.bump();
+            let mut depth = 1usize;
+            while depth > 0 && self.peek().kind != TokenKind::Eof {
+                match &self.bump().kind {
+                    TokenKind::LAngle => depth += 1,
+                    TokenKind::RAngle => depth -= 1,
+                    TokenKind::Ident(id) if id == "string" => *is_string_hint = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn parse_reducer_fn(&mut self) -> Result<(String, String, ExprIr), CompileError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let state_var = self.expect_ident()?;
+        if self.peek().kind == TokenKind::Colon {
+            self.bump();
+            while !matches!(
+                self.peek().kind,
+                TokenKind::Comma | TokenKind::RParen | TokenKind::Eof
+            ) {
+                self.bump();
+            }
+        }
+        self.expect_kind(&TokenKind::Comma)?;
+        let action_var = self.expect_ident()?;
+        if self.peek().kind == TokenKind::Colon {
+            self.bump();
+            while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+                self.bump();
+            }
+        }
+        self.expect_kind(&TokenKind::RParen)?;
+        self.expect_kind(&TokenKind::Arrow)?;
+        self.local_vars.insert(state_var.clone());
+        self.local_vars.insert(action_var.clone());
+        let body = if self.peek().kind == TokenKind::LBrace {
+            self.bump();
+            let mut expr = None;
+            while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                if self.eat_ident("return") {
+                    expr = Some(self.parse_expr()?);
+                    if self.peek().kind == TokenKind::Semicolon {
+                        self.bump();
+                    }
+                } else {
+                    self.bump();
+                }
+            }
+            self.expect_kind(&TokenKind::RBrace)?;
+            expr.unwrap_or_else(|| ExprIr::LocalVar(state_var.clone()))
+        } else {
+            self.parse_expr()?
+        };
+        self.local_vars.remove(&state_var);
+        self.local_vars.remove(&action_var);
+        Ok((state_var, action_var, body))
     }
 
     fn parse_state_init_value(
@@ -494,17 +603,26 @@ impl<'a> Parser<'a> {
         }
         if self.is_ident("null") || self.is_ident("undefined") {
             self.bump();
-            let val = if is_string_hint {
-                StateValue::Text(String::new())
-            } else {
-                StateValue::Bool(false)
-            };
-            return Ok((val, None));
+            return Ok((StateValue::Null, None));
         }
         let saved = self.pos;
         if let Ok(expr) = self.parse_expr() {
             match &expr {
                 ExprIr::Literal(lit) => return Ok((lit.clone(), None)),
+                ExprIr::ArrayLit(_) => {
+                    let evaluated = pingnative_compiler_eval_literal(&expr);
+                    if let Some(arr) = evaluated {
+                        return Ok((arr, None));
+                    }
+                    return Ok((StateValue::Array(Vec::new()), Some(expr)));
+                }
+                ExprIr::ObjectLit(_) => {
+                    let evaluated = pingnative_compiler_eval_literal(&expr);
+                    if let Some(obj) = evaluated {
+                        return Ok((obj, None));
+                    }
+                    return Ok((StateValue::Object(BTreeMap::new()), Some(expr)));
+                }
                 ExprIr::StorGet { default, .. } => {
                     let fallback = match default.as_ref() {
                         ExprIr::Literal(lit) => lit.clone(),
@@ -523,7 +641,7 @@ impl<'a> Parser<'a> {
                     let fallback = if is_string_hint {
                         StateValue::Text(String::new())
                     } else {
-                        StateValue::Int(0)
+                        StateValue::Null
                     };
                     return Ok((fallback, Some(expr)));
                 }
@@ -637,11 +755,20 @@ impl<'a> Parser<'a> {
             derived_exprs: self.derived_exprs.clone(),
             object_props: self.object_props.clone(),
             local_handlers: self.local_handlers.clone(),
+            local_vars: self.local_vars.clone(),
+            contexts: self.contexts.clone(),
+            reducers: self.reducers.clone(),
+            router_vars: self.router_vars.clone(),
+            params_vars: self.params_vars.clone(),
+            search_params_vars: self.search_params_vars.clone(),
+            active_catch_stack: self.active_catch_stack.clone(),
             imported_components: self.imported_components.clone(),
             imported_hooks: self.imported_hooks.clone(),
             active_form_submit: self.active_form_submit,
             event_param: self.event_param.clone(),
             states: self.states.clone(),
+            refs: self.refs.clone(),
+            effects: self.effects.clone(),
             events: Vec::new(),
             next_node_id: self.next_node_id,
             next_event_id: self.next_event_id,
@@ -826,11 +953,20 @@ impl<'a> Parser<'a> {
             derived_exprs: merged_derived,
             object_props: HashMap::new(),
             local_handlers: HashMap::new(),
+            local_vars: self.local_vars.clone(),
+            contexts: self.contexts.clone(),
+            reducers: HashMap::new(),
+            router_vars: HashSet::new(),
+            params_vars: HashSet::new(),
+            search_params_vars: HashSet::new(),
+            active_catch_stack: Vec::new(),
             imported_components: self.imported_components.clone(),
             imported_hooks: self.imported_hooks.clone(),
             active_form_submit: self.active_form_submit,
             event_param: None,
             states: std::mem::take(&mut self.states),
+            refs: std::mem::take(&mut self.refs),
+            effects: std::mem::take(&mut self.effects),
             events: std::mem::take(&mut self.events),
             next_node_id: self.next_node_id,
             next_event_id: self.next_event_id,
@@ -845,9 +981,14 @@ impl<'a> Parser<'a> {
                     sub.parse_use_state_decl()?;
                 } else if sub.peek().kind == TokenKind::LBrace {
                     sub.try_parse_os_or_hook_destructure();
+                } else if sub.try_parse_component_hook_const() {
+                } else if sub.is_arrow_handler_decl() {
+                    sub.try_parse_local_handler()?;
                 } else {
-                    sub.skip_statement();
+                    sub.try_parse_local_const_expr();
                 }
+            } else if sub.eat_ident("useEffect") {
+                sub.parse_use_effect()?;
             } else if sub.eat_ident("function") {
                 sub.try_parse_local_handler()?;
             } else if sub.eat_ident("if") {
@@ -873,6 +1014,8 @@ impl<'a> Parser<'a> {
         }
 
         self.states = sub.states;
+        self.refs = sub.refs;
+        self.effects = sub.effects;
         self.events = sub.events;
         self.next_node_id = sub.next_node_id;
         self.next_event_id = sub.next_event_id;
@@ -881,6 +1024,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_jsx_element(&mut self) -> Result<JsxNodeIr, CompileError> {
+        let jsx_open_start = self.peek().start;
         self.expect_kind(&TokenKind::LAngle)?;
 
         // Fragment `<>...</>`
@@ -888,7 +1032,13 @@ impl<'a> Parser<'a> {
         let raw_tag = if is_fragment {
             String::new()
         } else {
-            self.expect_ident()?
+            let mut full = self.expect_ident()?;
+            while self.peek().kind == TokenKind::Dot {
+                self.bump();
+                full.push('.');
+                full.push_str(&self.expect_ident()?);
+            }
+            full
         };
 
         if !is_fragment {
@@ -897,11 +1047,132 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // Capture raw `<svg ...>...</svg>` markup directly for cross-platform SVG vector rendering.
+        if raw_tag == "svg" {
+            let mut class_name = String::new();
+            while self.peek().kind != TokenKind::RAngle && self.peek().kind != TokenKind::Eof {
+                if self.peek().kind == TokenKind::Slash && self.peek_n(1).kind == TokenKind::RAngle
+                {
+                    self.bump();
+                    let close_gt = self.bump();
+                    let raw_svg = self
+                        .src
+                        .get(jsx_open_start..close_gt.end)
+                        .unwrap_or("")
+                        .to_string();
+                    let id = self.next_node_id;
+                    self.next_node_id += 1;
+                    return Ok(JsxNodeIr {
+                        id,
+                        key_expr: None,
+                        tag: "svg".into(),
+                        class_name,
+                        class_segments: Vec::new(),
+                        on_click: None,
+                        input_slot: None,
+                        on_change: None,
+                        on_submit: None,
+                        is_password: false,
+                        placeholder: None,
+                        navigate_to: None,
+                        navigate_href: Vec::new(),
+                        image_src: Vec::new(),
+                        svg_markup: Some(raw_svg),
+                        condition: None,
+                        repeat: None,
+                        system_bar: None,
+                        text_segments: Vec::new(),
+                        children: Vec::new(),
+                    });
+                }
+                if let Ok(attr) = self.parse_jsx_attr_name() {
+                    if self.peek().kind == TokenKind::Equal {
+                        self.bump();
+                        if let TokenKind::StringLit(s) = self.peek().kind.clone() {
+                            self.bump();
+                            if attr == "className" {
+                                class_name = s;
+                            }
+                        } else if self.peek().kind == TokenKind::LBrace {
+                            self.bump();
+                            let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                        } else {
+                            self.bump();
+                        }
+                    }
+                } else {
+                    self.bump();
+                }
+            }
+            if self.peek().kind == TokenKind::RAngle {
+                self.bump();
+                let mut depth = 1usize;
+                let mut end_byte = self.peek().end;
+                while depth > 0 && self.peek().kind != TokenKind::Eof {
+                    if self.peek().kind == TokenKind::LAngle
+                        && self.peek_n(1).kind == TokenKind::Slash
+                        && matches!(&self.peek_n(2).kind, TokenKind::Ident(c) if c == "svg")
+                    {
+                        depth -= 1;
+                        self.bump();
+                        self.bump();
+                        self.bump();
+                        let gt = self.bump();
+                        end_byte = gt.end;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if self.peek().kind == TokenKind::LAngle
+                        && matches!(&self.peek_n(1).kind, TokenKind::Ident(o) if o == "svg")
+                    {
+                        depth += 1;
+                        self.bump();
+                    } else {
+                        end_byte = self.bump().end;
+                    }
+                }
+                let raw_svg = self
+                    .src
+                    .get(jsx_open_start..end_byte)
+                    .unwrap_or("")
+                    .to_string();
+                let id = self.next_node_id;
+                self.next_node_id += 1;
+                return Ok(JsxNodeIr {
+                    id,
+                    key_expr: None,
+                    tag: "svg".into(),
+                    class_name,
+                    class_segments: Vec::new(),
+                    on_click: None,
+                    input_slot: None,
+                    on_change: None,
+                    on_submit: None,
+                    is_password: false,
+                    placeholder: None,
+                    navigate_to: None,
+                    navigate_href: Vec::new(),
+                    image_src: Vec::new(),
+                    svg_markup: Some(raw_svg),
+                    condition: None,
+                    repeat: None,
+                    system_bar: None,
+                    text_segments: Vec::new(),
+                    children: Vec::new(),
+                });
+            }
+        }
+
+        let ctx_provider_name = raw_tag.strip_suffix(".Provider").map(str::to_string);
+        let mut prev_ctx_val: Option<(String, Option<ExprIr>)> = None;
+
         let is_safe_area = raw_tag == "SafeArea" || raw_tag == "StatusBar";
-        let tag = if is_fragment {
+        let tag = if is_fragment || ctx_provider_name.is_some() {
             String::from("__fragment__")
         } else if is_safe_area {
             String::from("div")
+        } else if raw_tag == "Image" {
+            String::from("img")
         } else {
             raw_tag.clone()
         };
@@ -912,6 +1183,7 @@ impl<'a> Parser<'a> {
             String::new()
         };
         let mut class_segments: Vec<TextSegmentIr> = Vec::new();
+        let mut key_expr: Option<ExprIr> = None;
         let mut on_click: Option<u32> = None;
         let mut on_change: Option<u32> = None;
         let mut form_submit_handler: Option<u32> = None;
@@ -920,6 +1192,8 @@ impl<'a> Parser<'a> {
         let mut input_value: Option<ExprIr> = None;
         let mut placeholder: Option<String> = None;
         let mut navigate_to: Option<String> = None;
+        let mut navigate_href: Vec<TextSegmentIr> = Vec::new();
+        let mut image_src: Vec<TextSegmentIr> = Vec::new();
         let mut sys_bar = if is_safe_area {
             Some(SystemBarStyle::default())
         } else {
@@ -942,6 +1216,8 @@ impl<'a> Parser<'a> {
                             class_name = s;
                         } else if attr_name == "href" {
                             navigate_to = Some(s);
+                        } else if attr_name == "src" && (raw_tag == "img" || raw_tag == "Image") {
+                            image_src = vec![TextSegmentIr::Literal(s)];
                         } else if attr_name == "type" {
                             if raw_tag == "button" {
                                 button_type = Some(s);
@@ -1007,12 +1283,67 @@ impl<'a> Parser<'a> {
                             }
                             self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
                             continue;
+                        } else if attr_name == "key" {
+                            if let Ok(kexpr) = self.parse_expr() {
+                                key_expr = Some(kexpr);
+                            }
+                            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                            continue;
+                        } else if attr_name == "value" && ctx_provider_name.is_some() {
+                            if let (Some(cname), Ok(vexpr)) =
+                                (&ctx_provider_name, self.parse_expr())
+                            {
+                                let old = self.contexts.insert(cname.clone(), vexpr);
+                                prev_ctx_val = Some((cname.clone(), old));
+                            }
+                            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                            continue;
+                        } else if attr_name == "src" && (raw_tag == "img" || raw_tag == "Image") {
+                            let tok = self.peek().clone();
+                            if matches!(tok.kind, TokenKind::StringLit(_))
+                                && self.peek_n(1).kind == TokenKind::RBrace
+                                && tok.end <= self.src.len()
+                                && self.src[tok.start..tok.end].starts_with('`')
+                                && self.src[tok.start..tok.end].contains("${")
+                            {
+                                if let Some(segs) =
+                                    self.parse_template_segments(&self.src[tok.start..tok.end])
+                                {
+                                    image_src = segs;
+                                    self.bump();
+                                    self.expect_kind(&TokenKind::RBrace)?;
+                                    continue;
+                                }
+                            }
+                            if let Ok(sexpr) = self.parse_expr() {
+                                image_src = vec![TextSegmentIr::Expr(sexpr)];
+                            }
+                            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                            continue;
                         } else if attr_name == "href" {
+                            let tok = self.peek().clone();
+                            if matches!(tok.kind, TokenKind::StringLit(_))
+                                && self.peek_n(1).kind == TokenKind::RBrace
+                                && tok.end <= self.src.len()
+                                && self.src[tok.start..tok.end].starts_with('`')
+                                && self.src[tok.start..tok.end].contains("${")
+                            {
+                                if let Some(segs) =
+                                    self.parse_template_segments(&self.src[tok.start..tok.end])
+                                {
+                                    navigate_href = segs;
+                                    self.bump();
+                                    self.expect_kind(&TokenKind::RBrace)?;
+                                    continue;
+                                }
+                            }
                             if let Some(resolved) = self.try_resolve_item_member() {
                                 navigate_to = Some(resolved);
                             } else if let TokenKind::StringLit(s) = self.peek().kind.clone() {
                                 self.bump();
                                 navigate_to = Some(s);
+                            } else if let Ok(hexpr) = self.parse_expr() {
+                                navigate_href = vec![TextSegmentIr::Expr(hexpr)];
                             }
                             self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
                             continue;
@@ -1134,6 +1465,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(JsxNodeIr {
                 id: node_id,
+                key_expr,
                 tag,
                 class_name,
                 class_segments,
@@ -1148,7 +1480,11 @@ impl<'a> Parser<'a> {
                 is_password,
                 placeholder,
                 navigate_to,
+                navigate_href,
+                image_src,
+                svg_markup: None,
                 condition: None,
+                repeat: None,
                 system_bar: sys_bar,
                 text_segments,
                 children: Vec::new(),
@@ -1178,7 +1514,12 @@ impl<'a> Parser<'a> {
                 self.bump(); // <
                 self.bump(); // /
                 if self.peek().kind != TokenKind::RAngle {
-                    let close_tag = self.expect_ident()?;
+                    let mut close_tag = self.expect_ident()?;
+                    while self.peek().kind == TokenKind::Dot {
+                        self.bump();
+                        close_tag.push('.');
+                        close_tag.push_str(&self.expect_ident()?);
+                    }
                     if !raw_tag.is_empty() && close_tag != raw_tag {
                         self.active_form_submit = prev_form_submit;
                         return Err(self.err(format!(
@@ -1201,7 +1542,10 @@ impl<'a> Parser<'a> {
                     TextSegmentIr::Literal(s) => !s.trim().is_empty(),
                     TextSegmentIr::Expr(_) => true,
                 });
-                if child.tag == "__fragment__" && child.condition.is_none() {
+                if child.tag == "__fragment__"
+                    && child.condition.is_none()
+                    && child.repeat.is_none()
+                {
                     children.extend(child.children);
                 } else if has_inline_text
                     && matches!(
@@ -1231,6 +1575,11 @@ impl<'a> Parser<'a> {
                 }
                 if self.is_array_map_expr() {
                     self.parse_array_map_expansion(&mut children)?;
+                    text_cursor = self.tokens[self.pos.saturating_sub(1)].end;
+                    continue;
+                }
+                if self.is_dynamic_jsx_map_expr() {
+                    self.parse_dynamic_jsx_map(&mut children)?;
                     text_cursor = self.tokens[self.pos.saturating_sub(1)].end;
                     continue;
                 }
@@ -1281,6 +1630,16 @@ impl<'a> Parser<'a> {
         }
 
         self.active_form_submit = prev_form_submit;
+        if let Some((cname, old_val)) = prev_ctx_val {
+            match old_val {
+                Some(v) => {
+                    self.contexts.insert(cname, v);
+                }
+                None => {
+                    self.contexts.remove(&cname);
+                }
+            }
+        }
 
         // Trim leading/trailing pure whitespace from multi-line element text when children exist.
         if !children.is_empty() {
@@ -1303,6 +1662,7 @@ impl<'a> Parser<'a> {
 
         Ok(JsxNodeIr {
             id: node_id,
+            key_expr,
             tag,
             class_name,
             class_segments,
@@ -1313,7 +1673,11 @@ impl<'a> Parser<'a> {
             is_password: false,
             placeholder: None,
             navigate_to,
+            navigate_href,
+            image_src,
+            svg_markup: None,
             condition: None,
+            repeat: None,
             system_bar: sys_bar,
             text_segments,
             children,
@@ -1385,6 +1749,587 @@ impl<'a> Parser<'a> {
             self.expect_kind(&TokenKind::RParen)?;
         }
         Ok(Some(node))
+    }
+
+    fn is_dynamic_jsx_map_expr(&self) -> bool {
+        // Scan forward inside `{ ... }` at bracket depth 0 to check for `.map(<lambda> => <JSX>)`
+        let mut idx = 0usize;
+        let mut depth = 0isize;
+        while self.peek_n(idx).kind != TokenKind::Eof {
+            match &self.peek_n(idx).kind {
+                TokenKind::RBrace if depth == 0 => return false,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth -= 1,
+                TokenKind::Dot
+                    if depth == 0
+                        && matches!(&self.peek_n(idx + 1).kind, TokenKind::Ident(m) if m == "map")
+                        && self.peek_n(idx + 2).kind == TokenKind::LParen =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    fn parse_dynamic_jsx_map(&mut self, children: &mut Vec<JsxNodeIr>) -> Result<(), CompileError> {
+        let items_expr = self.parse_expr()?;
+        self.expect_kind(&TokenKind::Dot)?;
+        let map_kw = self.expect_ident()?;
+        if map_kw != "map" {
+            return Err(self.err(format!("Expected `.map(...)`, found `.{map_kw}`")));
+        }
+        self.expect_kind(&TokenKind::LParen)?;
+        let (params, _has_p) = self.parse_lambda_params()?;
+        let item_var = params.first().cloned().unwrap_or_else(|| "item".into());
+        let index_var = params.get(1).cloned();
+        self.expect_kind(&TokenKind::Arrow)?;
+
+        self.local_vars.insert(item_var.clone());
+        if let Some(iv) = &index_var {
+            self.local_vars.insert(iv.clone());
+        }
+
+        let mut item_node: Option<JsxNodeIr> = None;
+        if self.peek().kind == TokenKind::LBrace {
+            self.bump();
+            while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                if self.eat_ident("return") {
+                    let has_p = self.peek().kind == TokenKind::LParen;
+                    if has_p {
+                        self.bump();
+                    }
+                    item_node = Some(self.parse_jsx_element()?);
+                    if has_p {
+                        self.expect_kind(&TokenKind::RParen)?;
+                    }
+                    if self.peek().kind == TokenKind::Semicolon {
+                        self.bump();
+                    }
+                } else {
+                    self.skip_statement();
+                }
+            }
+            self.expect_kind(&TokenKind::RBrace)?;
+        } else {
+            let has_p = self.peek().kind == TokenKind::LParen;
+            if has_p {
+                self.bump();
+            }
+            item_node = Some(self.parse_jsx_element()?);
+            if has_p {
+                self.expect_kind(&TokenKind::RParen)?;
+            }
+        }
+
+        self.local_vars.remove(&item_var);
+        if let Some(iv) = &index_var {
+            self.local_vars.remove(iv);
+        }
+
+        self.expect_kind(&TokenKind::RParen)?;
+        self.expect_kind(&TokenKind::RBrace)?;
+
+        if let Some(node) = item_node {
+            let rep_id = self.next_node_id;
+            self.next_node_id += 1;
+            let inner_children = if node.tag == "__fragment__" && node.condition.is_none() {
+                node.children
+            } else {
+                vec![node]
+            };
+            children.push(JsxNodeIr {
+                id: rep_id,
+                key_expr: None,
+                tag: "__fragment__".into(),
+                class_name: String::new(),
+                class_segments: Vec::new(),
+                on_click: None,
+                input_slot: None,
+                on_change: None,
+                on_submit: None,
+                is_password: false,
+                placeholder: None,
+                navigate_to: None,
+                navigate_href: Vec::new(),
+                image_src: Vec::new(),
+                svg_markup: None,
+                condition: None,
+                repeat: Some(JsxRepeatIr {
+                    items: items_expr,
+                    item_var,
+                    index_var,
+                }),
+                system_bar: None,
+                text_segments: Vec::new(),
+                children: inner_children,
+            });
+        }
+        Ok(())
+    }
+
+    fn try_parse_create_context(&mut self) -> bool {
+        let saved = self.pos;
+        let Ok(ctx_name) = self.expect_ident() else {
+            self.pos = saved;
+            return false;
+        };
+        if self.peek().kind == TokenKind::Colon {
+            self.bump();
+            while self.peek().kind != TokenKind::Equal
+                && self.peek().kind != TokenKind::Semicolon
+                && self.peek().kind != TokenKind::Eof
+            {
+                self.bump();
+            }
+        }
+        if self.peek().kind != TokenKind::Equal
+            || !matches!(&self.peek_n(1).kind, TokenKind::Ident(k) if k == "createContext")
+        {
+            self.pos = saved;
+            return false;
+        }
+        self.bump(); // =
+        self.bump(); // createContext
+        let mut _hint = false;
+        self.skip_generic_angle_brackets(&mut _hint);
+        if self.peek().kind == TokenKind::LParen {
+            self.bump();
+            let val = if self.peek().kind == TokenKind::RParen {
+                ExprIr::Literal(StateValue::Null)
+            } else {
+                self.parse_expr()
+                    .unwrap_or(ExprIr::Literal(StateValue::Null))
+            };
+            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            self.contexts.insert(ctx_name, val);
+        }
+        if self.peek().kind == TokenKind::Semicolon {
+            self.bump();
+        }
+        true
+    }
+
+    fn try_parse_component_hook_const(&mut self) -> bool {
+        let saved = self.pos;
+        let Ok(var_name) = self.expect_ident() else {
+            self.pos = saved;
+            return false;
+        };
+        if self.peek().kind == TokenKind::Colon {
+            self.bump();
+            while !matches!(
+                self.peek().kind,
+                TokenKind::Equal | TokenKind::Semicolon | TokenKind::Eof
+            ) {
+                self.bump();
+            }
+        }
+        if self.peek().kind != TokenKind::Equal {
+            self.pos = saved;
+            return false;
+        }
+        self.bump(); // =
+        let TokenKind::Ident(callee) = self.peek().kind.clone() else {
+            self.pos = saved;
+            return false;
+        };
+        match callee.as_str() {
+            "useRef" => {
+                self.bump();
+                let mut _hint = false;
+                self.skip_generic_angle_brackets(&mut _hint);
+                if self.expect_kind(&TokenKind::LParen).is_err() {
+                    self.pos = saved;
+                    return false;
+                }
+                let (initial, initial_expr) = if self.peek().kind == TokenKind::RParen {
+                    (StateValue::Null, None)
+                } else {
+                    self.parse_state_init_value(false)
+                        .unwrap_or((StateValue::Null, None))
+                };
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                let slot = self.refs.len();
+                self.refs.push(RefHookIr {
+                    slot,
+                    var_name: var_name.clone(),
+                    initial,
+                    initial_expr,
+                });
+                true
+            }
+            "useContext" => {
+                self.bump();
+                if self.expect_kind(&TokenKind::LParen).is_err() {
+                    self.pos = saved;
+                    return false;
+                }
+                let ctx_name = self.expect_ident().unwrap_or_default();
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                let expr = self
+                    .contexts
+                    .get(&ctx_name)
+                    .cloned()
+                    .unwrap_or(ExprIr::Literal(StateValue::Null));
+                self.derived_exprs.insert(var_name, expr);
+                true
+            }
+            "useMemo" => {
+                self.bump();
+                let mut _hint = false;
+                self.skip_generic_angle_brackets(&mut _hint);
+                if self.expect_kind(&TokenKind::LParen).is_err() {
+                    self.pos = saved;
+                    return false;
+                }
+                // `() => expr` or `() => { return expr; }`
+                let _ = self.parse_lambda_params();
+                if self.peek().kind == TokenKind::Arrow {
+                    self.bump();
+                }
+                let expr = if self.peek().kind == TokenKind::LBrace {
+                    self.parse_block_return_expr()
+                        .unwrap_or(ExprIr::Literal(StateValue::Null))
+                } else {
+                    self.parse_expr()
+                        .unwrap_or(ExprIr::Literal(StateValue::Null))
+                };
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                self.derived_exprs.insert(var_name, expr);
+                true
+            }
+            "useCallback" => {
+                self.bump();
+                let mut _hint = false;
+                self.skip_generic_angle_brackets(&mut _hint);
+                if self.expect_kind(&TokenKind::LParen).is_err() {
+                    self.pos = saved;
+                    return false;
+                }
+                let _ = self.eat_ident("async");
+                let _ = self.parse_lambda_params();
+                if self.peek().kind == TokenKind::Arrow {
+                    self.bump();
+                }
+                let actions = if self.peek().kind == TokenKind::LBrace {
+                    self.parse_handler_block().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                self.local_handlers.insert(var_name, actions);
+                true
+            }
+            "useRouter" => {
+                self.bump();
+                if self.peek().kind == TokenKind::LParen {
+                    self.bump();
+                    let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                }
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                self.router_vars.insert(var_name);
+                true
+            }
+            "useParams" => {
+                self.bump();
+                let mut _hint = false;
+                self.skip_generic_angle_brackets(&mut _hint);
+                if self.peek().kind == TokenKind::LParen {
+                    self.bump();
+                    let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                }
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                self.params_vars.insert(var_name);
+                true
+            }
+            "useSearchParams" => {
+                self.bump();
+                if self.peek().kind == TokenKind::LParen {
+                    self.bump();
+                    let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                }
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                self.search_params_vars.insert(var_name);
+                true
+            }
+            "usePathname" => {
+                self.bump();
+                if self.peek().kind == TokenKind::LParen {
+                    self.bump();
+                    let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                }
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                self.derived_exprs
+                    .insert(var_name, ExprIr::RouterProp(RouterPropKind::Pathname));
+                true
+            }
+            _ => {
+                self.pos = saved;
+                false
+            }
+        }
+    }
+
+    fn parse_use_effect(&mut self) -> Result<(), CompileError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        let _ = self.parse_lambda_params();
+        self.expect_kind(&TokenKind::Arrow)?;
+
+        let mut actions = Vec::new();
+        let mut cleanup = Vec::new();
+        let saved_effect_derived = self.derived_exprs.clone();
+        if self.peek().kind == TokenKind::LBrace {
+            self.bump(); // {
+            let mut body_tokens_prefix = Vec::new();
+            // Parse normal effect statements, capturing optional trailing `return () => { ... };`.
+            while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                if self.eat_ident("return") {
+                    let _ = self.parse_lambda_params();
+                    if self.peek().kind == TokenKind::Arrow {
+                        self.bump();
+                        if self.peek().kind == TokenKind::LBrace {
+                            cleanup = self.parse_handler_block()?;
+                        } else if let Ok(act) = self.parse_setter_call() {
+                            cleanup.push(act);
+                        }
+                    }
+                    if self.peek().kind == TokenKind::Semicolon {
+                        self.bump();
+                    }
+                    break;
+                }
+                body_tokens_prefix.push(self.peek().clone());
+                // Reuse handler parsing cleanly on statements inside useEffect!
+                if let Some(stmt_actions) = self.try_parse_single_effect_step()? {
+                    actions.extend(stmt_actions);
+                }
+            }
+            if self.peek().kind == TokenKind::RBrace {
+                self.bump();
+            }
+        }
+        self.derived_exprs = saved_effect_derived;
+
+        let mut deps: Option<Vec<ExprIr>> = None;
+        if self.peek().kind == TokenKind::Comma {
+            self.bump();
+            if self.peek().kind == TokenKind::LBracket {
+                self.bump();
+                let mut dep_list = Vec::new();
+                while self.peek().kind != TokenKind::RBracket && self.peek().kind != TokenKind::Eof
+                {
+                    if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                        continue;
+                    }
+                    if let Ok(d) = self.parse_expr() {
+                        dep_list.push(d);
+                    } else {
+                        break;
+                    }
+                }
+                if self.peek().kind == TokenKind::RBracket {
+                    self.bump();
+                }
+                deps = Some(dep_list);
+            }
+        }
+        let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+        if self.peek().kind == TokenKind::Semicolon {
+            self.bump();
+        }
+        let slot = self.effects.len();
+        self.effects.push(EffectIr {
+            slot,
+            deps,
+            actions,
+            cleanup,
+        });
+        Ok(())
+    }
+
+    fn try_parse_single_effect_step(
+        &mut self,
+    ) -> Result<Option<Vec<HandlerActionIr>>, CompileError> {
+        // Parse an inner `{ ... }` slice cleanly until `return` or `}` by rewinding or parsing 1 statement.
+        if self.peek().kind == TokenKind::Semicolon {
+            self.bump();
+            return Ok(Some(Vec::new()));
+        }
+        // Wrap single statement or run handler block parser up to `return` / `}`.
+        let start = self.pos;
+        let mut depth = 0isize;
+        let mut end = start;
+        while self.peek_n(end - start).kind != TokenKind::Eof {
+            let k = &self.peek_n(end - start).kind;
+            match k {
+                TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RBrace if depth == 0 => break,
+                TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => depth -= 1,
+                TokenKind::Semicolon if depth == 0 => {
+                    end += 1;
+                    break;
+                }
+                TokenKind::Ident(kw) if depth == 0 && kw == "return" && end > start => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        let stmt_slice = self.tokens[start..end].to_vec();
+        let saved_tokens = std::mem::replace(&mut self.tokens, {
+            let mut wrapped = vec![Token {
+                kind: TokenKind::LBrace,
+                start: 0,
+                end: 0,
+                line: 1,
+                col: 1,
+            }];
+            wrapped.extend(stmt_slice);
+            wrapped.push(Token {
+                kind: TokenKind::RBrace,
+                start: 0,
+                end: 0,
+                line: 1,
+                col: 1,
+            });
+            wrapped
+        });
+        self.pos = 0;
+        let res = if self.expect_kind(&TokenKind::LBrace).is_ok() {
+            let r = self.parse_handler_stmts_until_rbrace();
+            if self.peek().kind == TokenKind::RBrace {
+                self.bump();
+            }
+            r
+        } else {
+            Ok(Vec::new())
+        };
+        self.tokens = saved_tokens;
+        self.pos = end;
+        res.map(Some)
+    }
+
+    fn parse_block_return_expr(&mut self) -> Result<ExprIr, CompileError> {
+        self.expect_kind(&TokenKind::LBrace)?;
+        let saved_derived = self.derived_exprs.clone();
+        let mut ret = ExprIr::Literal(StateValue::Null);
+        let mut seen_return = false;
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            if !seen_return && (self.eat_ident("const") || self.eat_ident("let")) {
+                if let TokenKind::Ident(local_name) = self.peek().kind.clone() {
+                    self.bump();
+                    if self.peek().kind == TokenKind::Colon {
+                        self.bump();
+                        while !matches!(
+                            self.peek().kind,
+                            TokenKind::Equal | TokenKind::Semicolon | TokenKind::Eof
+                        ) {
+                            self.bump();
+                        }
+                    }
+                    if self.peek().kind == TokenKind::Equal {
+                        self.bump();
+                        if let Ok(val) = self.parse_expr() {
+                            self.derived_exprs.insert(local_name, val);
+                        } else {
+                            self.skip_statement();
+                            continue;
+                        }
+                    }
+                    if self.peek().kind == TokenKind::Semicolon {
+                        self.bump();
+                    }
+                    continue;
+                }
+            }
+            if !seen_return && self.eat_ident("return") {
+                ret = self.parse_expr()?;
+                seen_return = true;
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                continue;
+            }
+            if self.peek().kind == TokenKind::LBrace {
+                self.bump();
+                let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            } else {
+                self.bump();
+            }
+        }
+        self.expect_kind(&TokenKind::RBrace)?;
+        self.derived_exprs = saved_derived;
+        Ok(ret)
+    }
+
+    fn parse_lambda_params(&mut self) -> Result<(Vec<String>, bool), CompileError> {
+        let mut params = Vec::new();
+        if self.peek().kind == TokenKind::LParen {
+            self.bump();
+            while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+                if self.peek().kind == TokenKind::Comma {
+                    self.bump();
+                    continue;
+                }
+                if let TokenKind::Ident(p) = self.peek().kind.clone() {
+                    self.bump();
+                    params.push(p);
+                    if self.peek().kind == TokenKind::Colon {
+                        self.bump();
+                        let mut depth = 0isize;
+                        while self.peek().kind != TokenKind::Eof {
+                            match self.peek().kind {
+                                TokenKind::Comma | TokenKind::RParen if depth == 0 => break,
+                                TokenKind::LAngle | TokenKind::LParen | TokenKind::LBrace => {
+                                    depth += 1;
+                                    self.bump();
+                                }
+                                TokenKind::RAngle | TokenKind::RParen | TokenKind::RBrace => {
+                                    depth -= 1;
+                                    self.bump();
+                                }
+                                _ => {
+                                    self.bump();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.bump();
+                }
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+            Ok((params, true))
+        } else if let TokenKind::Ident(p) = self.peek().kind.clone() {
+            self.bump();
+            params.push(p);
+            Ok((params, false))
+        } else {
+            Ok((params, false))
+        }
     }
 
     fn try_parse_array_const(&mut self) {
@@ -1725,14 +2670,14 @@ impl<'a> Parser<'a> {
 
         for (key, expr) in hook.derived {
             let mut remapped = expr;
-            shift_expr_slots(&mut remapped, slot_offset);
+            offset_expr_slots(&mut remapped, slot_offset);
             self.derived_exprs.insert(alias_for(&key), remapped);
         }
 
         for (obj_name, fields) in hook.object_props {
             let mut remapped_fields = HashMap::new();
             for (k, mut expr) in fields {
-                shift_expr_slots(&mut expr, slot_offset);
+                offset_expr_slots(&mut expr, slot_offset);
                 remapped_fields.insert(k, expr);
             }
             self.object_props
@@ -1761,7 +2706,7 @@ impl<'a> Parser<'a> {
                     }
                     HookAction::Expr(setter, mut expr) => {
                         if let Some(&slot) = setter_to_slot.get(&setter) {
-                            shift_expr_slots(&mut expr, slot_offset);
+                            offset_expr_slots(&mut expr, slot_offset);
                             actions.push(HandlerActionIr::SetState { slot, value: expr });
                         }
                     }
@@ -1836,53 +2781,74 @@ impl<'a> Parser<'a> {
         }
         self.bump(); // {
         let saved_derived = self.derived_exprs.clone();
+        let res = self.parse_handler_stmts_until_rbrace();
+        if self.peek().kind == TokenKind::RBrace {
+            self.bump();
+        }
+        self.derived_exprs = saved_derived;
+        res
+    }
+
+    fn parse_handler_stmts_until_rbrace(&mut self) -> Result<Vec<HandlerActionIr>, CompileError> {
         let mut async_bindings: HashMap<String, (String, String, ExprIr)> = HashMap::new();
         let mut actions = Vec::new();
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
             if self.eat_ident("try") {
-                let try_err_loc = self.err_code(
-                    "PING-E1001",
-                    "Unsupported syntax: `try`/`catch` is only supported around async `fetch(...)` operations in Native AOT",
-                );
-                let mut try_actions = self.parse_handler_block()?;
-                if !self.eat_ident("catch") {
-                    return Err(try_err_loc);
-                }
-                if self.peek().kind == TokenKind::LParen {
-                    self.bump();
-                    let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
-                }
-                let catch_actions = self.parse_handler_block()?;
-                if self.eat_ident("finally") {
-                    return Err(try_err_loc);
-                }
-                let has_fetch_async = try_actions.iter().any(|act| {
-                    matches!(
-                        act,
-                        HandlerActionIr::NativeAsyncToSlot { module, .. } if module == "fetch"
-                    )
+                let err_slot = self.states.len();
+                self.states.push(StateHookIr {
+                    slot: err_slot,
+                    var_name: format!("__try_err_{err_slot}"),
+                    setter_name: format!("__try_err_set_{err_slot}"),
+                    initial: StateValue::Null,
+                    initial_expr: None,
                 });
-                if !has_fetch_async {
-                    return Err(try_err_loc);
-                }
                 let catch_id = self.next_event_id;
                 self.next_event_id += 1;
+
+                self.active_catch_stack
+                    .push((catch_id, None, Some(err_slot)));
+                let mut try_actions = self.parse_handler_block()?;
+                self.active_catch_stack.pop();
+
+                let mut catch_actions = Vec::new();
+                if self.eat_ident("catch") {
+                    let mut catch_var: Option<String> = None;
+                    if self.peek().kind == TokenKind::LParen {
+                        self.bump();
+                        if let TokenKind::Ident(cv) = self.peek().kind.clone() {
+                            self.bump();
+                            catch_var = Some(cv);
+                        }
+                        let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                    }
+                    let prev_binding = catch_var.as_ref().and_then(|k| {
+                        self.derived_exprs
+                            .insert(k.clone(), ExprIr::StateRef(err_slot))
+                    });
+                    catch_actions = self.parse_handler_block()?;
+                    if let Some(cv) = catch_var {
+                        if let Some(old) = prev_binding {
+                            self.derived_exprs.insert(cv, old);
+                        } else {
+                            self.derived_exprs.remove(&cv);
+                        }
+                    }
+                }
+                let finally_actions = if self.eat_ident("finally") {
+                    self.parse_handler_block()?
+                } else {
+                    Vec::new()
+                };
+
+                if !finally_actions.is_empty() {
+                    catch_actions.extend(finally_actions.clone());
+                }
                 self.events.push(EventHandlerIr {
                     id: catch_id,
                     actions: catch_actions,
                 });
-                for act in &mut try_actions {
-                    if let HandlerActionIr::NativeAsyncToSlot {
-                        module,
-                        reject_event,
-                        ..
-                    } = act
-                    {
-                        if module == "fetch" {
-                            *reject_event = Some(catch_id);
-                        }
-                    }
-                }
+
+                self.attach_try_handlers(&mut try_actions, catch_id, err_slot, &finally_actions);
                 actions.extend(try_actions);
                 continue;
             }
@@ -1891,36 +2857,70 @@ impl<'a> Parser<'a> {
                 self.bump();
                 continue;
             }
+            if self.eat_ident("throw") {
+                let err_expr = self.parse_throw_expr();
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                if let Some((catch_id, _, Some(err_slot))) = self.active_catch_stack.last().cloned()
+                {
+                    actions.push(HandlerActionIr::SetState {
+                        slot: err_slot,
+                        value: err_expr,
+                    });
+                    actions.push(HandlerActionIr::DispatchEvent(catch_id));
+                    // Skip remaining statements in current try block after throw until `}`
+                    while self.peek().kind != TokenKind::RBrace
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        self.bump();
+                    }
+                    break;
+                }
+                continue;
+            }
             if self.eat_ident("const") || self.eat_ident("let") {
                 if let TokenKind::Ident(var_name) = self.peek().kind.clone() {
                     self.bump();
+                    if self.peek().kind == TokenKind::Colon {
+                        self.bump();
+                        while !matches!(
+                            self.peek().kind,
+                            TokenKind::Equal | TokenKind::Semicolon | TokenKind::Eof
+                        ) {
+                            self.bump();
+                        }
+                    }
                     if self.peek().kind == TokenKind::Equal {
                         self.bump();
-                        let _ = self.eat_ident("await");
+                        let had_await = self.eat_ident("await");
                         if self.is_ident("fetch") && self.peek_n(1).kind == TokenKind::LParen {
-                            self.bump(); // fetch
-                            self.bump(); // (
-                            let url_expr = self.parse_expr().unwrap_or_else(|_| {
-                                ExprIr::Literal(StateValue::Text(String::new()))
-                            });
-                            while self.peek().kind != TokenKind::RParen
-                                && self.peek().kind != TokenKind::Eof
-                            {
-                                if self.peek().kind == TokenKind::LBrace {
-                                    self.bump();
-                                    let _ =
-                                        self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
-                                } else {
-                                    self.bump();
-                                }
-                            }
-                            if self.peek().kind == TokenKind::RParen {
+                            let req_arg = self.parse_fetch_call_arg();
+                            if self.peek().kind == TokenKind::Semicolon {
                                 self.bump();
                             }
-                            async_bindings.insert(
-                                var_name.clone(),
-                                ("fetch".to_string(), "request".to_string(), url_expr),
-                            );
+                            if self.is_chained_await_continuation(&var_name) {
+                                let tmp_slot = self.alloc_hidden_slot(&var_name);
+                                self.derived_exprs
+                                    .insert(var_name, ExprIr::StateRef(tmp_slot));
+                                let cont_actions = self.parse_handler_stmts_until_rbrace()?;
+                                let cont_id = self.push_synthetic_event(cont_actions);
+                                actions.push(HandlerActionIr::NativeAsyncToSlot {
+                                    module: "fetch".into(),
+                                    method: "request".into(),
+                                    arg: req_arg,
+                                    target_slot: tmp_slot,
+                                    resolve_event: Some(cont_id),
+                                    reject_event: None,
+                                });
+                                break;
+                            } else {
+                                async_bindings.insert(
+                                    var_name,
+                                    ("fetch".to_string(), "request".to_string(), req_arg),
+                                );
+                                continue;
+                            }
                         } else if matches!(&self.peek().kind, TokenKind::Ident(resp_var) if async_bindings.contains_key(resp_var))
                             && self.peek_n(1).kind == TokenKind::Dot
                         {
@@ -1933,17 +2933,57 @@ impl<'a> Parser<'a> {
                                 self.bump();
                                 let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
                             }
+                            if self.peek().kind == TokenKind::Semicolon {
+                                self.bump();
+                            }
                             if let Some((_, _, url_expr)) = async_bindings.get(&resp_var).cloned() {
                                 let norm_method = if method == "text" { "text" } else { "json" };
-                                async_bindings.insert(
-                                    var_name.clone(),
-                                    ("fetch".to_string(), norm_method.to_string(), url_expr),
-                                );
+                                if self.is_direct_setter_only(&var_name) {
+                                    async_bindings.insert(
+                                        var_name,
+                                        ("fetch".to_string(), norm_method.to_string(), url_expr),
+                                    );
+                                    continue;
+                                }
+                                let tmp_slot = self.alloc_hidden_slot(&var_name);
+                                self.derived_exprs
+                                    .insert(var_name, ExprIr::StateRef(tmp_slot));
+                                let cont_actions = self.parse_handler_stmts_until_rbrace()?;
+                                let cont_id = self.push_synthetic_event(cont_actions);
+                                actions.push(HandlerActionIr::NativeAsyncToSlot {
+                                    module: "fetch".into(),
+                                    method: norm_method.to_string(),
+                                    arg: url_expr,
+                                    target_slot: tmp_slot,
+                                    resolve_event: Some(cont_id),
+                                    reject_event: None,
+                                });
+                                break;
                             }
                         } else if matches!(&self.peek().kind, TokenKind::Ident(id) if (id == "native" || self.native_aliases.contains_key(id)) && self.peek_n(1).kind == TokenKind::Dot)
                         {
                             if let Some((m, meth, arg)) = self.parse_native_call_parts() {
+                                if self.peek().kind == TokenKind::Semicolon {
+                                    self.bump();
+                                }
+                                if had_await && !self.is_direct_setter_only(&var_name) {
+                                    let tmp_slot = self.alloc_hidden_slot(&var_name);
+                                    self.derived_exprs
+                                        .insert(var_name, ExprIr::StateRef(tmp_slot));
+                                    let cont_actions = self.parse_handler_stmts_until_rbrace()?;
+                                    let cont_id = self.push_synthetic_event(cont_actions);
+                                    actions.push(HandlerActionIr::NativeAsyncToSlot {
+                                        module: m,
+                                        method: meth,
+                                        arg,
+                                        target_slot: tmp_slot,
+                                        resolve_event: Some(cont_id),
+                                        reject_event: None,
+                                    });
+                                    break;
+                                }
                                 async_bindings.insert(var_name.clone(), (m, meth, arg));
+                                continue;
                             }
                         } else if let Ok(expr) = self.parse_expr() {
                             self.derived_exprs.insert(var_name, expr);
@@ -1957,6 +2997,21 @@ impl<'a> Parser<'a> {
             }
 
             if self.eat_ident("await") {
+                if self.is_ident("fetch") && self.peek_n(1).kind == TokenKind::LParen {
+                    let req_arg = self.parse_fetch_call_arg();
+                    let sink = self.alloc_hidden_slot("__await_fetch");
+                    actions.push(HandlerActionIr::NativeAsyncToSlot {
+                        module: "fetch".into(),
+                        method: "request".into(),
+                        arg: req_arg,
+                        target_slot: sink,
+                        resolve_event: None,
+                        reject_event: None,
+                    });
+                    if self.peek().kind == TokenKind::Semicolon {
+                        self.bump();
+                    }
+                }
                 continue;
             }
 
@@ -1968,6 +3023,108 @@ impl<'a> Parser<'a> {
             }
 
             if let TokenKind::Ident(callee) = self.peek().kind.clone() {
+                // `myRef.current = expr;`
+                if let Some(rslot) = self
+                    .refs
+                    .iter()
+                    .find(|r| r.var_name == callee)
+                    .map(|r| r.slot)
+                {
+                    if self.peek_n(1).kind == TokenKind::Dot
+                        && matches!(&self.peek_n(2).kind, TokenKind::Ident(p) if p == "current")
+                        && self.peek_n(3).kind == TokenKind::Equal
+                    {
+                        self.bump(); // ref
+                        self.bump(); // .
+                        self.bump(); // current
+                        self.bump(); // =
+                        let val = self.parse_expr()?;
+                        if self.peek().kind == TokenKind::Semicolon {
+                            self.bump();
+                        }
+                        actions.push(HandlerActionIr::SetRef {
+                            slot: rslot,
+                            value: val,
+                        });
+                        continue;
+                    }
+                }
+                // `items.push(item);` on state array
+                if let Some(slot) = self
+                    .states
+                    .iter()
+                    .find(|s| s.var_name == callee)
+                    .map(|s| s.slot)
+                {
+                    if self.peek_n(1).kind == TokenKind::Dot
+                        && matches!(&self.peek_n(2).kind, TokenKind::Ident(m) if m == "push")
+                        && self.peek_n(3).kind == TokenKind::LParen
+                    {
+                        self.bump(); // arr
+                        self.bump(); // .
+                        self.bump(); // push
+                        self.bump(); // (
+                        let item = self.parse_expr()?;
+                        self.expect_kind(&TokenKind::RParen)?;
+                        if self.peek().kind == TokenKind::Semicolon {
+                            self.bump();
+                        }
+                        actions.push(HandlerActionIr::PushArrayState { slot, item });
+                        continue;
+                    }
+                }
+                // `dispatch(action)` for useReducer
+                if let Some(red) = self.reducers.get(&callee).cloned() {
+                    if self.peek_n(1).kind == TokenKind::LParen {
+                        self.bump(); // dispatch
+                        self.bump(); // (
+                        let act_expr = self.parse_expr()?;
+                        self.expect_kind(&TokenKind::RParen)?;
+                        if self.peek().kind == TokenKind::Semicolon {
+                            self.bump();
+                        }
+                        // Substitute `state_var` -> `StateRef(slot)`, `action_var` -> `act_expr` cleanly via LocalVar + Let?
+                        // We wrap into `UpdateState` with `prev_var = state_var` and substitute `action_var`:
+                        let mut updated_body = red.body.clone();
+                        substitute_local_var(&mut updated_body, &red.action_var, &act_expr);
+                        actions.push(HandlerActionIr::UpdateState {
+                            slot: red.slot,
+                            prev_var: red.state_var,
+                            value: updated_body,
+                        });
+                        continue;
+                    }
+                }
+                // `router.push(...)` / `router.replace(...)` / `router.back()`
+                if self.router_vars.contains(&callee) && self.peek_n(1).kind == TokenKind::Dot {
+                    self.bump(); // router
+                    self.bump(); // .
+                    let method = self.expect_ident()?;
+                    self.expect_kind(&TokenKind::LParen)?;
+                    match method.as_str() {
+                        "push" => {
+                            let url = self.parse_expr()?;
+                            self.expect_kind(&TokenKind::RParen)?;
+                            actions.push(HandlerActionIr::NavPush(url));
+                        }
+                        "replace" => {
+                            let url = self.parse_expr()?;
+                            self.expect_kind(&TokenKind::RParen)?;
+                            actions.push(HandlerActionIr::NavReplace(url));
+                        }
+                        "back" => {
+                            self.expect_kind(&TokenKind::RParen)?;
+                            actions.push(HandlerActionIr::NavBack);
+                        }
+                        _ => {
+                            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                        }
+                    }
+                    if self.peek().kind == TokenKind::Semicolon {
+                        self.bump();
+                    }
+                    continue;
+                }
                 if (callee == "stor" || callee == "storage")
                     && self.peek_n(1).kind == TokenKind::Dot
                 {
@@ -1990,7 +3147,6 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                 }
-                // Allow DOM event helpers such as `e.preventDefault()` / `e.stopPropagation()`.
                 if self.peek_n(1).kind == TokenKind::Dot
                     && matches!(&self.peek_n(2).kind, TokenKind::Ident(m) if m == "preventDefault" || m == "stopPropagation")
                 {
@@ -2042,6 +3198,7 @@ impl<'a> Parser<'a> {
                                         method: method_name,
                                         arg: arg_expr,
                                         target_slot: slot,
+                                        resolve_event: None,
                                         reject_event: None,
                                     });
                                     continue;
@@ -2067,11 +3224,158 @@ impl<'a> Parser<'a> {
                 format!("Unsupported statement {desc} inside event handler"),
             ));
         }
-        if self.peek().kind == TokenKind::RBrace {
+        Ok(actions)
+    }
+
+    fn alloc_hidden_slot(&mut self, prefix: &str) -> usize {
+        let slot = self.states.len();
+        self.states.push(StateHookIr {
+            slot,
+            var_name: format!("__tmp_{prefix}_{slot}"),
+            setter_name: format!("__tmp_set_{prefix}_{slot}"),
+            initial: StateValue::Null,
+            initial_expr: None,
+        });
+        slot
+    }
+
+    fn push_synthetic_event(&mut self, actions: Vec<HandlerActionIr>) -> u32 {
+        let id = self.next_event_id;
+        self.next_event_id += 1;
+        self.events.push(EventHandlerIr { id, actions });
+        id
+    }
+
+    fn attach_try_handlers(
+        &mut self,
+        actions: &mut Vec<HandlerActionIr>,
+        catch_id: u32,
+        err_slot: usize,
+        finally_actions: &[HandlerActionIr],
+    ) {
+        let mut had_async_chain = false;
+        for act in actions.iter_mut() {
+            if let HandlerActionIr::NativeAsyncToSlot {
+                resolve_event,
+                reject_event,
+                target_slot,
+                ..
+            } = act
+            {
+                if reject_event.is_none() {
+                    *reject_event = Some(catch_id);
+                }
+                if let Some(res_id) = *resolve_event {
+                    had_async_chain = true;
+                    if let Some(ev) = self.events.iter_mut().find(|e| e.id == res_id) {
+                        for sub in &mut ev.actions {
+                            if let HandlerActionIr::NativeAsyncToSlot {
+                                reject_event: sub_rej,
+                                ..
+                            } = sub
+                            {
+                                if sub_rej.is_none() {
+                                    *sub_rej = Some(catch_id);
+                                }
+                            }
+                        }
+                        if !finally_actions.is_empty() {
+                            ev.actions.extend(finally_actions.iter().cloned());
+                        }
+                    }
+                }
+                let _ = err_slot;
+                let _ = target_slot;
+            } else if let HandlerActionIr::If {
+                then_actions,
+                else_actions,
+                ..
+            } = act
+            {
+                self.attach_try_handlers(then_actions, catch_id, err_slot, finally_actions);
+                self.attach_try_handlers(else_actions, catch_id, err_slot, finally_actions);
+            }
+        }
+        if !had_async_chain && !finally_actions.is_empty() {
+            actions.extend(finally_actions.iter().cloned());
+        }
+    }
+
+    fn is_direct_setter_only(&self, var_name: &str) -> bool {
+        // Matches `setSomeState(var_name)` as next statement followed by `}` (keeping single-slot AOT test output clean)
+        if let TokenKind::Ident(callee) = &self.peek().kind {
+            if self.states.iter().any(|s| s.setter_name == *callee)
+                && self.peek_n(1).kind == TokenKind::LParen
+                && matches!(&self.peek_n(2).kind, TokenKind::Ident(v) if v == var_name)
+                && self.peek_n(3).kind == TokenKind::RParen
+            {
+                let after = if self.peek_n(4).kind == TokenKind::Semicolon {
+                    5
+                } else {
+                    4
+                };
+                return self.peek_n(after).kind == TokenKind::RBrace;
+            }
+        }
+        false
+    }
+
+    fn is_chained_await_continuation(&self, resp_var: &str) -> bool {
+        // If next statement is NOT `const data = await resp_var.json()` (which keeps legacy single-slot path),
+        // we chain via continuation!
+        let next_is_resp_method = (self.is_ident("const") || self.is_ident("let"))
+            && matches!(&self.peek_n(1).kind, TokenKind::Ident(_))
+            && self.peek_n(2).kind == TokenKind::Equal
+            && matches!(&self.peek_n(3).kind, TokenKind::Ident(k) if k == "await")
+            && matches!(&self.peek_n(4).kind, TokenKind::Ident(v) if v == resp_var)
+            && self.peek_n(5).kind == TokenKind::Dot;
+        !next_is_resp_method && self.peek().kind != TokenKind::RBrace
+    }
+
+    fn parse_fetch_call_arg(&mut self) -> ExprIr {
+        self.bump(); // fetch
+        self.bump(); // (
+        let url_expr = self
+            .parse_expr()
+            .unwrap_or_else(|_| ExprIr::Literal(StateValue::Text(String::new())));
+        let mut req_expr = url_expr.clone();
+        if self.peek().kind == TokenKind::Comma {
+            self.bump(); // ,
+            if let Ok(ExprIr::ObjectLit(mut entries)) = self.parse_expr() {
+                entries.push(ObjectEntryIr::Prop("url".into(), url_expr));
+                req_expr = ExprIr::JsonStringify(Box::new(ExprIr::ObjectLit(entries)));
+            }
+        }
+        while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+            if self.peek().kind == TokenKind::LBrace {
+                self.bump();
+                let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            } else {
+                self.bump();
+            }
+        }
+        if self.peek().kind == TokenKind::RParen {
             self.bump();
         }
-        self.derived_exprs = saved_derived;
-        Ok(actions)
+        req_expr
+    }
+
+    fn parse_throw_expr(&mut self) -> ExprIr {
+        if self.eat_ident("new") && self.eat_ident("Error") && self.peek().kind == TokenKind::LParen
+        {
+            self.bump();
+            let msg = if self.peek().kind == TokenKind::RParen {
+                ExprIr::Literal(StateValue::Text("Error".into()))
+            } else {
+                self.parse_expr()
+                    .unwrap_or_else(|_| ExprIr::Literal(StateValue::Text("Error".into())))
+            };
+            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            msg
+        } else {
+            self.parse_expr()
+                .unwrap_or_else(|_| ExprIr::Literal(StateValue::Text("Error".into())))
+        }
     }
 
     fn parse_handler_if(&mut self) -> Result<Option<HandlerActionIr>, CompileError> {
@@ -2358,6 +3662,49 @@ impl<'a> Parser<'a> {
             actions = self.parse_handler_block()?;
         } else if let Some(bound_actions) = self.try_parse_inline_handler_call() {
             actions = bound_actions;
+        } else if matches!(&self.peek().kind, TokenKind::Ident(id) if self.router_vars.contains(id))
+            && self.peek_n(1).kind == TokenKind::Dot
+        {
+            self.bump();
+            self.bump();
+            let method = self.expect_ident()?;
+            self.expect_kind(&TokenKind::LParen)?;
+            match method.as_str() {
+                "push" => {
+                    let url = self.parse_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    actions.push(HandlerActionIr::NavPush(url));
+                }
+                "replace" => {
+                    let url = self.parse_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    actions.push(HandlerActionIr::NavReplace(url));
+                }
+                "back" => {
+                    self.expect_kind(&TokenKind::RParen)?;
+                    actions.push(HandlerActionIr::NavBack);
+                }
+                _ => {
+                    let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                }
+            }
+        } else if matches!(&self.peek().kind, TokenKind::Ident(id) if self.reducers.contains_key(id))
+            && self.peek_n(1).kind == TokenKind::LParen
+        {
+            let TokenKind::Ident(callee) = self.bump().kind else {
+                unreachable!();
+            };
+            let red = self.reducers[&callee].clone();
+            self.bump();
+            let act_expr = self.parse_expr()?;
+            self.expect_kind(&TokenKind::RParen)?;
+            let mut body = red.body;
+            substitute_local_var(&mut body, &red.action_var, &act_expr);
+            actions.push(HandlerActionIr::UpdateState {
+                slot: red.slot,
+                prev_var: red.state_var,
+                value: body,
+            });
         } else if (self.is_ident("stor") || self.is_ident("storage"))
             && self.peek_n(1).kind == TokenKind::Dot
         {
@@ -2403,6 +3750,36 @@ impl<'a> Parser<'a> {
             .ok_or_else(|| self.err(format!("Unknown state setter `{setter_name}`")))?;
 
         self.expect_kind(&TokenKind::LParen)?;
+        // Check for functional update `setState(prev => ...)` or `setState((prev) => ...)`
+        let is_func_updater = (matches!(&self.peek().kind, TokenKind::Ident(_))
+            && self.peek_n(1).kind == TokenKind::Arrow)
+            || (self.peek().kind == TokenKind::LParen
+                && matches!(&self.peek_n(1).kind, TokenKind::Ident(_))
+                && self.peek_n(2).kind == TokenKind::RParen
+                && self.peek_n(3).kind == TokenKind::Arrow);
+        if is_func_updater {
+            let (params, _) = self.parse_lambda_params()?;
+            let prev_var = params.into_iter().next().unwrap_or_else(|| "prev".into());
+            self.expect_kind(&TokenKind::Arrow)?;
+            self.local_vars.insert(prev_var.clone());
+            let value = if self.peek().kind == TokenKind::LParen
+                && self.peek_n(1).kind == TokenKind::LBrace
+            {
+                self.bump();
+                let obj = self.parse_expr()?;
+                self.expect_kind(&TokenKind::RParen)?;
+                obj
+            } else {
+                self.parse_expr()?
+            };
+            self.local_vars.remove(&prev_var);
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(HandlerActionIr::UpdateState {
+                slot,
+                prev_var,
+                value,
+            });
+        }
         let value = self.parse_expr()?;
         self.expect_kind(&TokenKind::RParen)?;
         Ok(HandlerActionIr::SetState { slot, value })
@@ -2430,13 +3807,23 @@ impl<'a> Parser<'a> {
 
     fn parse_or(&mut self) -> Result<ExprIr, CompileError> {
         let mut left = self.parse_and()?;
-        while self.peek().kind == TokenKind::OrOr {
-            self.bump();
+        while matches!(
+            self.peek().kind,
+            TokenKind::OrOr | TokenKind::QuestionQuestion
+        ) {
+            let op = self.bump().kind;
             let right = self.parse_and()?;
-            left = ExprIr::Binary {
-                op: BinOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
+            left = if op == TokenKind::QuestionQuestion {
+                ExprIr::Nullish {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }
+            } else {
+                ExprIr::Binary {
+                    op: BinOp::Or,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }
             };
         }
         Ok(left)
@@ -2444,13 +3831,23 @@ impl<'a> Parser<'a> {
 
     fn parse_jsx_or(&mut self) -> Result<ExprIr, CompileError> {
         let mut left = self.parse_jsx_and()?;
-        while self.peek().kind == TokenKind::OrOr {
-            self.bump();
+        while matches!(
+            self.peek().kind,
+            TokenKind::OrOr | TokenKind::QuestionQuestion
+        ) {
+            let op = self.bump().kind;
             let right = self.parse_jsx_and()?;
-            left = ExprIr::Binary {
-                op: BinOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
+            left = if op == TokenKind::QuestionQuestion {
+                ExprIr::Nullish {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }
+            } else {
+                ExprIr::Binary {
+                    op: BinOp::Or,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }
             };
         }
         Ok(left)
@@ -2578,18 +3975,82 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<ExprIr, CompileError> {
+        let base = self.parse_primary_atom()?;
+        self.parse_postfix(base)
+    }
+
+    fn parse_primary_atom(&mut self) -> Result<ExprIr, CompileError> {
+        let tok = self.peek().clone();
         match self.bump().kind {
             TokenKind::Number(n, is_float) => Ok(ExprIr::Literal(if is_float {
                 StateValue::Float(n)
             } else {
                 StateValue::Int(n as i64)
             })),
-            TokenKind::StringLit(s) => Ok(ExprIr::Literal(StateValue::Text(s))),
-            TokenKind::Ident(id) if id == "true" => Ok(ExprIr::Literal(StateValue::Bool(true))),
-            TokenKind::Ident(id) if id == "false" || id == "null" || id == "undefined" => {
-                Ok(ExprIr::Literal(StateValue::Bool(false)))
+            TokenKind::StringLit(s) => {
+                if tok.end <= self.src.len()
+                    && self.src[tok.start..tok.end].starts_with('`')
+                    && self.src[tok.start..tok.end].contains("${")
+                {
+                    if let Some(segs) = self.parse_template_segments(&self.src[tok.start..tok.end])
+                    {
+                        return Ok(ExprIr::Template(segs));
+                    }
+                }
+                Ok(ExprIr::Literal(StateValue::Text(s)))
             }
-            TokenKind::Ident(id) if id == "await" => self.parse_primary(),
+            TokenKind::LBracket => {
+                let mut items = Vec::new();
+                while self.peek().kind != TokenKind::RBracket && self.peek().kind != TokenKind::Eof
+                {
+                    if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                        continue;
+                    }
+                    if self.peek().kind == TokenKind::DotDotDot {
+                        self.bump();
+                        items.push(ArrayItemIr::Spread(self.parse_expr()?));
+                    } else {
+                        items.push(ArrayItemIr::Value(self.parse_expr()?));
+                    }
+                }
+                self.expect_kind(&TokenKind::RBracket)?;
+                Ok(ExprIr::ArrayLit(items))
+            }
+            TokenKind::LBrace => {
+                let mut entries = Vec::new();
+                while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                    if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                        continue;
+                    }
+                    if self.peek().kind == TokenKind::DotDotDot {
+                        self.bump();
+                        entries.push(ObjectEntryIr::Spread(self.parse_expr()?));
+                        continue;
+                    }
+                    let key = match self.bump().kind {
+                        TokenKind::Ident(k) | TokenKind::StringLit(k) => k,
+                        _ => return Err(self.err("Expected object literal property name")),
+                    };
+                    if self.peek().kind == TokenKind::Colon {
+                        self.bump();
+                        let val = self.parse_expr()?;
+                        entries.push(ObjectEntryIr::Prop(key, val));
+                    } else {
+                        let resolved = self.resolve_ident_expr(&key)?;
+                        entries.push(ObjectEntryIr::Prop(key, resolved));
+                    }
+                }
+                self.expect_kind(&TokenKind::RBrace)?;
+                Ok(ExprIr::ObjectLit(entries))
+            }
+            TokenKind::Ident(id) if id == "true" => Ok(ExprIr::Literal(StateValue::Bool(true))),
+            TokenKind::Ident(id) if id == "false" => Ok(ExprIr::Literal(StateValue::Bool(false))),
+            TokenKind::Ident(id) if id == "null" || id == "undefined" => {
+                Ok(ExprIr::Literal(StateValue::Null))
+            }
+            TokenKind::Ident(id) if id == "await" => self.parse_primary_atom(),
             TokenKind::Ident(id) => {
                 if self.peek().kind == TokenKind::Dot {
                     if let Some(param) = &self.event_param {
@@ -2605,10 +4066,50 @@ impl<'a> Parser<'a> {
                             return Ok(ExprIr::EventValue);
                         }
                     }
+                    if id == "JSON"
+                        && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if m == "parse" || m == "stringify")
+                    {
+                        self.bump(); // .
+                        let method = self.expect_ident()?;
+                        self.expect_kind(&TokenKind::LParen)?;
+                        let inner = Box::new(self.parse_expr()?);
+                        self.expect_kind(&TokenKind::RParen)?;
+                        return Ok(if method == "parse" {
+                            ExprIr::JsonParse(inner)
+                        } else {
+                            ExprIr::JsonStringify(inner)
+                        });
+                    }
                     if id == "os" {
                         self.bump();
                         let prop = self.expect_ident()?;
                         return Ok(ExprIr::OsProp(prop));
+                    }
+                    if self.params_vars.contains(&id) {
+                        self.bump();
+                        let prop = self.expect_ident()?;
+                        return Ok(ExprIr::RouterProp(RouterPropKind::Param(prop)));
+                    }
+                    if self.search_params_vars.contains(&id)
+                        && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if m == "get")
+                    {
+                        self.bump();
+                        self.bump();
+                        self.expect_kind(&TokenKind::LParen)?;
+                        let key = match self.bump().kind {
+                            TokenKind::StringLit(s) => s,
+                            _ => String::new(),
+                        };
+                        self.expect_kind(&TokenKind::RParen)?;
+                        return Ok(ExprIr::RouterProp(RouterPropKind::SearchParam(key)));
+                    }
+                    if self.router_vars.contains(&id) {
+                        self.bump();
+                        let prop = self.expect_ident()?;
+                        return Ok(match prop.as_str() {
+                            "canGoBack" => ExprIr::RouterProp(RouterPropKind::CanGoBack),
+                            _ => ExprIr::RouterProp(RouterPropKind::Pathname),
+                        });
                     }
                     if id == "native" || self.native_aliases.contains_key(&id) {
                         let saved_native = self.pos;
@@ -2657,55 +4158,432 @@ impl<'a> Parser<'a> {
                         }
                     }
                     if let Some(fields) = self.item_bindings.get(&id).cloned() {
-                        self.bump(); // .
-                        let prop = self.expect_ident()?;
-                        if let Some(val) = fields.get(&prop) {
-                            return Ok(ExprIr::Literal(val.clone()));
+                        if let TokenKind::Ident(prop) = &self.peek_n(1).kind {
+                            if let Some(val) = fields.get(prop) {
+                                self.bump();
+                                self.bump();
+                                return Ok(ExprIr::Literal(val.clone()));
+                            }
                         }
                     }
                     if let Some(fields) = self.object_props.get(&id).cloned() {
-                        self.bump(); // .
-                        let prop = self.expect_ident()?;
-                        if let Some(expr) = fields.get(&prop) {
-                            return Ok(expr.clone());
+                        if let TokenKind::Ident(prop) = &self.peek_n(1).kind {
+                            if let Some(expr) = fields.get(prop) {
+                                self.bump();
+                                self.bump();
+                                return Ok(expr.clone());
+                            }
                         }
                     }
                 }
-                if let Some(prop) = self.os_aliases.get(&id) {
-                    return Ok(ExprIr::OsProp(prop.clone()));
-                }
-                if let Some(derived) = self.derived_exprs.get(&id) {
-                    return Ok(derived.clone());
-                }
-                let slot = self
-                    .states
-                    .iter()
-                    .find(|s| s.var_name == id)
-                    .map(|s| s.slot)
-                    .ok_or_else(|| self.err(format!("Unknown identifier `{id}` in expression")))?;
-                if self.peek().kind == TokenKind::Dot
-                    && matches!(&self.peek_n(1).kind, TokenKind::Ident(prop) if prop == "length")
-                {
-                    self.bump();
-                    self.bump();
-                    return Ok(ExprIr::StrLen(Box::new(ExprIr::StateRef(slot))));
-                }
-                Ok(ExprIr::StateRef(slot))
+                self.resolve_ident_expr(&id)
             }
             TokenKind::LParen => {
                 let inner = self.parse_expr()?;
                 self.expect_kind(&TokenKind::RParen)?;
-                if self.peek().kind == TokenKind::Dot
-                    && matches!(&self.peek_n(1).kind, TokenKind::Ident(prop) if prop == "length")
-                {
-                    self.bump();
-                    self.bump();
-                    return Ok(ExprIr::StrLen(Box::new(inner)));
-                }
                 Ok(inner)
             }
             _ => Err(self.err("Expected expression")),
         }
+    }
+
+    fn resolve_ident_expr(&self, id: &str) -> Result<ExprIr, CompileError> {
+        if self.local_vars.contains(id) {
+            return Ok(ExprIr::LocalVar(id.to_string()));
+        }
+        if let Some(prop) = self.os_aliases.get(id) {
+            return Ok(ExprIr::OsProp(prop.clone()));
+        }
+        if let Some(derived) = self.derived_exprs.get(id) {
+            return Ok(derived.clone());
+        }
+        if let Some(r) = self.refs.iter().find(|r| r.var_name == id) {
+            return Ok(ExprIr::RefGet(r.slot));
+        }
+        if let Some(arr) = self.array_consts.get(id) {
+            let items = arr
+                .iter()
+                .map(|map| {
+                    let bmap: BTreeMap<String, StateValue> =
+                        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                    StateValue::Object(bmap)
+                })
+                .collect();
+            return Ok(ExprIr::Literal(StateValue::Array(items)));
+        }
+        if let Some(slot) = self
+            .states
+            .iter()
+            .find(|s| s.var_name == id)
+            .map(|s| s.slot)
+        {
+            return Ok(ExprIr::StateRef(slot));
+        }
+        Err(self.err(format!("Unknown identifier `{id}` in expression")))
+    }
+
+    fn parse_postfix(&mut self, mut expr: ExprIr) -> Result<ExprIr, CompileError> {
+        loop {
+            if self.peek().kind == TokenKind::LBracket {
+                self.bump();
+                let index = Box::new(self.parse_expr()?);
+                self.expect_kind(&TokenKind::RBracket)?;
+                expr = ExprIr::IndexAccess {
+                    target: Box::new(expr),
+                    index,
+                };
+                continue;
+            }
+            if self.peek().kind != TokenKind::Dot {
+                break;
+            }
+            if matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if m == "map")
+                && self.peek_n(2).kind == TokenKind::LParen
+                && self.next_map_returns_jsx()
+            {
+                break;
+            }
+            self.bump(); // .
+            let prop = self.expect_ident()?;
+            if self.peek().kind != TokenKind::LParen {
+                if prop == "current" && matches!(expr, ExprIr::RefGet(_)) {
+                    continue;
+                }
+                if prop == "length" {
+                    expr = ExprIr::StrLen(Box::new(expr));
+                } else {
+                    expr = ExprIr::PropAccess {
+                        target: Box::new(expr),
+                        prop,
+                    };
+                }
+                continue;
+            }
+            self.bump(); // (
+            match prop.as_str() {
+                "trim" => {
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::StringMethod {
+                        target: Box::new(expr),
+                        kind: StringMethodKind::Trim,
+                        args: Vec::new(),
+                    };
+                }
+                "toLowerCase" => {
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::StringMethod {
+                        target: Box::new(expr),
+                        kind: StringMethodKind::ToLowerCase,
+                        args: Vec::new(),
+                    };
+                }
+                "toUpperCase" => {
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::StringMethod {
+                        target: Box::new(expr),
+                        kind: StringMethodKind::ToUpperCase,
+                        args: Vec::new(),
+                    };
+                }
+                "startsWith" | "split" => {
+                    let arg = self.parse_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::StringMethod {
+                        target: Box::new(expr),
+                        kind: if prop == "split" {
+                            StringMethodKind::Split
+                        } else {
+                            StringMethodKind::StartsWith
+                        },
+                        args: vec![arg],
+                    };
+                }
+                "includes" => {
+                    let arg = self.parse_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::StringMethod {
+                        target: Box::new(expr),
+                        kind: StringMethodKind::Includes,
+                        args: vec![arg],
+                    };
+                }
+                "join" => {
+                    let sep = if self.peek().kind == TokenKind::RParen {
+                        ExprIr::Literal(StateValue::Text(",".into()))
+                    } else {
+                        self.parse_expr()?
+                    };
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::ArrayMethod {
+                        target: Box::new(expr),
+                        kind: ArrayMethodKind::Join,
+                        item_var: String::new(),
+                        index_var: None,
+                        acc_var: None,
+                        body: Box::new(sep),
+                        initial: None,
+                    };
+                }
+                "map" | "filter" | "find" | "some" | "every" => {
+                    let kind = match prop.as_str() {
+                        "map" => ArrayMethodKind::Map,
+                        "filter" => ArrayMethodKind::Filter,
+                        "find" => ArrayMethodKind::Find,
+                        "some" => ArrayMethodKind::Some,
+                        _ => ArrayMethodKind::Every,
+                    };
+                    let (params, _) = self.parse_lambda_params()?;
+                    let item_var = params.first().cloned().unwrap_or_else(|| "item".into());
+                    let index_var = params.get(1).cloned();
+                    self.expect_kind(&TokenKind::Arrow)?;
+                    self.local_vars.insert(item_var.clone());
+                    if let Some(iv) = &index_var {
+                        self.local_vars.insert(iv.clone());
+                    }
+                    let body = if self.peek().kind == TokenKind::LParen
+                        && self.peek_n(1).kind == TokenKind::LBrace
+                    {
+                        self.bump();
+                        let obj = self.parse_expr()?;
+                        self.expect_kind(&TokenKind::RParen)?;
+                        obj
+                    } else if self.peek().kind == TokenKind::LBrace {
+                        self.parse_block_return_expr()?
+                    } else {
+                        self.parse_expr()?
+                    };
+                    self.local_vars.remove(&item_var);
+                    if let Some(iv) = &index_var {
+                        self.local_vars.remove(iv);
+                    }
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::ArrayMethod {
+                        target: Box::new(expr),
+                        kind,
+                        item_var,
+                        index_var,
+                        acc_var: None,
+                        body: Box::new(body),
+                        initial: None,
+                    };
+                }
+                "reduce" => {
+                    let (params, _) = self.parse_lambda_params()?;
+                    let acc_var = params.first().cloned().unwrap_or_else(|| "acc".into());
+                    let item_var = params.get(1).cloned().unwrap_or_else(|| "item".into());
+                    let index_var = params.get(2).cloned();
+                    self.expect_kind(&TokenKind::Arrow)?;
+                    self.local_vars.insert(acc_var.clone());
+                    self.local_vars.insert(item_var.clone());
+                    if let Some(iv) = &index_var {
+                        self.local_vars.insert(iv.clone());
+                    }
+                    let body = self.parse_expr()?;
+                    self.local_vars.remove(&acc_var);
+                    self.local_vars.remove(&item_var);
+                    if let Some(iv) = &index_var {
+                        self.local_vars.remove(iv);
+                    }
+                    let initial = if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                        Some(Box::new(self.parse_expr()?))
+                    } else {
+                        None
+                    };
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::ArrayMethod {
+                        target: Box::new(expr),
+                        kind: ArrayMethodKind::Reduce,
+                        item_var,
+                        index_var,
+                        acc_var: Some(acc_var),
+                        body: Box::new(body),
+                        initial,
+                    };
+                }
+                other => {
+                    return Err(
+                        self.err(format!("Unsupported method `.{other}(...)` in expression"))
+                    );
+                }
+            }
+        }
+        Ok(expr)
+    }
+
+    fn next_map_returns_jsx(&self) -> bool {
+        let mut i = 3usize;
+        let mut pdepth = 1isize;
+        while pdepth > 0 && self.peek_n(i).kind != TokenKind::Eof {
+            match self.peek_n(i).kind {
+                TokenKind::LParen => pdepth += 1,
+                TokenKind::RParen => pdepth -= 1,
+                TokenKind::Arrow if pdepth == 1 => {
+                    let mut k = i + 1;
+                    while matches!(self.peek_n(k).kind, TokenKind::LParen) {
+                        k += 1;
+                    }
+                    if self.peek_n(k).kind == TokenKind::LAngle {
+                        return true;
+                    }
+                    if self.peek_n(k).kind == TokenKind::LBrace {
+                        let mut b = k + 1;
+                        while self.peek_n(b).kind != TokenKind::Eof
+                            && !matches!(&self.peek_n(b).kind, TokenKind::Ident(s) if s == "return")
+                            && self.peek_n(b).kind != TokenKind::RBrace
+                        {
+                            b += 1;
+                        }
+                        if matches!(&self.peek_n(b).kind, TokenKind::Ident(s) if s == "return") {
+                            let mut r = b + 1;
+                            while self.peek_n(r).kind == TokenKind::LParen {
+                                r += 1;
+                            }
+                            return self.peek_n(r).kind == TokenKind::LAngle;
+                        }
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+fn substitute_local_var(expr: &mut ExprIr, name: &str, replacement: &ExprIr) {
+    match expr {
+        ExprIr::LocalVar(v) if v == name => {
+            *expr = replacement.clone();
+        }
+        ExprIr::Literal(_)
+        | ExprIr::LocalVar(_)
+        | ExprIr::StateRef(_)
+        | ExprIr::RefGet(_)
+        | ExprIr::OsProp(_)
+        | ExprIr::NativeAvailable { .. }
+        | ExprIr::RouterProp(_)
+        | ExprIr::EventValue => {}
+        ExprIr::UnaryNot(e)
+        | ExprIr::UnaryNeg(e)
+        | ExprIr::StrLen(e)
+        | ExprIr::JsonParse(e)
+        | ExprIr::JsonStringify(e)
+        | ExprIr::PropAccess { target: e, .. }
+        | ExprIr::NativeCall { arg: e, .. } => substitute_local_var(e, name, replacement),
+        ExprIr::Binary { left, right, .. } => {
+            substitute_local_var(left, name, replacement);
+            substitute_local_var(right, name, replacement);
+        }
+        ExprIr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            substitute_local_var(cond, name, replacement);
+            substitute_local_var(then_expr, name, replacement);
+            substitute_local_var(else_expr, name, replacement);
+        }
+        ExprIr::Nullish { left, right } => {
+            substitute_local_var(left, name, replacement);
+            substitute_local_var(right, name, replacement);
+        }
+        ExprIr::StorGet { key, default } => {
+            substitute_local_var(key, name, replacement);
+            substitute_local_var(default, name, replacement);
+        }
+        ExprIr::StorHas { key } => substitute_local_var(key, name, replacement),
+        ExprIr::ArrayLit(items) => {
+            for i in items {
+                match i {
+                    ArrayItemIr::Value(e) | ArrayItemIr::Spread(e) => {
+                        substitute_local_var(e, name, replacement)
+                    }
+                }
+            }
+        }
+        ExprIr::ObjectLit(entries) => {
+            for ent in entries {
+                match ent {
+                    ObjectEntryIr::Prop(_, e) | ObjectEntryIr::Spread(e) => {
+                        substitute_local_var(e, name, replacement)
+                    }
+                }
+            }
+        }
+        ExprIr::IndexAccess { target, index } => {
+            substitute_local_var(target, name, replacement);
+            substitute_local_var(index, name, replacement);
+        }
+        ExprIr::ArrayMethod {
+            target,
+            body,
+            initial,
+            ..
+        } => {
+            substitute_local_var(target, name, replacement);
+            substitute_local_var(body, name, replacement);
+            if let Some(init) = initial {
+                substitute_local_var(init, name, replacement);
+            }
+        }
+        ExprIr::StringMethod { target, args, .. } => {
+            substitute_local_var(target, name, replacement);
+            for a in args {
+                substitute_local_var(a, name, replacement);
+            }
+        }
+        ExprIr::Template(segs) => {
+            for seg in segs {
+                if let TextSegmentIr::Expr(e) = seg {
+                    substitute_local_var(e, name, replacement);
+                }
+            }
+        }
+    }
+}
+
+fn pingnative_compiler_eval_literal(expr: &ExprIr) -> Option<StateValue> {
+    match expr {
+        ExprIr::Literal(v) => Some(v.clone()),
+        ExprIr::ArrayLit(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                match item {
+                    ArrayItemIr::Value(e) => out.push(pingnative_compiler_eval_literal(e)?),
+                    ArrayItemIr::Spread(e) => {
+                        if let StateValue::Array(arr) = pingnative_compiler_eval_literal(e)? {
+                            out.extend(arr);
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(StateValue::Array(out))
+        }
+        ExprIr::ObjectLit(entries) => {
+            let mut map = BTreeMap::new();
+            for entry in entries {
+                match entry {
+                    ObjectEntryIr::Prop(k, e) => {
+                        map.insert(k.clone(), pingnative_compiler_eval_literal(e)?);
+                    }
+                    ObjectEntryIr::Spread(e) => {
+                        if let StateValue::Object(other) = pingnative_compiler_eval_literal(e)? {
+                            for (k, v) in other {
+                                map.insert(k, v);
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(StateValue::Object(map))
+        }
+        _ => None,
     }
 }
 
@@ -2716,38 +4594,6 @@ fn decode_jsx_entities(s: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
-}
-
-fn shift_expr_slots(expr: &mut ExprIr, offset: usize) {
-    if offset == 0 {
-        return;
-    }
-    match expr {
-        ExprIr::Literal(_) | ExprIr::OsProp(_) => {}
-        ExprIr::StateRef(slot) => *slot += offset,
-        ExprIr::UnaryNot(inner) | ExprIr::UnaryNeg(inner) => shift_expr_slots(inner, offset),
-        ExprIr::Binary { left, right, .. } => {
-            shift_expr_slots(left, offset);
-            shift_expr_slots(right, offset);
-        }
-        ExprIr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            shift_expr_slots(cond, offset);
-            shift_expr_slots(then_expr, offset);
-            shift_expr_slots(else_expr, offset);
-        }
-        ExprIr::StorGet { key, default } => {
-            shift_expr_slots(key, offset);
-            shift_expr_slots(default, offset);
-        }
-        ExprIr::StorHas { key } => shift_expr_slots(key, offset),
-        ExprIr::NativeAvailable { .. } | ExprIr::EventValue => {}
-        ExprIr::NativeCall { arg, .. } => shift_expr_slots(arg, offset),
-        ExprIr::StrLen(inner) => shift_expr_slots(inner, offset),
-    }
 }
 
 fn resolve_import_path(base_dir: &Path, spec: &str) -> Option<PathBuf> {
@@ -2813,11 +4659,20 @@ fn extract_module_exports(src: &str, tokens: &[Token], out: &mut LoadedImports) 
         derived_exprs: HashMap::new(),
         object_props: HashMap::new(),
         local_handlers: HashMap::new(),
+        local_vars: HashSet::new(),
+        contexts: HashMap::new(),
+        reducers: HashMap::new(),
+        router_vars: HashSet::new(),
+        params_vars: HashSet::new(),
+        search_params_vars: HashSet::new(),
+        active_catch_stack: Vec::new(),
         imported_components: HashMap::new(),
         imported_hooks: HashMap::new(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),
+        refs: Vec::new(),
+        effects: Vec::new(),
         events: Vec::new(),
         next_node_id: 1,
         next_event_id: 1,
@@ -2956,11 +4811,20 @@ fn parse_loaded_hook(
         derived_exprs: HashMap::new(),
         object_props: HashMap::new(),
         local_handlers: HashMap::new(),
+        local_vars: HashSet::new(),
+        contexts: HashMap::new(),
+        reducers: HashMap::new(),
+        router_vars: HashSet::new(),
+        params_vars: HashSet::new(),
+        search_params_vars: HashSet::new(),
+        active_catch_stack: Vec::new(),
         imported_components: HashMap::new(),
         imported_hooks: HashMap::new(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),
+        refs: Vec::new(),
+        effects: Vec::new(),
         events: Vec::new(),
         next_node_id: 1,
         next_event_id: 1,
@@ -3406,7 +5270,7 @@ fn optimize_node(node: &mut JsxNodeIr, target: CompileTarget) {
         }
         let is_frag = child.tag == "__fragment__";
         optimize_node(&mut child, target);
-        if is_frag && child.condition.is_none() {
+        if is_frag && child.condition.is_none() && child.repeat.is_none() {
             kept.extend(child.children);
         } else {
             kept.push(child);

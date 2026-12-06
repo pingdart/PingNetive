@@ -3,9 +3,53 @@
 use pingnative_runtime::{StateValue, SystemBarStyle};
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum ArrayItemIr {
+    Value(ExprIr),
+    Spread(ExprIr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObjectEntryIr {
+    Prop(String, ExprIr),
+    Spread(ExprIr),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayMethodKind {
+    Map,
+    Filter,
+    Find,
+    Some,
+    Every,
+    Reduce,
+    Includes,
+    Join,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringMethodKind {
+    Trim,
+    ToLowerCase,
+    ToUpperCase,
+    Includes,
+    StartsWith,
+    Split,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouterPropKind {
+    Pathname,
+    Param(String),
+    SearchParam(String),
+    CanGoBack,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExprIr {
     Literal(StateValue),
     StateRef(usize),
+    RefGet(usize),
+    LocalVar(String),
     OsProp(String),
     UnaryNot(Box<ExprIr>),
     UnaryNeg(Box<ExprIr>),
@@ -18,6 +62,10 @@ pub enum ExprIr {
         cond: Box<ExprIr>,
         then_expr: Box<ExprIr>,
         else_expr: Box<ExprIr>,
+    },
+    Nullish {
+        left: Box<ExprIr>,
+        right: Box<ExprIr>,
     },
     StorGet {
         key: Box<ExprIr>,
@@ -35,6 +83,34 @@ pub enum ExprIr {
         arg: Box<ExprIr>,
     },
     StrLen(Box<ExprIr>),
+    ArrayLit(Vec<ArrayItemIr>),
+    ObjectLit(Vec<ObjectEntryIr>),
+    PropAccess {
+        target: Box<ExprIr>,
+        prop: String,
+    },
+    IndexAccess {
+        target: Box<ExprIr>,
+        index: Box<ExprIr>,
+    },
+    ArrayMethod {
+        target: Box<ExprIr>,
+        kind: ArrayMethodKind,
+        item_var: String,
+        index_var: Option<String>,
+        acc_var: Option<String>,
+        body: Box<ExprIr>,
+        initial: Option<Box<ExprIr>>,
+    },
+    StringMethod {
+        target: Box<ExprIr>,
+        kind: StringMethodKind,
+        args: Vec<ExprIr>,
+    },
+    Template(Vec<TextSegmentIr>),
+    JsonParse(Box<ExprIr>),
+    JsonStringify(Box<ExprIr>),
+    RouterProp(RouterPropKind),
     EventValue,
 }
 
@@ -65,8 +141,37 @@ pub struct StateHookIr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct RefHookIr {
+    pub slot: usize,
+    pub var_name: String,
+    pub initial: StateValue,
+    pub initial_expr: Option<ExprIr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectIr {
+    pub slot: usize,
+    pub deps: Option<Vec<ExprIr>>,
+    pub actions: Vec<HandlerActionIr>,
+    pub cleanup: Vec<HandlerActionIr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum HandlerActionIr {
     SetState {
+        slot: usize,
+        value: ExprIr,
+    },
+    UpdateState {
+        slot: usize,
+        prev_var: String,
+        value: ExprIr,
+    },
+    PushArrayState {
+        slot: usize,
+        item: ExprIr,
+    },
+    SetRef {
         slot: usize,
         value: ExprIr,
     },
@@ -88,8 +193,13 @@ pub enum HandlerActionIr {
         method: String,
         arg: ExprIr,
         target_slot: usize,
+        resolve_event: Option<u32>,
         reject_event: Option<u32>,
     },
+    DispatchEvent(u32),
+    NavPush(ExprIr),
+    NavReplace(ExprIr),
+    NavBack,
     If {
         cond: ExprIr,
         then_actions: Vec<HandlerActionIr>,
@@ -110,8 +220,16 @@ pub enum TextSegmentIr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct JsxRepeatIr {
+    pub items: ExprIr,
+    pub item_var: String,
+    pub index_var: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct JsxNodeIr {
     pub id: u32,
+    pub key_expr: Option<ExprIr>,
     pub tag: String,
     pub class_name: String,
     pub class_segments: Vec<TextSegmentIr>,
@@ -122,7 +240,11 @@ pub struct JsxNodeIr {
     pub is_password: bool,
     pub placeholder: Option<String>,
     pub navigate_to: Option<String>,
+    pub navigate_href: Vec<TextSegmentIr>,
+    pub image_src: Vec<TextSegmentIr>,
+    pub svg_markup: Option<String>,
     pub condition: Option<ExprIr>,
+    pub repeat: Option<JsxRepeatIr>,
     pub system_bar: Option<SystemBarStyle>,
     pub text_segments: Vec<TextSegmentIr>,
     pub children: Vec<JsxNodeIr>,
@@ -132,6 +254,8 @@ pub struct JsxNodeIr {
 pub struct ComponentIr {
     pub name: String,
     pub states: Vec<StateHookIr>,
+    pub refs: Vec<RefHookIr>,
+    pub effects: Vec<EffectIr>,
     pub events: Vec<EventHandlerIr>,
     pub root: JsxNodeIr,
 }
@@ -150,6 +274,22 @@ impl ComponentIr {
                 offset_expr_slots(expr, offset);
             }
         }
+        for r in &mut cloned.refs {
+            r.slot += offset;
+            if let Some(expr) = &mut r.initial_expr {
+                offset_expr_slots(expr, offset);
+            }
+        }
+        for eff in &mut cloned.effects {
+            eff.slot += offset;
+            if let Some(deps) = &mut eff.deps {
+                for dep in deps {
+                    offset_expr_slots(dep, offset);
+                }
+            }
+            offset_actions_slots(&mut eff.actions, offset);
+            offset_actions_slots(&mut eff.cleanup, offset);
+        }
         for ev in &mut cloned.events {
             offset_actions_slots(&mut ev.actions, offset);
         }
@@ -164,6 +304,10 @@ impl ComponentIr {
             return self.clone();
         }
         let mut cloned = self.clone();
+        for eff in &mut cloned.effects {
+            offset_actions_events(&mut eff.actions, event_offset);
+            offset_actions_events(&mut eff.cleanup, event_offset);
+        }
         for ev in &mut cloned.events {
             ev.id += event_offset;
             offset_actions_events(&mut ev.actions, event_offset);
@@ -177,11 +321,18 @@ fn offset_actions_events(actions: &mut [HandlerActionIr], event_offset: u32) {
     for action in actions {
         match action {
             HandlerActionIr::NativeAsyncToSlot {
-                reject_event: Some(ev),
+                resolve_event,
+                reject_event,
                 ..
             } => {
-                *ev += event_offset;
+                if let Some(ev) = resolve_event {
+                    *ev += event_offset;
+                }
+                if let Some(ev) = reject_event {
+                    *ev += event_offset;
+                }
             }
+            HandlerActionIr::DispatchEvent(ev) => *ev += event_offset,
             HandlerActionIr::If {
                 then_actions,
                 else_actions,
@@ -214,10 +365,26 @@ fn offset_node_slots(node: &mut JsxNodeIr, offset: usize) {
     if let Some(slot) = &mut node.input_slot {
         *slot += offset;
     }
+    if let Some(key) = &mut node.key_expr {
+        offset_expr_slots(key, offset);
+    }
     if let Some(cond) = &mut node.condition {
         offset_expr_slots(cond, offset);
     }
+    if let Some(rep) = &mut node.repeat {
+        offset_expr_slots(&mut rep.items, offset);
+    }
     for seg in &mut node.class_segments {
+        if let TextSegmentIr::Expr(e) = seg {
+            offset_expr_slots(e, offset);
+        }
+    }
+    for seg in &mut node.navigate_href {
+        if let TextSegmentIr::Expr(e) = seg {
+            offset_expr_slots(e, offset);
+        }
+    }
+    for seg in &mut node.image_src {
         if let TextSegmentIr::Expr(e) = seg {
             offset_expr_slots(e, offset);
         }
@@ -235,7 +402,16 @@ fn offset_node_slots(node: &mut JsxNodeIr, offset: usize) {
 fn offset_actions_slots(actions: &mut [HandlerActionIr], offset: usize) {
     for action in actions {
         match action {
-            HandlerActionIr::SetState { slot, value } => {
+            HandlerActionIr::SetState { slot, value }
+            | HandlerActionIr::UpdateState { slot, value, .. } => {
+                *slot += offset;
+                offset_expr_slots(value, offset);
+            }
+            HandlerActionIr::PushArrayState { slot, item } => {
+                *slot += offset;
+                offset_expr_slots(item, offset);
+            }
+            HandlerActionIr::SetRef { slot, value } => {
                 *slot += offset;
                 offset_expr_slots(value, offset);
             }
@@ -244,7 +420,12 @@ fn offset_actions_slots(actions: &mut [HandlerActionIr], offset: usize) {
                 offset_expr_slots(value, offset);
             }
             HandlerActionIr::StorRemove { key } => offset_expr_slots(key, offset),
-            HandlerActionIr::StorClear => {}
+            HandlerActionIr::StorClear
+            | HandlerActionIr::DispatchEvent(_)
+            | HandlerActionIr::NavBack => {}
+            HandlerActionIr::NavPush(expr) | HandlerActionIr::NavReplace(expr) => {
+                offset_expr_slots(expr, offset);
+            }
             HandlerActionIr::NativeCall { arg, .. } => offset_expr_slots(arg, offset),
             HandlerActionIr::NativeAsyncToSlot {
                 arg, target_slot, ..
@@ -265,12 +446,24 @@ fn offset_actions_slots(actions: &mut [HandlerActionIr], offset: usize) {
     }
 }
 
-fn offset_expr_slots(expr: &mut ExprIr, offset: usize) {
+pub fn offset_expr_slots(expr: &mut ExprIr, offset: usize) {
+    if offset == 0 {
+        return;
+    }
     match expr {
-        ExprIr::Literal(_) | ExprIr::OsProp(_) => {}
-        ExprIr::StateRef(slot) => *slot += offset,
-        ExprIr::UnaryNot(inner) | ExprIr::UnaryNeg(inner) => offset_expr_slots(inner, offset),
-        ExprIr::Binary { left, right, .. } => {
+        ExprIr::Literal(_)
+        | ExprIr::LocalVar(_)
+        | ExprIr::OsProp(_)
+        | ExprIr::NativeAvailable { .. }
+        | ExprIr::RouterProp(_)
+        | ExprIr::EventValue => {}
+        ExprIr::StateRef(slot) | ExprIr::RefGet(slot) => *slot += offset,
+        ExprIr::UnaryNot(inner)
+        | ExprIr::UnaryNeg(inner)
+        | ExprIr::StrLen(inner)
+        | ExprIr::JsonParse(inner)
+        | ExprIr::JsonStringify(inner) => offset_expr_slots(inner, offset),
+        ExprIr::Binary { left, right, .. } | ExprIr::Nullish { left, right } => {
             offset_expr_slots(left, offset);
             offset_expr_slots(right, offset);
         }
@@ -288,7 +481,52 @@ fn offset_expr_slots(expr: &mut ExprIr, offset: usize) {
             offset_expr_slots(default, offset);
         }
         ExprIr::StorHas { key } => offset_expr_slots(key, offset),
-        ExprIr::NativeAvailable { .. } | ExprIr::EventValue => {}
-        ExprIr::NativeCall { arg, .. } | ExprIr::StrLen(arg) => offset_expr_slots(arg, offset),
+        ExprIr::NativeCall { arg, .. } => offset_expr_slots(arg, offset),
+        ExprIr::ArrayLit(items) => {
+            for item in items {
+                match item {
+                    ArrayItemIr::Value(e) | ArrayItemIr::Spread(e) => offset_expr_slots(e, offset),
+                }
+            }
+        }
+        ExprIr::ObjectLit(entries) => {
+            for entry in entries {
+                match entry {
+                    ObjectEntryIr::Prop(_, e) | ObjectEntryIr::Spread(e) => {
+                        offset_expr_slots(e, offset);
+                    }
+                }
+            }
+        }
+        ExprIr::PropAccess { target, .. } => offset_expr_slots(target, offset),
+        ExprIr::IndexAccess { target, index } => {
+            offset_expr_slots(target, offset);
+            offset_expr_slots(index, offset);
+        }
+        ExprIr::ArrayMethod {
+            target,
+            body,
+            initial,
+            ..
+        } => {
+            offset_expr_slots(target, offset);
+            offset_expr_slots(body, offset);
+            if let Some(init) = initial {
+                offset_expr_slots(init, offset);
+            }
+        }
+        ExprIr::StringMethod { target, args, .. } => {
+            offset_expr_slots(target, offset);
+            for a in args {
+                offset_expr_slots(a, offset);
+            }
+        }
+        ExprIr::Template(segs) => {
+            for seg in segs {
+                if let TextSegmentIr::Expr(e) = seg {
+                    offset_expr_slots(e, offset);
+                }
+            }
+        }
     }
 }

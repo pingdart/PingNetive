@@ -22,7 +22,10 @@ pub struct LayoutNode {
     pub rect: LayoutRect,
     pub style: Style,
     pub text: Option<String>,
+    pub image_src: Option<String>,
+    pub svg_markup: Option<String>,
     pub on_click: Option<EventId>,
+    pub on_click_nav: Option<String>,
     pub input_slot: Option<usize>,
     pub on_change: Option<EventId>,
     pub on_submit: Option<EventId>,
@@ -177,10 +180,14 @@ fn resolve_inherited_styles(
         .collect();
     RenderNode {
         id: node.id,
+        key: node.key.clone(),
         tag: node.tag.clone(),
         style,
         text: node.text.clone(),
+        image_src: node.image_src.clone(),
+        svg_markup: node.svg_markup.clone(),
         on_click: node.on_click,
+        on_click_nav: node.on_click_nav.clone(),
         input_slot: node.input_slot,
         on_change: node.on_change,
         on_submit: node.on_submit,
@@ -329,6 +336,10 @@ fn measure_intrinsic(node: &RenderNode, avail_w: Option<f32>, avail_h: Option<f3
         .unwrap_or_else(|| {
             if node.tag == "input" {
                 (160.0, effective_line_height(&node.style))
+            } else if node.image_src.is_some() {
+                (48.0, 48.0)
+            } else if node.svg_markup.is_some() {
+                (24.0, 24.0)
             } else {
                 (0.0, 0.0)
             }
@@ -538,7 +549,10 @@ fn layout_node(
             rect: LayoutRect::default(),
             style: node.style.clone(),
             text: None,
+            image_src: None,
+            svg_markup: None,
             on_click: None,
+            on_click_nav: None,
             input_slot: None,
             on_change: None,
             on_submit: None,
@@ -598,7 +612,10 @@ fn layout_node(
         },
         style: node.style.clone(),
         text: node.text.clone(),
+        image_src: node.image_src.clone(),
+        svg_markup: node.svg_markup.clone(),
         on_click: node.on_click,
+        on_click_nav: node.on_click_nav.clone(),
         input_slot: node.input_slot,
         on_change: node.on_change,
         on_submit: node.on_submit,

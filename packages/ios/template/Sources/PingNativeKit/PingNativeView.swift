@@ -27,6 +27,8 @@ public final class PingNativeView: UIView, UIKeyInput {
     }()
 
     private var engineHandle: OpaquePointer?
+    private let imageCache = NSCache<NSString, UIImage>()
+    private var pendingImageUrls = Set<String>()
 
     public var safeAreaTop: Bool = PingNativeAppConfig.safeAreaTop {
         didSet { setNeedsLayout(); setNeedsDisplay() }
@@ -368,6 +370,29 @@ public final class PingNativeView: UIView, UIKeyInput {
                     ctx.restoreGState()
                     clipDepth -= 1
                 }
+            case PING_CMD_DRAW_IMAGE:
+                if let cStr = cmd.text {
+                    let src = String(cString: cStr)
+                    let box = CGRect(x: CGFloat(cmd.x), y: CGFloat(cmd.y), width: CGFloat(cmd.width), height: CGFloat(cmd.height))
+                    let effR = min(CGFloat(cmd.border_radius), min(box.width * 0.5, box.height * 0.5))
+                    if let img = resolveImage(src: src) {
+                        ctx.saveGState()
+                        if effR > 0.5 {
+                            UIBezierPath(roundedRect: box, cornerRadius: effR).addClip()
+                        }
+                        img.draw(in: box)
+                        ctx.restoreGState()
+                    } else {
+                        UIColor(red: 0.89, green: 0.91, blue: 0.94, alpha: 1.0).setFill()
+                        UIBezierPath(roundedRect: box, cornerRadius: max(0, effR)).fill()
+                    }
+                }
+            case PING_CMD_DRAW_SVG:
+                if let cStr = cmd.text {
+                    let markup = String(cString: cStr)
+                    let box = CGRect(x: CGFloat(cmd.x), y: CGFloat(cmd.y), width: CGFloat(cmd.width), height: CGFloat(cmd.height))
+                    drawSvgMarkup(markup, in: box, ctx: ctx)
+                }
             default:
                 break
             }
@@ -377,6 +402,102 @@ public final class PingNativeView: UIView, UIKeyInput {
             clipDepth -= 1
         }
         ctx.restoreGState()
+    }
+
+    private func resolveImage(src: String) -> UIImage? {
+        if let cached = imageCache.object(forKey: src as NSString) {
+            return cached
+        }
+        if !src.hasPrefix("http://") && !src.hasPrefix("https://") {
+            let trimmed = src.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let ns = trimmed as NSString
+            let name = (ns.lastPathComponent as NSString).deletingPathExtension
+            let ext = ns.pathExtension
+            if let url = Bundle.main.url(forResource: name, withExtension: ext.isEmpty ? nil : ext),
+               let data = try? Data(contentsOf: url),
+               let img = UIImage(data: data) {
+                imageCache.setObject(img, forKey: src as NSString)
+                return img
+            }
+            return nil
+        }
+        if pendingImageUrls.contains(src) { return nil }
+        guard let url = URL(string: src) else { return nil }
+        pendingImageUrls.insert(src)
+        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            defer {
+                DispatchQueue.main.async {
+                    self?.pendingImageUrls.remove(src)
+                }
+            }
+            if let data = data, let img = UIImage(data: data) {
+                self?.imageCache.setObject(img, forKey: src as NSString)
+                DispatchQueue.main.async {
+                    self?.setNeedsDisplay()
+                }
+            }
+        }.resume()
+        return nil
+    }
+
+    private func drawSvgMarkup(_ markup: String, in box: CGRect, ctx: CGContext) {
+        var vx: CGFloat = 0; var vy: CGFloat = 0; var vw: CGFloat = 24; var vh: CGFloat = 24
+        if let r = markup.range(of: "viewBox\\s*=\\s*[\"']([^\"']+)[\"']", options: .regularExpression) {
+            let attrStr = String(markup[r])
+            if let q1 = attrStr.firstIndex(where: { $0 == "\"" || $0 == "'" }),
+               let q2 = attrStr.lastIndex(where: { $0 == "\"" || $0 == "'" }), q2 > q1 {
+                let inner = String(attrStr[attrStr.index(after: q1)..<q2])
+                let nums = inner.split { $0 == " " || $0 == "," }.compactMap { Double($0).map { CGFloat($0) } }
+                if nums.count == 4 && nums[2] > 0 && nums[3] > 0 {
+                    vx = nums[0]; vy = nums[1]; vw = nums[2]; vh = nums[3]
+                }
+            }
+        }
+        let sx = box.width / max(1, vw)
+        let sy = box.height / max(1, vh)
+        let uni = min(sx, sy)
+        let tx = { (x: CGFloat) -> CGFloat in box.minX + (x - vx) * sx }
+        let ty = { (y: CGFloat) -> CGFloat in box.minY + (y - vy) * sy }
+        func svgAttr(_ tag: String, _ name: String) -> String? {
+            let pat = "\(name)\\s*=\\s*[\"']([^\"']*)[\"']"
+            guard let r = tag.range(of: pat, options: .regularExpression) else { return nil }
+            let sub = String(tag[r])
+            guard let q1 = sub.firstIndex(where: { $0 == "\"" || $0 == "'" }),
+                  let q2 = sub.lastIndex(where: { $0 == "\"" || $0 == "'" }), q2 > q1 else { return nil }
+            return String(sub[sub.index(after: q1)..<q2])
+        }
+        func svgNum(_ tag: String, _ name: String, _ def: CGFloat) -> CGFloat {
+            svgAttr(tag, name).flatMap { Double($0).map { CGFloat($0) } } ?? def
+        }
+        let ns = markup as NSString
+        guard let tagRx = try? NSRegularExpression(pattern: "<(rect|circle|line)\\b([^>]*)>", options: .caseInsensitive) else { return }
+        for m in tagRx.matches(in: markup, range: NSRange(location: 0, length: ns.length)) {
+            let name = ns.substring(with: m.range(at: 1)).lowercased()
+            let attrs = ns.substring(with: m.range(at: 2))
+            let fill = svgAttr(attrs, "fill").flatMap { PingNativeView.colorFromHex($0) }
+            let stroke = svgAttr(attrs, "stroke").flatMap { PingNativeView.colorFromHex($0) }
+            let sw = svgNum(attrs, "stroke-width", 1.5) * uni
+            if name == "rect" {
+                let r = CGRect(x: tx(svgNum(attrs, "x", 0)), y: ty(svgNum(attrs, "y", 0)), width: svgNum(attrs, "width", vw) * sx, height: svgNum(attrs, "height", vh) * sy)
+                let p = UIBezierPath(roundedRect: r, cornerRadius: svgNum(attrs, "rx", 0) * uni)
+                if let c = fill { c.setFill(); p.fill() }
+                if let c = stroke { p.lineWidth = max(1, sw); c.setStroke(); p.stroke() }
+            } else if name == "circle" {
+                let cx = tx(svgNum(attrs, "cx", 0)); let cy = ty(svgNum(attrs, "cy", 0))
+                let cr = svgNum(attrs, "r", 1) * uni
+                let p = UIBezierPath(ovalIn: CGRect(x: cx - cr, y: cy - cr, width: cr * 2, height: cr * 2))
+                if let c = fill { c.setFill(); p.fill() }
+                if let c = stroke { p.lineWidth = max(1, sw); c.setStroke(); p.stroke() }
+            } else if name == "line" {
+                ctx.saveGState()
+                (stroke ?? .black).setStroke()
+                ctx.setLineWidth(max(1, sw))
+                ctx.move(to: CGPoint(x: tx(svgNum(attrs, "x1", 0)), y: ty(svgNum(attrs, "y1", 0))))
+                ctx.addLine(to: CGPoint(x: tx(svgNum(attrs, "x2", 0)), y: ty(svgNum(attrs, "y2", 0))))
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+        }
     }
 
     deinit {

@@ -1,4 +1,4 @@
-import { NativeModuleBase } from "./types";
+import { NativeModuleBase } from "./types.js";
 export interface BluetoothDevice {
     id: string;
     name?: string;

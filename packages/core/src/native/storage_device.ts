@@ -1,12 +1,12 @@
-import { os } from "../os";
-import { stor } from "../stor";
+import { os } from "../os.js";
+import { stor } from "../stor.js";
 import {
   callBridgeOrFallback,
   makeNativeModule,
   NativeModuleBase,
   queryBrowserPermission,
   unavailableError,
-} from "./types";
+} from "./types.js";
 
 export interface FilesystemModule extends NativeModuleBase {
   readFile(path: string): Promise<string>;

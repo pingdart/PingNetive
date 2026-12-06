@@ -196,6 +196,30 @@ impl LiveDevState {
                 DrawCommand::PopClip => {
                     out.push_str("POPCLIP\n");
                 }
+                DrawCommand::DrawImage {
+                    rect,
+                    src,
+                    border_radius,
+                } => {
+                    let escaped = src
+                        .replace('\\', "\\\\")
+                        .replace('\r', "\\r")
+                        .replace('\n', "\\n");
+                    out.push_str(&format!(
+                        "IMG {} {} {} {} {} {}\n",
+                        rect.x, rect.y, rect.width, rect.height, border_radius, escaped
+                    ));
+                }
+                DrawCommand::DrawSvg { rect, markup } => {
+                    let escaped = markup
+                        .replace('\\', "\\\\")
+                        .replace('\r', "\\r")
+                        .replace('\n', "\\n");
+                    out.push_str(&format!(
+                        "SVG {} {} {} {} {}\n",
+                        rect.x, rect.y, rect.width, rect.height, escaped
+                    ));
+                }
             }
         }
         for nc in self.engine.drain_native_calls() {

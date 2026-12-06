@@ -2,14 +2,18 @@ package dev.pingnative
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Build
 import android.text.InputType
 import android.util.Log
+import android.util.LruCache
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -101,6 +105,9 @@ class PingNativeSurfaceView(context: Context) : View(context) {
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val safeAreaPaint = Paint()
     private val assetTypefaceCache = mutableMapOf<String, Typeface>()
+    private val imageBitmapCache = LruCache<String, Bitmap>(64)
+    private val imagePending = mutableSetOf<String>()
+    private val imageExecutor: ExecutorService = Executors.newFixedThreadPool(2)
     private val customRegularTypeface: Typeface? = loadAssetTypeface(PingNativeAppConfig.FONT_REGULAR_ASSET)
     private val customBoldTypeface: Typeface? = loadAssetTypeface(PingNativeAppConfig.FONT_BOLD_ASSET)
 
@@ -208,6 +215,23 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         ) : DevDrawCmd()
 
         data object PopClip : DevDrawCmd()
+
+        data class DrawImage(
+            val x: Float,
+            val y: Float,
+            val w: Float,
+            val h: Float,
+            val radius: Float,
+            val src: String,
+        ) : DevDrawCmd()
+
+        data class DrawSvg(
+            val x: Float,
+            val y: Float,
+            val w: Float,
+            val h: Float,
+            val markup: String,
+        ) : DevDrawCmd()
     }
 
     private data class DevNativeCall(
@@ -512,6 +536,35 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                 }
                 line == "POPCLIP" -> {
                     cmds.add(DevDrawCmd.PopClip)
+                }
+                line.startsWith("IMG ") -> {
+                    val p = line.split(" ", limit = 7)
+                    if (p.size >= 7) {
+                        cmds.add(
+                            DevDrawCmd.DrawImage(
+                                p[1].toFloatOrNull() ?: 0f,
+                                p[2].toFloatOrNull() ?: 0f,
+                                p[3].toFloatOrNull() ?: 0f,
+                                p[4].toFloatOrNull() ?: 0f,
+                                p[5].toFloatOrNull() ?: 0f,
+                                unescapeDevText(p[6]),
+                            )
+                        )
+                    }
+                }
+                line.startsWith("SVG ") -> {
+                    val p = line.split(" ", limit = 6)
+                    if (p.size >= 6) {
+                        cmds.add(
+                            DevDrawCmd.DrawSvg(
+                                p[1].toFloatOrNull() ?: 0f,
+                                p[2].toFloatOrNull() ?: 0f,
+                                p[3].toFloatOrNull() ?: 0f,
+                                p[4].toFloatOrNull() ?: 0f,
+                                unescapeDevText(p[5]),
+                            )
+                        )
+                    }
                 }
                 line.startsWith("NC ") -> {
                     val p = line.split(" ", limit = 4)
@@ -964,6 +1017,248 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         canvas.drawText(text, drawX, baselineY, textPaint)
     }
 
+    private fun resolveBitmap(src: String): Bitmap? {
+        imageBitmapCache.get(src)?.let { return it }
+        if (!src.startsWith("http://") && !src.startsWith("https://")) {
+            val rel = src.trimStart('/')
+            for (cand in listOf("public/$rel", rel)) {
+                try {
+                    context.assets.open(cand).use { stream ->
+                        val bmp = BitmapFactory.decodeStream(stream)
+                        if (bmp != null) {
+                            imageBitmapCache.put(src, bmp)
+                            return bmp
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            return null
+        }
+        synchronized(imagePending) {
+            if (!imagePending.add(src)) return null
+        }
+        imageExecutor.execute {
+            try {
+                val conn = (URL(src).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                }
+                if (conn.responseCode in 200..399) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { bmp ->
+                        imageBitmapCache.put(src, bmp)
+                        postInvalidate()
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Exception) {
+            } finally {
+                synchronized(imagePending) {
+                    imagePending.remove(src)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun drawImageCommand(
+        canvas: Canvas,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        radius: Float,
+        src: String,
+    ) {
+        val effR = min(radius, min(w * 0.5f, h * 0.5f)).coerceAtLeast(0f)
+        rect.set(x, y, x + w, y + h)
+        val bmp = resolveBitmap(src)
+        if (bmp != null) {
+            canvas.save()
+            if (effR > 0.5f) {
+                val clipPath = Path().apply { addRoundRect(rect, effR, effR, Path.Direction.CW) }
+                canvas.clipPath(clipPath)
+            }
+            canvas.drawBitmap(bmp, null, rect, null)
+            canvas.restore()
+        } else {
+            drawFillRect(canvas, x, y, w, h, effR, 0xFFE2E8F0.toInt())
+        }
+    }
+
+    private fun drawSvgCommand(
+        canvas: Canvas,
+        x: Float,
+        y: Float,
+        w: Float,
+        h: Float,
+        markup: String,
+    ) {
+        var viewX = 0f
+        var viewY = 0f
+        var viewW = 24f
+        var viewH = 24f
+        Regex("viewBox\\s*=\\s*[\"']([^\"']+)[\"']").find(markup)?.groupValues?.getOrNull(1)?.let { vb ->
+            val nums = vb.trim().split(Regex("[\\s,]+")).mapNotNull { it.toFloatOrNull() }
+            if (nums.size == 4 && nums[2] > 0f && nums[3] > 0f) {
+                viewX = nums[0]; viewY = nums[1]; viewW = nums[2]; viewH = nums[3]
+            }
+        }
+        val sx = w / max(1f, viewW)
+        val sy = h / max(1f, viewH)
+        val uniform = min(sx, sy)
+        val tx = { px: Float -> x + (px - viewX) * sx }
+        val ty = { py: Float -> y + (py - viewY) * sy }
+
+        fun attr(tag: String, name: String): String? =
+            Regex("$name\\s*=\\s*[\"']([^\"']*)[\"']").find(tag)?.groupValues?.getOrNull(1)
+        fun paintColor(raw: String?): Int? {
+            val v = raw?.trim() ?: return null
+            if (v.equals("none", true) || v.isEmpty()) return null
+            if (v.equals("currentColor", true)) return Color.BLACK
+            return try { Color.parseColor(v) } catch (_: Exception) { null }
+        }
+
+        Regex("<(rect|circle|ellipse|line|polyline|polygon|path)\\b([^>]*)>", RegexOption.IGNORE_CASE)
+            .findAll(markup)
+            .forEach { m ->
+                val name = m.groupValues[1].lowercase()
+                val attrs = m.groupValues[2]
+                val fill = paintColor(attr(attrs, "fill"))
+                val stroke = paintColor(attr(attrs, "stroke"))
+                val sw = (attr(attrs, "stroke-width")?.toFloatOrNull() ?: 1.5f) * uniform
+                when (name) {
+                    "rect" -> {
+                        val rx = tx(attr(attrs, "x")?.toFloatOrNull() ?: 0f)
+                        val ry = ty(attr(attrs, "y")?.toFloatOrNull() ?: 0f)
+                        val rw = (attr(attrs, "width")?.toFloatOrNull() ?: viewW) * sx
+                        val rh = (attr(attrs, "height")?.toFloatOrNull() ?: viewH) * sy
+                        val cr = (attr(attrs, "rx")?.toFloatOrNull() ?: 0f) * uniform
+                        (fill ?: if (stroke == null) Color.BLACK else null)?.let { c ->
+                            drawFillRect(canvas, rx, ry, rw, rh, cr, c)
+                        }
+                        stroke?.let { c -> drawStrokeRect(canvas, rx, ry, rw, rh, cr, sw, c) }
+                    }
+                    "circle" -> {
+                        val cx = tx(attr(attrs, "cx")?.toFloatOrNull() ?: 0f)
+                        val cy = ty(attr(attrs, "cy")?.toFloatOrNull() ?: 0f)
+                        val r = (attr(attrs, "r")?.toFloatOrNull() ?: 1f) * uniform
+                        (fill ?: if (stroke == null) Color.BLACK else null)?.let { c ->
+                            fillPaint.color = c
+                            canvas.drawCircle(cx, cy, r, fillPaint)
+                        }
+                        stroke?.let { c ->
+                            strokePaint.color = c
+                            strokePaint.strokeWidth = sw.coerceAtLeast(1f)
+                            canvas.drawCircle(cx, cy, r, strokePaint)
+                        }
+                    }
+                    "line" -> {
+                        val x1 = tx(attr(attrs, "x1")?.toFloatOrNull() ?: 0f)
+                        val y1 = ty(attr(attrs, "y1")?.toFloatOrNull() ?: 0f)
+                        val x2 = tx(attr(attrs, "x2")?.toFloatOrNull() ?: 0f)
+                        val y2 = ty(attr(attrs, "y2")?.toFloatOrNull() ?: 0f)
+                        strokePaint.color = stroke ?: Color.BLACK
+                        strokePaint.strokeWidth = sw.coerceAtLeast(1f)
+                        canvas.drawLine(x1, y1, x2, y2, strokePaint)
+                    }
+                    "polyline", "polygon" -> {
+                        val nums = attr(attrs, "points")?.trim()?.split(Regex("[\\s,]+"))?.mapNotNull { it.toFloatOrNull() } ?: emptyList()
+                        if (nums.size >= 4) {
+                            val path = Path()
+                            path.moveTo(tx(nums[0]), ty(nums[1]))
+                            var idx = 2
+                            while (idx + 1 < nums.size) {
+                                path.lineTo(tx(nums[idx]), ty(nums[idx + 1]))
+                                idx += 2
+                            }
+                            if (name == "polygon") path.close()
+                            fill?.let { c -> fillPaint.color = c; canvas.drawPath(path, fillPaint) }
+                            (stroke ?: if (fill == null) Color.BLACK else null)?.let { c ->
+                                strokePaint.color = c
+                                strokePaint.strokeWidth = sw.coerceAtLeast(1f)
+                                canvas.drawPath(path, strokePaint)
+                            }
+                        }
+                    }
+                    "path" -> {
+                        val d = attr(attrs, "d") ?: return@forEach
+                        val path = parseSvgPathData(d, tx, ty)
+                        fill?.let { c -> fillPaint.color = c; canvas.drawPath(path, fillPaint) }
+                        (stroke ?: if (fill == null) Color.BLACK else null)?.let { c ->
+                            strokePaint.color = c
+                            strokePaint.strokeWidth = sw.coerceAtLeast(1f)
+                            canvas.drawPath(path, strokePaint)
+                        }
+                    }
+                }
+            }
+    }
+
+    private fun parseSvgPathData(d: String, tx: (Float) -> Float, ty: (Float) -> Float): Path {
+        val path = Path()
+        val toks = Regex("[a-zA-Z]|[-+]?(?:\\d*\\.\\d+|\\d+)(?:[eE][-+]?\\d+)?").findAll(d).map { it.value }.toList()
+        var idx = 0
+        var cmd = 'M'
+        var cx = 0f; var cy = 0f
+        fun nextNum(): Float? = toks.getOrNull(idx)?.toFloatOrNull()?.also { idx++ }
+        while (idx < toks.size) {
+            val t = toks[idx]
+            if (t.length == 1 && t[0].isLetter()) {
+                cmd = t[0]
+                idx++
+                if (cmd == 'Z' || cmd == 'z') {
+                    path.close()
+                }
+                continue
+            }
+            when (cmd) {
+                'M', 'm' -> {
+                    val nx = nextNum() ?: break; val ny = nextNum() ?: break
+                    cx = if (cmd == 'm') cx + nx else nx
+                    cy = if (cmd == 'm') cy + ny else ny
+                    path.moveTo(tx(cx), ty(cy))
+                    cmd = if (cmd == 'm') 'l' else 'L'
+                }
+                'L', 'l' -> {
+                    val nx = nextNum() ?: break; val ny = nextNum() ?: break
+                    cx = if (cmd == 'l') cx + nx else nx
+                    cy = if (cmd == 'l') cy + ny else ny
+                    path.lineTo(tx(cx), ty(cy))
+                }
+                'H', 'h' -> {
+                    val nx = nextNum() ?: break
+                    cx = if (cmd == 'h') cx + nx else nx
+                    path.lineTo(tx(cx), ty(cy))
+                }
+                'V', 'v' -> {
+                    val ny = nextNum() ?: break
+                    cy = if (cmd == 'v') cy + ny else ny
+                    path.lineTo(tx(cx), ty(cy))
+                }
+                'Q', 'q' -> {
+                    val x1 = nextNum() ?: break; val y1 = nextNum() ?: break
+                    val x2 = nextNum() ?: break; val y2 = nextNum() ?: break
+                    val ax1 = if (cmd == 'q') cx + x1 else x1; val ay1 = if (cmd == 'q') cy + y1 else y1
+                    cx = if (cmd == 'q') cx + x2 else x2; cy = if (cmd == 'q') cy + y2 else y2
+                    path.quadTo(tx(ax1), ty(ay1), tx(cx), ty(cy))
+                }
+                'C', 'c' -> {
+                    val x1 = nextNum() ?: break; val y1 = nextNum() ?: break
+                    val x2 = nextNum() ?: break; val y2 = nextNum() ?: break
+                    val x3 = nextNum() ?: break; val y3 = nextNum() ?: break
+                    val ax1 = if (cmd == 'c') cx + x1 else x1; val ay1 = if (cmd == 'c') cy + y1 else y1
+                    val ax2 = if (cmd == 'c') cx + x2 else x2; val ay2 = if (cmd == 'c') cy + y2 else y2
+                    cx = if (cmd == 'c') cx + x3 else x3; cy = if (cmd == 'c') cy + y3 else y3
+                    path.cubicTo(tx(ax1), ty(ay1), tx(ax2), ty(ay2), tx(cx), ty(cy))
+                }
+                else -> idx++
+            }
+        }
+        return path
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         canvas.drawColor(Color.WHITE)
@@ -1014,6 +1309,10 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                             clipDepth--
                         }
                     }
+                    is DevDrawCmd.DrawImage ->
+                        drawImageCommand(canvas, cmd.x, cmd.y, cmd.w, cmd.h, cmd.radius, cmd.src)
+                    is DevDrawCmd.DrawSvg ->
+                        drawSvgCommand(canvas, cmd.x, cmd.y, cmd.w, cmd.h, cmd.markup)
                 }
             }
             while (clipDepth > 0) {
@@ -1061,6 +1360,14 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                             clipDepth--
                         }
                     }
+                    5 -> {
+                        val src = PingNativeBridge.nativeCommandText(handle, i) ?: continue
+                        drawImageCommand(canvas, x, y, w, h, radius, src)
+                    }
+                    6 -> {
+                        val markup = PingNativeBridge.nativeCommandText(handle, i) ?: continue
+                        drawSvgCommand(canvas, x, y, w, h, markup)
+                    }
                 }
             }
             while (clipDepth > 0) {
@@ -1078,6 +1385,7 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         devPollThread?.interrupt()
         devPollThread = null
         devTouchExecutor.shutdownNow()
+        imageExecutor.shutdownNow()
         if (engineHandle != 0L) {
             PingNativeBridge.nativeDestroy(engineHandle)
             engineHandle = 0L

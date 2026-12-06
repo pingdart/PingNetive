@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
-export { os, type PingOS } from "./os";
-export { stor, storage, type PingStorage, type StorPrimitive } from "./stor";
+export { os, type PingOS } from "./os.js";
+export { stor, storage, type PingStorage, type StorPrimitive } from "./stor.js";
 export {
   native,
   NativeApiError,
@@ -13,7 +13,7 @@ export {
   type PermissionState,
   type PingNativeBridgeHandler,
   type PingNativeModules,
-} from "./native";
+} from "./native/index.js";
 
 export type NativePermissionName =
   | "camera"

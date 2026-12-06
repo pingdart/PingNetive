@@ -206,13 +206,25 @@ fn coerce_to_default_kind(found: &StateValue, default: &StateValue) -> StateValu
     match default {
         StateValue::Int(_) => StateValue::Int(found.as_i64()),
         StateValue::Bool(_) => StateValue::Bool(found.as_bool()),
-        StateValue::Float(_) => match found {
-            StateValue::Float(f) => StateValue::Float(*f),
-            StateValue::Int(i) => StateValue::Float(*i as f64),
-            StateValue::Text(s) => StateValue::Float(s.parse().unwrap_or(0.0)),
-            StateValue::Bool(b) => StateValue::Float(if *b { 1.0 } else { 0.0 }),
-        },
+        StateValue::Float(_) => StateValue::Float(found.as_f64()),
         StateValue::Text(_) => StateValue::Text(found.display()),
+        StateValue::Array(_) => match found {
+            StateValue::Array(_) => found.clone(),
+            StateValue::Text(s) => crate::json::parse_json(s)
+                .ok()
+                .filter(|v| matches!(v, StateValue::Array(_)))
+                .unwrap_or_else(|| default.clone()),
+            _ => default.clone(),
+        },
+        StateValue::Object(_) => match found {
+            StateValue::Object(_) => found.clone(),
+            StateValue::Text(s) => crate::json::parse_json(s)
+                .ok()
+                .filter(|v| matches!(v, StateValue::Object(_)))
+                .unwrap_or_else(|| default.clone()),
+            _ => default.clone(),
+        },
+        StateValue::Null => found.clone(),
     }
 }
 
@@ -259,6 +271,9 @@ fn format_storage_line(key: &str, value: &StateValue) -> String {
         StateValue::Int(i) => ('i', i.to_string()),
         StateValue::Float(f) => ('f', f.to_string()),
         StateValue::Bool(b) => ('b', b.to_string()),
+        StateValue::Null | StateValue::Array(_) | StateValue::Object(_) => {
+            ('j', crate::json::stringify_json(value))
+        }
     };
     format!("{}\t{tag}\t{}\n", escape_field(key), escape_field(&raw))
 }
@@ -273,6 +288,7 @@ fn parse_storage_line(line: &str) -> Option<(String, StateValue)> {
         "i" => StateValue::Int(raw.parse().ok()?),
         "f" => StateValue::Float(raw.parse().ok()?),
         "b" => StateValue::Bool(raw == "true" || raw == "1"),
+        "j" => crate::json::parse_json(&raw).ok()?,
         _ => StateValue::Text(raw),
     };
     Some((key, val))
@@ -303,6 +319,13 @@ mod tests {
 
         assert!(s2.remove("font"));
         assert!(!s2.has("font"));
+
+        let structured =
+            StateValue::parse_json(r#"{"user":"Ada","tags":["admin","crm"]}"#).unwrap();
+        assert!(s2.set("profile", structured.clone()));
+        let mut s3 = Stor::default();
+        s3.set_dir(dir.clone());
+        assert_eq!(s3.get_value("profile", StateValue::Null), structured);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -18,6 +18,8 @@ typedef enum {
     PING_CMD_DRAW_TEXT = 2,
     PING_CMD_PUSH_CLIP = 3,
     PING_CMD_POP_CLIP = 4,
+    PING_CMD_DRAW_IMAGE = 5,
+    PING_CMD_DRAW_SVG = 6,
 } CCommandKind;
 
 typedef struct {

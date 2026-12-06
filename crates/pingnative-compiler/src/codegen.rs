@@ -7,7 +7,10 @@ use std::path::Path;
 
 use pingnative_runtime::{StateValue, SystemBarStyle};
 
-use crate::ir::{BinOp, ComponentIr, ExprIr, HandlerActionIr, JsxNodeIr, TextSegmentIr};
+use crate::ir::{
+    ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, ExprIr, HandlerActionIr, JsxNodeIr,
+    ObjectEntryIr, RouterPropKind, StringMethodKind, TextSegmentIr,
+};
 
 #[derive(Debug, Clone)]
 pub struct AppRouteCodegen {
@@ -26,7 +29,7 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
     let struct_name = format!("{}NativeApp", sanitize_ident(&ir.name));
     let uses_state_val = ir_uses_state_value(ir);
     let state_value_import = if uses_state_val { ", StateValue" } else { "" };
-    let init_state_arg = if ir.states.is_empty() {
+    let init_state_arg = if ir.states.is_empty() && ir.refs.is_empty() {
         "_state"
     } else {
         "state"
@@ -55,6 +58,15 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
         out,
         "    fn init_state(&self, {init_state_arg}: &mut StateStore) {{"
     );
+    for r in &ir.refs {
+        if let Some(expr) = &r.initial_expr {
+            let expr_rust = emit_expr_value(expr, ir);
+            let _ = writeln!(out, "        state.init_ref({}, {expr_rust});", r.slot);
+        } else {
+            let lit = emit_state_value(&r.initial);
+            let _ = writeln!(out, "        state.init_ref({}, {lit});", r.slot);
+        }
+    }
     for hook in &ir.states {
         if let Some(expr) = &hook.initial_expr {
             let expr_rust = emit_expr_value(expr, ir);
@@ -73,7 +85,7 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
         "    fn render(&self, state: &StateStore) -> RenderNode {{"
     );
     let _ = writeln!(out, "        let _ = state;");
-    emit_node_builder(&mut out, &ir.root, 2, ir, nav_routes);
+    emit_node_builder(&mut out, &ir.root, 2, ir, nav_routes, None);
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
 
@@ -91,6 +103,56 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
     let _ = writeln!(out, "            _ => {{}}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
+
+    if !ir.effects.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "    fn sync_effects(&mut self, state: &mut StateStore) {{"
+        );
+        for eff in &ir.effects {
+            if let Some(deps) = &eff.deps {
+                let dep_vec: Vec<String> = deps.iter().map(|d| emit_expr_value(d, ir)).collect();
+                let _ = writeln!(
+                    out,
+                    "        let __deps_{}: [StateValue; {}] = [{}];",
+                    eff.slot,
+                    dep_vec.len(),
+                    dep_vec.join(", ")
+                );
+                let _ = writeln!(
+                    out,
+                    "        if state.should_run_effect({}, Some(&__deps_{})) {{",
+                    eff.slot, eff.slot
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        if state.should_run_effect({}, None) {{",
+                    eff.slot
+                );
+            }
+            emit_actions(&mut out, &eff.actions, 3, ir);
+            let _ = writeln!(out, "        }}");
+        }
+        let _ = writeln!(out, "    }}");
+
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "    fn unmount_effects(&mut self, state: &mut StateStore) {{"
+        );
+        for eff in &ir.effects {
+            let _ = writeln!(
+                out,
+                "        if state.mark_effect_unmounted({}) {{",
+                eff.slot
+            );
+            emit_actions(&mut out, &eff.cleanup, 3, ir);
+            let _ = writeln!(out, "        }}");
+        }
+        let _ = writeln!(out, "    }}");
+    }
     let _ = writeln!(out, "}}");
 
     out
@@ -103,6 +165,31 @@ fn emit_actions(out: &mut String, actions: &[HandlerActionIr], indent: usize, ir
             HandlerActionIr::SetState { slot, value } => {
                 let expr = emit_expr_value(value, ir);
                 let _ = writeln!(out, "{pad}state.set({slot}, {expr});");
+            }
+            HandlerActionIr::UpdateState {
+                slot,
+                prev_var,
+                value,
+            } => {
+                let val_expr = emit_expr_value(value, ir);
+                let safe_var = sanitize_local_ident(prev_var);
+                let _ = writeln!(out, "{pad}{{");
+                let _ = writeln!(out, "{pad}    let {safe_var} = state.get({slot}).clone();");
+                let _ = writeln!(out, "{pad}    let __next = {val_expr};");
+                let _ = writeln!(out, "{pad}    state.set({slot}, __next);");
+                let _ = writeln!(out, "{pad}}}");
+            }
+            HandlerActionIr::PushArrayState { slot, item } => {
+                let item_expr = emit_expr_value(item, ir);
+                let _ = writeln!(
+                    out,
+                    "{pad}let __pushed = state.get({slot}).push_item({item_expr});"
+                );
+                let _ = writeln!(out, "{pad}state.set({slot}, __pushed);");
+            }
+            HandlerActionIr::SetRef { slot, value } => {
+                let expr = emit_expr_value(value, ir);
+                let _ = writeln!(out, "{pad}state.set_ref({slot}, {expr});");
             }
             HandlerActionIr::StorSet { key, value } => {
                 let k = emit_expr_display(key, ir);
@@ -132,20 +219,50 @@ fn emit_actions(out: &mut String, actions: &[HandlerActionIr], indent: usize, ir
                 method,
                 arg,
                 target_slot,
+                resolve_event,
                 reject_event,
             } => {
                 let a = emit_expr_display(arg, ir);
-                if let Some(rej) = reject_event {
-                    let _ = writeln!(
-                        out,
-                        "{pad}state.native_call_async_with_catch({module:?}, {method:?}, &({a}).to_string(), {target_slot}, Some({rej}));"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{pad}state.native_call_async({module:?}, {method:?}, &({a}).to_string(), {target_slot});"
-                    );
+                match (resolve_event, reject_event) {
+                    (Some(res), Some(rej)) => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}state.native_call_async_chained({module:?}, {method:?}, &({a}).to_string(), {target_slot}, Some({res}), Some({rej}));"
+                        );
+                    }
+                    (Some(res), None) => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}state.native_call_async_chained({module:?}, {method:?}, &({a}).to_string(), {target_slot}, Some({res}), None);"
+                        );
+                    }
+                    (None, Some(rej)) => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}state.native_call_async_with_catch({module:?}, {method:?}, &({a}).to_string(), {target_slot}, Some({rej}));"
+                        );
+                    }
+                    (None, None) => {
+                        let _ = writeln!(
+                            out,
+                            "{pad}state.native_call_async({module:?}, {method:?}, &({a}).to_string(), {target_slot});"
+                        );
+                    }
                 }
+            }
+            HandlerActionIr::DispatchEvent(ev) => {
+                let _ = writeln!(out, "{pad}state.native.push_deferred_event({ev});");
+            }
+            HandlerActionIr::NavPush(url) => {
+                let u = emit_expr_display(url, ir);
+                let _ = writeln!(out, "{pad}state.nav_push(({u}).to_string());");
+            }
+            HandlerActionIr::NavReplace(url) => {
+                let u = emit_expr_display(url, ir);
+                let _ = writeln!(out, "{pad}state.nav_replace(({u}).to_string());");
+            }
+            HandlerActionIr::NavBack => {
+                let _ = writeln!(out, "{pad}state.nav_back();");
             }
             HandlerActionIr::If {
                 cond,
@@ -241,6 +358,10 @@ pub fn emit_full_app_crate(
         .join("pingnative-renderer")
         .to_string_lossy()
         .replace('\\', "/");
+    let router_path = workspace_crates_dir
+        .join("pingnative-router")
+        .to_string_lossy()
+        .replace('\\', "/");
     let css_path = workspace_crates_dir
         .join("pingnative-css")
         .to_string_lossy()
@@ -259,6 +380,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 pingnative-css = {{ path = "{css_path}" }}
+pingnative-router = {{ path = "{router_path}" }}
 pingnative-runtime = {{ path = "{runtime_path}" }}
 pingnative-renderer = {{ path = "{renderer_path}" }}
 "#
@@ -273,17 +395,23 @@ pingnative-renderer = {{ path = "{renderer_path}" }}
     let mut page_modules = String::new();
     let mut init_calls = String::new();
     let mut route_meta = String::new();
+    let mut route_patterns = String::new();
     let mut render_arms = String::new();
     let mut dispatch_arms = String::new();
+    let mut sync_arms = String::new();
+    let mut unmount_arms = String::new();
     let mut next_slot_offset = 0usize;
 
     for (idx, r) in routes.iter().enumerate() {
         let sys_bar_expr = format_opt_system_bar(&r.system_bar);
-        let _ = writeln!(
-            route_meta,
-            "            ({:?}, {:?}),",
-            r.route_path, r.label
-        );
+        if !r.route_path.contains(':') && !r.route_path.contains('*') {
+            let _ = writeln!(
+                route_meta,
+                "            ({idx}usize, {:?}, {:?}),",
+                r.route_path, r.label
+            );
+        }
+        let _ = writeln!(route_patterns, "    {:?},", r.route_path);
         if let Some(raw_ir) = &r.aot_ir {
             let shifted_ir = raw_ir.with_slot_offset(next_slot_offset);
             next_slot_offset += shifted_ir.states.len().max(1);
@@ -302,6 +430,14 @@ pingnative-renderer = {{ path = "{renderer_path}" }}
             let _ = writeln!(
                 dispatch_arms,
                 "            {idx} => {mod_name}::{struct_name}.dispatch(event, state),"
+            );
+            let _ = writeln!(
+                sync_arms,
+                "            {idx} => {mod_name}::{struct_name}.sync_effects(state),"
+            );
+            let _ = writeln!(
+                unmount_arms,
+                "            {idx} => {mod_name}::{struct_name}.unmount_effects(state),"
             );
         } else {
             let _ = writeln!(
@@ -330,26 +466,25 @@ pingnative-renderer = {{ path = "{renderer_path}" }}
         }
         if !shifted_nav.events.is_empty() {
             navbar_dispatch = format!(
-                "        if event.0 >= 20000 {{\n            navbar_comp::{struct_name}.dispatch(event, state);\n            Self::bump_rev(state);\n            return;\n        }}\n"
+                "        if event.0 >= 20000 {{\n            navbar_comp::{struct_name}.dispatch(event, state);\n            Self::apply_pending_nav(self, state);\n            Self::bump_rev(state);\n            return;\n        }}\n"
             );
         }
         format!("navbar_comp::{struct_name}.render(state)")
     } else {
-        r#"let routes: [(&str, &str); {route_count}] = [
+        r#"let nav_items: &[(usize, &str, &str)] = &[
 {route_meta}        ];
-        let nav_buttons: Vec<RenderNode> = routes
+        let nav_buttons: Vec<RenderNode> = nav_items
             .iter()
-            .enumerate()
-            .map(|(idx, (_, label))| {
-                let active = idx == self.active_route_idx;
+            .map(|(idx, _, label)| {
+                let active = *idx == self.active_route_idx;
                 let cls = if active {
                     "bg-blue-600 text-white px-2 py-2 rounded-lg text-xs font-semibold"
                 } else {
                     "bg-white text-slate-600 px-2 py-2 rounded-lg text-xs"
                 };
-                RenderNode::element(8100 + idx as u32, "button", cls)
+                RenderNode::element(8100 + *idx as u32, "button", cls)
                     .with_text(*label)
-                    .with_on_click(EventId(EVENT_NAV_BASE + idx as u32))
+                    .with_on_click(EventId(EVENT_NAV_BASE + *idx as u32))
             })
             .collect();
 
@@ -359,35 +494,116 @@ pingnative-renderer = {{ path = "{renderer_path}" }}
             "w-full flex flex-row items-center justify-end bg-white border-b border-slate-200 px-3 py-3 gap-1",
         )
         .with_children(nav_buttons)"#
-            .replace("{route_count}", &routes.len().to_string())
             .replace("{route_meta}", &route_meta)
     };
     let root_classes = format!("w-full min-h-screen flex flex-col {body_classes}");
     let lib_rs = format!(
         r#"// Auto-generated multi-route AOT PingNative App (zero JS engine, zero WebView)
 use pingnative_renderer::c_abi::EngineHandle;
-use pingnative_runtime::{{EventId, NativeApp, RenderNode, StateStore, StateValue}};
+use pingnative_router::{{split_pathname_and_query, RouterHistory}};
+use pingnative_runtime::{{EventId, NavCommand, NativeApp, RenderNode, StateStore, StateValue}};
 
 const EVENT_NAV_BASE: u32 = 9000;
 const SHELL_REV_SLOT: usize = {shell_rev_slot};
+const ROUTE_PATTERNS: &[&str] = &[
+{route_patterns}];
 
 {page_modules}
 {navbar_module}
 
 pub struct PingNativeMobileApp {{
     active_route_idx: usize,
+    history: RouterHistory,
 }}
 
 impl PingNativeMobileApp {{
     pub fn new() -> Self {{
         Self {{
             active_route_idx: 0,
+            history: RouterHistory::new("/"),
         }}
     }}
 
     fn bump_rev(state: &mut StateStore) {{
         let next = state.get_i64(SHELL_REV_SLOT) + 1;
         state.set(SHELL_REV_SLOT, StateValue::Int(next));
+    }}
+
+    fn match_url(&self, raw: &str) -> Option<(usize, std::collections::BTreeMap<String, String>, std::collections::BTreeMap<String, String>)> {{
+        let (pathname, search) = split_pathname_and_query(raw);
+        let parts: Vec<&str> = pathname.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        let mut best: Option<(u8, usize, std::collections::BTreeMap<String, String>)> = None;
+        for (idx, pat) in ROUTE_PATTERNS.iter().enumerate() {{
+            let pat_parts: Vec<&str> = pat.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+            let mut params = std::collections::BTreeMap::new();
+            let mut spec = 0u8;
+            let mut matched = true;
+            let mut exact_len = true;
+            for (i, seg) in pat_parts.iter().enumerate() {{
+                if let Some(catch) = seg.strip_prefix('*') {{
+                    if i >= parts.len() {{ matched = false; break; }}
+                    params.insert(catch.to_string(), parts[i..].join("/"));
+                    spec = spec.saturating_add(1);
+                    exact_len = false;
+                    break;
+                }} else if let Some(param) = seg.strip_prefix(':') {{
+                    let Some(val) = parts.get(i) else {{ matched = false; break; }};
+                    params.insert(param.to_string(), (*val).to_string());
+                    spec = spec.saturating_add(2);
+                }} else {{
+                    let Some(val) = parts.get(i) else {{ matched = false; break; }};
+                    if *val != *seg {{ matched = false; break; }}
+                    spec = spec.saturating_add(3);
+                }}
+            }}
+            if matched && (!exact_len || parts.len() == pat_parts.len()) {{
+                let s = spec.max(1);
+                if best.as_ref().map(|b| s > b.0).unwrap_or(true) {{
+                    best = Some((s, idx, params));
+                }}
+            }}
+        }}
+        best.map(|(_, idx, params)| (idx, params, search))
+    }}
+
+    fn navigate_to_url(&mut self, url: &str, state: &mut StateStore, replace: bool) {{
+        if let Some((idx, params, search)) = self.match_url(url) {{
+            if idx != self.active_route_idx {{
+                self.unmount_active(state);
+                self.active_route_idx = idx;
+                state.reset_effects();
+            }}
+            if replace {{
+                self.history.replace(url);
+            }} else {{
+                self.history.push(url);
+            }}
+            state.nav_history = vec![self.history.current().to_string()];
+            state.nav_params = params;
+            state.search_params = search;
+{navbar_reset}            self.sync_effects(state);
+            Self::bump_rev(state);
+        }}
+    }}
+
+    fn unmount_active(&mut self, state: &mut StateStore) {{
+        match self.active_route_idx {{
+{unmount_arms}            _ => {{}}
+        }}
+    }}
+
+    fn apply_pending_nav(app: &mut Self, state: &mut StateStore) {{
+        if let Some(cmd) = state.pending_nav.take() {{
+            match cmd {{
+                NavCommand::Push(u) => app.navigate_to_url(&u, state, false),
+                NavCommand::Replace(u) => app.navigate_to_url(&u, state, true),
+                NavCommand::Back => {{
+                    if let Some(prev) = app.history.back() {{
+                        app.navigate_to_url(&prev, state, true);
+                    }}
+                }}
+            }}
+        }}
     }}
 
     fn render_navbar(&self, state: &StateStore) -> RenderNode {{
@@ -418,13 +634,27 @@ impl NativeApp for PingNativeMobileApp {{
 
     fn dispatch(&mut self, event: EventId, state: &mut StateStore) {{
         if event.0 >= EVENT_NAV_BASE && event.0 < EVENT_NAV_BASE + {route_count} as u32 {{
-            self.active_route_idx = (event.0 - EVENT_NAV_BASE) as usize;
-{navbar_reset}            Self::bump_rev(state);
+            let idx = (event.0 - EVENT_NAV_BASE) as usize;
+            if let Some(pat) = ROUTE_PATTERNS.get(idx) {{
+                self.navigate_to_url(pat, state, false);
+            }}
             return;
         }}
 {navbar_dispatch}        match self.active_route_idx {{
 {dispatch_arms}            _ => {{}}
         }}
+        Self::apply_pending_nav(self, state);
+    }}
+
+    fn sync_effects(&mut self, state: &mut StateStore) {{
+        match self.active_route_idx {{
+{sync_arms}            _ => {{}}
+        }}
+        Self::apply_pending_nav(self, state);
+    }}
+
+    fn unmount_effects(&mut self, state: &mut StateStore) {{
+        self.unmount_active(state);
     }}
 }}
 
@@ -478,13 +708,21 @@ fn emit_node_builder(
     indent: usize,
     ir: &ComponentIr,
     nav_routes: &HashMap<String, u32>,
+    repeat_idx_var: Option<&str>,
 ) {
     let pad = "    ".repeat(indent);
+    let id_expr = match repeat_idx_var {
+        Some(iv) => format!(
+            "{}u32.saturating_mul(1000).saturating_add(({iv} as u32) + 1)",
+            node.id
+        ),
+        None => node.id.to_string(),
+    };
     if node.class_segments.is_empty() {
         let _ = writeln!(
             out,
-            "{pad}RenderNode::element({}, {:?}, {:?})",
-            node.id, node.tag, node.class_name
+            "{pad}RenderNode::element({id_expr}, {:?}, {:?})",
+            node.tag, node.class_name
         );
     } else {
         let mut fmt_str = String::new();
@@ -503,19 +741,50 @@ fn emit_node_builder(
         if args.is_empty() {
             let _ = writeln!(
                 out,
-                "{pad}RenderNode::element({}, {:?}, {:?})",
-                node.id, node.tag, fmt_str
+                "{pad}RenderNode::element({id_expr}, {:?}, {:?})",
+                node.tag, fmt_str
             );
         } else {
             let _ = writeln!(
                 out,
-                "{pad}RenderNode::element({}, {:?}, &format!({:?}, {}))",
-                node.id,
+                "{pad}RenderNode::element({id_expr}, {:?}, &format!({:?}, {}))",
                 node.tag,
                 fmt_str,
                 args.join(", ")
             );
         }
+    }
+
+    if let Some(kexpr) = &node.key_expr {
+        let k = emit_expr_display(kexpr, ir);
+        let _ = writeln!(out, "{pad}    .with_key(({k}).to_string())");
+    }
+    if !node.image_src.is_empty() {
+        let mut fmt_str = String::new();
+        let mut args = Vec::new();
+        for seg in &node.image_src {
+            match seg {
+                TextSegmentIr::Literal(lit) => {
+                    fmt_str.push_str(&lit.replace('{', "{{").replace('}', "}}"));
+                }
+                TextSegmentIr::Expr(expr) => {
+                    fmt_str.push_str("{}");
+                    args.push(emit_expr_display(expr, ir));
+                }
+            }
+        }
+        if args.is_empty() {
+            let _ = writeln!(out, "{pad}    .with_image_src({fmt_str:?})");
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad}    .with_image_src(format!({fmt_str:?}, {}))",
+                args.join(", ")
+            );
+        }
+    }
+    if let Some(svg) = &node.svg_markup {
+        let _ = writeln!(out, "{pad}    .with_svg_markup({svg:?})");
     }
 
     if !node.text_segments.is_empty() {
@@ -551,6 +820,32 @@ fn emit_node_builder(
         .or(node.on_click);
     if let Some(ev) = bound_ev {
         let _ = writeln!(out, "{pad}    .with_on_click(EventId({ev}))");
+    }
+    if !node.navigate_href.is_empty() {
+        let mut fmt_str = String::new();
+        let mut args = Vec::new();
+        for seg in &node.navigate_href {
+            match seg {
+                TextSegmentIr::Literal(lit) => {
+                    fmt_str.push_str(&lit.replace('{', "{{").replace('}', "}}"));
+                }
+                TextSegmentIr::Expr(expr) => {
+                    fmt_str.push_str("{}");
+                    args.push(emit_expr_display(expr, ir));
+                }
+            }
+        }
+        if args.is_empty() {
+            let _ = writeln!(out, "{pad}    .with_on_click_nav({fmt_str:?})");
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad}    .with_on_click_nav(format!({fmt_str:?}, {}))",
+                args.join(", ")
+            );
+        }
+    } else if let Some(href) = &node.navigate_to {
+        let _ = writeln!(out, "{pad}    .with_on_click_nav({href:?})");
     }
     if let Some(slot) = node.input_slot {
         let _ = writeln!(out, "{pad}    .with_input_slot({slot})");
@@ -599,22 +894,84 @@ fn emit_node_builder(
     }
 
     if !node.children.is_empty() {
-        let has_runtime_cond = node.children.iter().any(|c| c.condition.is_some());
-        if has_runtime_cond {
+        let has_runtime_dynamic = node
+            .children
+            .iter()
+            .any(|c| c.condition.is_some() || c.repeat.is_some());
+        if has_runtime_dynamic {
             let _ = writeln!(out, "{pad}    .with_children({{");
             let _ = writeln!(out, "{pad}        let mut __ch = Vec::new();");
             for child in &node.children {
                 if let Some(cond) = &child.condition {
                     let cond_rust = emit_bool_expr_top(cond, ir);
                     let _ = writeln!(out, "{pad}        if {cond_rust} {{");
-                    let _ = writeln!(out, "{pad}            __ch.push(");
-                    emit_node_builder(out, child, indent + 4, ir, nav_routes);
-                    let _ = writeln!(out, "{pad}            );");
+                }
+                if let Some(rep) = &child.repeat {
+                    let items_val = emit_expr_value(&rep.items, ir);
+                    let item_ident = sanitize_local_ident(&rep.item_var);
+                    let idx_ident = rep
+                        .index_var
+                        .as_deref()
+                        .map(sanitize_local_ident)
+                        .unwrap_or_else(|| format!("__idx_{}", child.id));
+                    let _ = writeln!(
+                        out,
+                        "{pad}        for ({idx_ident}, {item_ident}_ref) in ({items_val}).items().iter().enumerate() {{"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{pad}            let {item_ident} = {item_ident}_ref.clone();"
+                    );
+                    if rep.index_var.is_some() {
+                        let _ = writeln!(
+                            out,
+                            "{pad}            let {idx_ident}_sv = StateValue::Int({idx_ident} as i64);"
+                        );
+                    }
+                    for inner in &child.children {
+                        if let Some(cond) = &inner.condition {
+                            let cond_rust = emit_bool_expr_top(cond, ir);
+                            let _ = writeln!(out, "{pad}            if {cond_rust} {{");
+                            let _ = writeln!(out, "{pad}                __ch.push(");
+                            emit_node_builder(
+                                out,
+                                inner,
+                                indent + 5,
+                                ir,
+                                nav_routes,
+                                Some(&idx_ident),
+                            );
+                            let _ = writeln!(out, "{pad}                );");
+                            let _ = writeln!(out, "{pad}            }}");
+                        } else {
+                            let _ = writeln!(out, "{pad}            __ch.push(");
+                            emit_node_builder(
+                                out,
+                                inner,
+                                indent + 4,
+                                ir,
+                                nav_routes,
+                                Some(&idx_ident),
+                            );
+                            let _ = writeln!(out, "{pad}            );");
+                        }
+                    }
                     let _ = writeln!(out, "{pad}        }}");
                 } else {
-                    let _ = writeln!(out, "{pad}        __ch.push(");
-                    emit_node_builder(out, child, indent + 3, ir, nav_routes);
-                    let _ = writeln!(out, "{pad}        );");
+                    let extra = if child.condition.is_some() { 1 } else { 0 };
+                    let _ = writeln!(out, "{pad}{}__ch.push(", "    ".repeat(2 + extra));
+                    emit_node_builder(
+                        out,
+                        child,
+                        indent + 3 + extra,
+                        ir,
+                        nav_routes,
+                        repeat_idx_var,
+                    );
+                    let _ = writeln!(out, "{pad}{});", "    ".repeat(2 + extra));
+                }
+                if child.condition.is_some() {
+                    let _ = writeln!(out, "{pad}        }}");
                 }
             }
             let _ = writeln!(out, "{pad}        __ch");
@@ -622,7 +979,7 @@ fn emit_node_builder(
         } else {
             let _ = writeln!(out, "{pad}    .with_children(vec![");
             for child in &node.children {
-                emit_node_builder(out, child, indent + 2, ir, nav_routes);
+                emit_node_builder(out, child, indent + 2, ir, nav_routes, repeat_idx_var);
                 let _ = writeln!(out, "{pad}        ,");
             }
             let _ = writeln!(out, "{pad}    ])");
@@ -632,19 +989,53 @@ fn emit_node_builder(
 
 fn emit_state_value(val: &StateValue) -> String {
     match val {
+        StateValue::Null => "StateValue::Null".into(),
         StateValue::Int(v) => format!("StateValue::Int({v})"),
         StateValue::Float(v) => format!("StateValue::Float({v:?})"),
         StateValue::Bool(v) => format!("StateValue::Bool({v})"),
         StateValue::Text(s) => format!("StateValue::Text({s:?}.to_string())"),
+        StateValue::Array(items) => {
+            let parts: Vec<String> = items.iter().map(emit_state_value).collect();
+            format!("StateValue::Array(vec![{}])", parts.join(", "))
+        }
+        StateValue::Object(map) => {
+            let inserts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("__m.insert({k:?}.to_string(), {});", emit_state_value(v)))
+                .collect();
+            format!(
+                "{{ let mut __m = std::collections::BTreeMap::new(); {} StateValue::Object(__m) }}",
+                inserts.join(" ")
+            )
+        }
     }
+}
+
+fn sanitize_local_ident(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if s.is_empty() {
+        s.push_str("_v");
+    }
+    format!("__local_{s}")
 }
 
 fn emit_expr_display(expr: &ExprIr, ir: &ComponentIr) -> String {
     match expr {
         ExprIr::Literal(v) => format!("{:?}", v.display()),
+        ExprIr::LocalVar(name) => format!("{}.display()", sanitize_local_ident(name)),
+        ExprIr::RefGet(slot) => format!("state.get_ref({slot}).display()"),
         ExprIr::OsProp(field) => format!(
             "state.os.number_prop({field:?}).map(|n| (n.round() as i64).to_string()).or_else(|| state.os.string_prop({field:?})).unwrap_or_else(|| state.os.bool_prop({field:?}).map(|b| b.to_string()).unwrap_or_default())"
         ),
+        ExprIr::RouterProp(kind) => match kind {
+            RouterPropKind::Pathname => "state.current_pathname().to_string()".into(),
+            RouterPropKind::Param(k) => format!("state.nav_param({k:?})"),
+            RouterPropKind::SearchParam(k) => format!("state.search_param({k:?})"),
+            RouterPropKind::CanGoBack => "(state.nav_history.len() > 1).to_string()".into(),
+        },
         ExprIr::StateRef(slot) => match ir.states.iter().find(|s| s.slot == *slot).map(|s| &s.initial) {
             Some(StateValue::Int(_)) => format!("state.get_i64({slot})"),
             Some(StateValue::Bool(_)) => format!("state.get_bool({slot})"),
@@ -659,6 +1050,11 @@ fn emit_expr_display(expr: &ExprIr, ir: &ComponentIr) -> String {
             emit_bool_expr_top(cond, ir),
             emit_expr_display(then_expr, ir),
             emit_expr_display(else_expr, ir)
+        ),
+        ExprIr::Nullish { left, right } => format!(
+            "match {} {{ StateValue::Null => ({}).to_string(), other => other.display() }}",
+            emit_expr_value(left, ir),
+            emit_expr_display(right, ir)
         ),
         ExprIr::StorGet { key, default } => format!(
             "state.stor_get(&({}).to_string(), {}).display()",
@@ -678,6 +1074,15 @@ fn emit_expr_display(expr: &ExprIr, ir: &ComponentIr) -> String {
             "state.native_query({module:?}, {method:?}, &({}).to_string()).display()",
             emit_expr_display(arg, ir)
         ),
+        ExprIr::PropAccess { .. }
+        | ExprIr::IndexAccess { .. }
+        | ExprIr::ArrayLit(_)
+        | ExprIr::ObjectLit(_)
+        | ExprIr::ArrayMethod { .. }
+        | ExprIr::StringMethod { .. }
+        | ExprIr::Template(_)
+        | ExprIr::JsonParse(_)
+        | ExprIr::JsonStringify(_) => format!("{}.display()", emit_expr_value(expr, ir)),
         ExprIr::EventValue => "state.event_text".into(),
         ExprIr::UnaryNot(_)
         | ExprIr::Binary {
@@ -698,7 +1103,21 @@ fn emit_expr_display(expr: &ExprIr, ir: &ComponentIr) -> String {
 fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
     match expr {
         ExprIr::Literal(v) => emit_state_value(v),
+        ExprIr::LocalVar(name) => format!("{}.clone()", sanitize_local_ident(name)),
         ExprIr::StateRef(slot) => format!("state.get({slot}).clone()"),
+        ExprIr::RefGet(slot) => format!("state.get_ref({slot})"),
+        ExprIr::RouterProp(kind) => match kind {
+            RouterPropKind::Pathname => {
+                "StateValue::Text(state.current_pathname().to_string())".into()
+            }
+            RouterPropKind::Param(k) => format!("StateValue::Text(state.nav_param({k:?}))"),
+            RouterPropKind::SearchParam(k) => {
+                format!("StateValue::Text(state.search_param({k:?}))")
+            }
+            RouterPropKind::CanGoBack => {
+                "StateValue::Bool(state.nav_history.len() > 1)".into()
+            }
+        },
         ExprIr::UnaryNot(inner) => {
             format!("StateValue::Bool(!{})", emit_bool_expr(inner, ir))
         }
@@ -724,6 +1143,11 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
             emit_expr_value(then_expr, ir),
             emit_expr_value(else_expr, ir)
         ),
+        ExprIr::Nullish { left, right } => format!(
+            "match {} {{ StateValue::Null => {}, other => other }}",
+            emit_expr_value(left, ir),
+            emit_expr_value(right, ir)
+        ),
         ExprIr::StorGet { key, default } => format!(
             "state.stor_get(&({}).to_string(), {})",
             emit_expr_display(key, ir),
@@ -744,6 +1168,170 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
             "state.native_query({module:?}, {method:?}, &({}).to_string())",
             emit_expr_display(arg, ir)
         ),
+        ExprIr::ArrayLit(items) => {
+            let mut stmts = String::from("{ let mut __arr = Vec::new(); ");
+            for item in items {
+                match item {
+                    ArrayItemIr::Value(e) => {
+                        let _ = write!(stmts, "__arr.push({}); ", emit_expr_value(e, ir));
+                    }
+                    ArrayItemIr::Spread(e) => {
+                        let _ = write!(
+                            stmts,
+                            "__arr.extend_from_slice(({}).items()); ",
+                            emit_expr_value(e, ir)
+                        );
+                    }
+                }
+            }
+            stmts.push_str("StateValue::Array(__arr) }");
+            stmts
+        }
+        ExprIr::ObjectLit(entries) => {
+            let mut stmts = String::from("{ let mut __obj = StateValue::Object(std::collections::BTreeMap::new()); ");
+            for entry in entries {
+                match entry {
+                    ObjectEntryIr::Prop(k, e) => {
+                        let _ = write!(
+                            stmts,
+                            "__obj = __obj.with_prop({k:?}, {}); ",
+                            emit_expr_value(e, ir)
+                        );
+                    }
+                    ObjectEntryIr::Spread(e) => {
+                        let _ = write!(
+                            stmts,
+                            "__obj = __obj.merge_object(&{}); ",
+                            emit_expr_value(e, ir)
+                        );
+                    }
+                }
+            }
+            stmts.push_str("__obj }");
+            stmts
+        }
+        ExprIr::PropAccess { target, prop } => {
+            format!("({}).get_prop({prop:?})", emit_expr_value(target, ir))
+        }
+        ExprIr::IndexAccess { target, index } => format!(
+            "{{ let __t = {}; let __i = {}; match __i {{ StateValue::Text(k) => __t.get_prop(&k), other => __t.get_index(other.as_i64().max(0) as usize) }} }}",
+            emit_expr_value(target, ir),
+            emit_expr_value(index, ir)
+        ),
+        ExprIr::ArrayMethod {
+            target,
+            kind,
+            item_var,
+            index_var,
+            acc_var,
+            body,
+            initial,
+        } => {
+            let tgt = emit_expr_value(target, ir);
+            let iv = sanitize_local_ident(item_var);
+            let idxv = index_var
+                .as_deref()
+                .map(sanitize_local_ident)
+                .unwrap_or_else(|| "__idx".into());
+            let idx_bind = if index_var.is_some() {
+                format!("let {idxv} = StateValue::Int(__i as i64);")
+            } else {
+                String::new()
+            };
+            match kind {
+                ArrayMethodKind::Includes => format!(
+                    "StateValue::Bool(({tgt}).items().contains(&{}))",
+                    emit_expr_value(body, ir)
+                ),
+                ArrayMethodKind::Join => format!(
+                    "StateValue::Text(({tgt}).items().iter().map(StateValue::display).collect::<Vec<_>>().join(&({}).display()))",
+                    emit_expr_value(body, ir)
+                ),
+                ArrayMethodKind::Map => format!(
+                    "{{ let mut __out = Vec::new(); for (__i, __it) in ({tgt}).items().iter().enumerate() {{ let {iv} = __it.clone(); {idx_bind} __out.push({}); }} StateValue::Array(__out) }}",
+                    emit_expr_value(body, ir)
+                ),
+                ArrayMethodKind::Filter => format!(
+                    "{{ let mut __out = Vec::new(); for (__i, __it) in ({tgt}).items().iter().enumerate() {{ let {iv} = __it.clone(); {idx_bind} if {} {{ __out.push(__it.clone()); }} }} StateValue::Array(__out) }}",
+                    emit_bool_expr_top(body, ir)
+                ),
+                ArrayMethodKind::Find => format!(
+                    "{{ let mut __found = StateValue::Null; for (__i, __it) in ({tgt}).items().iter().enumerate() {{ let {iv} = __it.clone(); {idx_bind} if {} {{ __found = __it.clone(); break; }} }} __found }}",
+                    emit_bool_expr_top(body, ir)
+                ),
+                ArrayMethodKind::Some => format!(
+                    "{{ let mut __ok = false; for (__i, __it) in ({tgt}).items().iter().enumerate() {{ let {iv} = __it.clone(); {idx_bind} if {} {{ __ok = true; break; }} }} StateValue::Bool(__ok) }}",
+                    emit_bool_expr_top(body, ir)
+                ),
+                ArrayMethodKind::Every => format!(
+                    "{{ let mut __ok = true; for (__i, __it) in ({tgt}).items().iter().enumerate() {{ let {iv} = __it.clone(); {idx_bind} if !({}) {{ __ok = false; break; }} }} StateValue::Bool(__ok) }}",
+                    emit_bool_expr_top(body, ir)
+                ),
+                ArrayMethodKind::Reduce => {
+                    let av = sanitize_local_ident(acc_var.as_deref().unwrap_or("acc"));
+                    let init_rust = initial
+                        .as_ref()
+                        .map(|e| emit_expr_value(e, ir))
+                        .unwrap_or_else(|| "StateValue::Null".into());
+                    format!(
+                        "{{ let mut {av} = {init_rust}; for (__i, __it) in ({tgt}).items().iter().enumerate() {{ let {iv} = __it.clone(); {idx_bind} {av} = {}; }} {av} }}",
+                        emit_expr_value(body, ir)
+                    )
+                }
+            }
+        }
+        ExprIr::StringMethod { target, kind, args } => {
+            let t = emit_expr_display(target, ir);
+            let a0 = args
+                .first()
+                .map(|a| emit_expr_display(a, ir))
+                .unwrap_or_else(|| "\"\"".into());
+            match kind {
+                StringMethodKind::Trim => format!("StateValue::Text(({t}).trim().to_string())"),
+                StringMethodKind::ToLowerCase => {
+                    format!("StateValue::Text(({t}).to_lowercase())")
+                }
+                StringMethodKind::ToUpperCase => {
+                    format!("StateValue::Text(({t}).to_uppercase())")
+                }
+                StringMethodKind::Includes => {
+                    format!("StateValue::Bool(({t}).contains(&({a0}).to_string()))")
+                }
+                StringMethodKind::StartsWith => {
+                    format!("StateValue::Bool(({t}).starts_with(&({a0}).to_string()))")
+                }
+                StringMethodKind::Split => format!(
+                    "StateValue::Array(({t}).split(&({a0}).to_string()).map(|s| StateValue::Text(s.to_string())).collect())"
+                ),
+            }
+        }
+        ExprIr::Template(segs) => {
+            let mut fmt_str = String::new();
+            let mut args = Vec::new();
+            for seg in segs {
+                match seg {
+                    TextSegmentIr::Literal(l) => {
+                        fmt_str.push_str(&l.replace('{', "{{").replace('}', "}}"));
+                    }
+                    TextSegmentIr::Expr(e) => {
+                        fmt_str.push_str("{}");
+                        args.push(emit_expr_display(e, ir));
+                    }
+                }
+            }
+            if args.is_empty() {
+                format!("StateValue::Text({fmt_str:?}.to_string())")
+            } else {
+                format!("StateValue::Text(format!({fmt_str:?}, {}))", args.join(", "))
+            }
+        }
+        ExprIr::JsonParse(inner) => format!(
+            "StateValue::parse_json(&({}).to_string()).unwrap_or(StateValue::Null)",
+            emit_expr_display(inner, ir)
+        ),
+        ExprIr::JsonStringify(inner) => {
+            format!("StateValue::Text(({}).to_json())", emit_expr_value(inner, ir))
+        }
         ExprIr::EventValue => "state.event_value()".into(),
         _ => format!("StateValue::Int({})", emit_int_or_bool_expr_top(expr, ir)),
     }
@@ -813,6 +1401,15 @@ fn emit_bool_expr_inner(expr: &ExprIr, ir: &ComponentIr, top_level: bool) -> Str
             "state.native_query({module:?}, {method:?}, &({}).to_string()).as_bool()",
             emit_expr_display(arg, ir)
         ),
+        ExprIr::LocalVar(name) => format!("{}.as_bool()", sanitize_local_ident(name)),
+        ExprIr::RefGet(slot) => format!("state.get_ref({slot}).as_bool()"),
+        ExprIr::PropAccess { .. }
+        | ExprIr::IndexAccess { .. }
+        | ExprIr::ArrayMethod { .. }
+        | ExprIr::StringMethod { .. }
+        | ExprIr::JsonParse(_) => format!("({}).as_bool()", emit_expr_value(expr, ir)),
+        ExprIr::RouterProp(RouterPropKind::CanGoBack) => "(state.nav_history.len() > 1)".into(),
+        ExprIr::RouterProp(_) => format!("!({}).is_empty()", emit_expr_display(expr, ir)),
         ExprIr::EventValue => "!state.event_text.is_empty()".into(),
         ExprIr::UnaryNot(inner) => format!("!({})", emit_bool_expr(inner, ir)),
         ExprIr::Binary {
@@ -873,6 +1470,11 @@ fn emit_bool_expr_inner(expr: &ExprIr, ir: &ComponentIr, top_level: bool) -> Str
             emit_bool_expr(then_expr, ir),
             emit_bool_expr(else_expr, ir)
         )),
+        ExprIr::Nullish { left, right } => wrap(format!(
+            "match {} {{ StateValue::Null => {}, other => other.as_bool() }}",
+            emit_expr_value(left, ir),
+            emit_bool_expr(right, ir)
+        )),
         _ => "false".into(),
     }
 }
@@ -882,6 +1484,11 @@ fn emit_int_or_bool_expr(expr: &ExprIr, ir: &ComponentIr) -> String {
         ExprIr::Literal(StateValue::Int(i)) => i.to_string(),
         ExprIr::Literal(StateValue::Float(f)) => format!("({f:?} as i64)"),
         ExprIr::StateRef(slot) => format!("state.get_i64({slot})"),
+        ExprIr::RefGet(slot) => format!("state.get_ref({slot}).as_i64()"),
+        ExprIr::LocalVar(name) => format!("{}.as_i64()", sanitize_local_ident(name)),
+        ExprIr::PropAccess { .. } | ExprIr::IndexAccess { .. } | ExprIr::ArrayMethod { .. } => {
+            format!("({}).as_i64()", emit_expr_value(expr, ir))
+        }
         ExprIr::StrLen(inner) => format!(
             "(({}).to_string().chars().count() as i64)",
             emit_expr_display(inner, ir)
@@ -935,18 +1542,34 @@ fn emit_int_or_bool_expr(expr: &ExprIr, ir: &ComponentIr) -> String {
             emit_int_or_bool_expr(then_expr, ir),
             emit_int_or_bool_expr(else_expr, ir)
         ),
+        ExprIr::Nullish { left, right } => format!(
+            "(match {} {{ StateValue::Null => {}, other => other.as_i64() }})",
+            emit_expr_value(left, ir),
+            emit_int_or_bool_expr(right, ir)
+        ),
         _ => "0".into(),
     }
 }
 
 fn ir_uses_state_value(ir: &ComponentIr) -> bool {
-    if !ir.states.is_empty() || !ir.events.is_empty() {
+    if !ir.states.is_empty()
+        || !ir.refs.is_empty()
+        || !ir.effects.is_empty()
+        || !ir.events.is_empty()
+    {
         return true;
     }
     node_uses_eq_or_ternary_val(&ir.root)
 }
 
 fn node_uses_eq_or_ternary_val(node: &JsxNodeIr) -> bool {
+    if node.repeat.is_some()
+        || node.key_expr.is_some()
+        || !node.image_src.is_empty()
+        || !node.navigate_href.is_empty()
+    {
+        return true;
+    }
     if let Some(cond) = &node.condition {
         if expr_uses_state_value(cond) {
             return true;
@@ -977,11 +1600,23 @@ fn expr_uses_state_value(expr: &ExprIr) -> bool {
         }
         | ExprIr::StorGet { .. }
         | ExprIr::NativeCall { .. }
+        | ExprIr::ArrayLit(_)
+        | ExprIr::ObjectLit(_)
+        | ExprIr::PropAccess { .. }
+        | ExprIr::IndexAccess { .. }
+        | ExprIr::ArrayMethod { .. }
+        | ExprIr::StringMethod { .. }
+        | ExprIr::Template(_)
+        | ExprIr::JsonParse(_)
+        | ExprIr::JsonStringify(_)
+        | ExprIr::RouterProp(_)
+        | ExprIr::LocalVar(_)
+        | ExprIr::RefGet(_)
         | ExprIr::EventValue => true,
         ExprIr::UnaryNot(inner) | ExprIr::UnaryNeg(inner) | ExprIr::StrLen(inner) => {
             expr_uses_state_value(inner)
         }
-        ExprIr::Binary { left, right, .. } => {
+        ExprIr::Binary { left, right, .. } | ExprIr::Nullish { left, right } => {
             expr_uses_state_value(left) || expr_uses_state_value(right)
         }
         ExprIr::Ternary {

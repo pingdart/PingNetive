@@ -12,6 +12,9 @@ import UserNotifications
 #if canImport(Network)
 import Network
 #endif
+#if canImport(Security)
+import Security
+#endif
 
 public enum PingNativeNative {
     #if canImport(Network)
@@ -112,18 +115,46 @@ public enum PingNativeNative {
             let tele = telemetry()
             onResult(true, tele.networkConnected ? "connected (\(tele.networkType))" : "offline", nil)
         case "fetch":
-            let parts = arg.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
-            let httpMethod = parts.count == 3 ? String(parts[0]).uppercased() : (parts.count == 2 ? "POST" : "GET")
-            let urlStr = parts.count >= 2 ? (parts.count == 3 ? String(parts[1]) : String(parts[0])) : arg
-            let bodyStr = parts.count == 3 ? String(parts[2]) : (parts.count == 2 ? String(parts[1]) : "")
+            let trimmed = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+            var httpMethod = "GET"
+            var urlStr = trimmed
+            var bodyStr = ""
+            var timeoutSec = 10.0
+            var customHeaders: [String: String] = [:]
+            if trimmed.hasPrefix("{"),
+               let jsonData = trimmed.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+                urlStr = (obj["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let m = (obj["method"] as? String ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines)
+                httpMethod = m.isEmpty ? "GET" : m.uppercased()
+                bodyStr = obj["body"] as? String ?? ""
+                if let tMs = obj["timeoutMs"] as? Double {
+                    timeoutSec = max(0.2, min(60.0, tMs / 1000.0))
+                }
+                if let hdrs = obj["headers"] as? [String: String] {
+                    customHeaders = hdrs
+                }
+            } else {
+                let parts = arg.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+                httpMethod = parts.count == 3 ? String(parts[0]).uppercased() : (parts.count == 2 ? "POST" : "GET")
+                urlStr = parts.count >= 2 ? (parts.count == 3 ? String(parts[1]) : String(parts[0])) : trimmed
+                bodyStr = parts.count == 3 ? String(parts[2]) : (parts.count == 2 ? String(parts[1]) : "")
+            }
             guard let url = URL(string: urlStr) else {
                 onResult(false, "", "INVALID_ARGUMENT: Invalid URL")
                 return
             }
-            var req = URLRequest(url: url, timeoutInterval: 10.0)
+            var req = URLRequest(url: url, timeoutInterval: timeoutSec)
             req.httpMethod = httpMethod
+            var hasContentType = false
+            for (k, v) in customHeaders {
+                if k.lowercased() == "content-type" { hasContentType = true }
+                req.setValue(v, forHTTPHeaderField: k)
+            }
             if !bodyStr.isEmpty {
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                if !hasContentType {
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                }
                 req.httpBody = bodyStr.data(using: .utf8)
             }
             URLSession.shared.dataTask(with: req) { data, response, error in
@@ -138,6 +169,12 @@ public enum PingNativeNative {
                 }
                 onResult(true, text, nil)
             }.resume()
+        case "secureStorage", "keychain":
+            #if canImport(Security)
+            handleKeychain(method: method, arg: arg, onResult: onResult)
+            #else
+            onResult(false, "", "UNSUPPORTED: Apple Security framework unavailable")
+            #endif
         case "flashlight":
             #if canImport(AVFoundation)
             if let dev = AVCaptureDevice.default(for: .video), dev.hasTorch {
@@ -205,5 +242,94 @@ public enum PingNativeNative {
             break
         }
     }
+
+    #if canImport(Security)
+    private static func handleKeychain(
+        method: String,
+        arg: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        let service = Bundle.main.bundleIdentifier ?? "dev.pingnative.app"
+        switch method {
+        case "set":
+            let parts = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = String(parts.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let val = parts.count > 1 ? String(parts[1]) : ""
+            guard !key.isEmpty, let data = val.data(using: .utf8) else {
+                onResult(false, "false", "INVALID_ARGUMENT: Keychain key must not be empty")
+                return
+            }
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: service,
+                kSecAttrAccount: key,
+            ]
+            let attrs: [CFString: Any] = [
+                kSecValueData: data,
+                kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            ]
+            var status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+            if status == errSecItemNotFound {
+                var insert = query
+                insert[kSecValueData] = data
+                insert[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+                status = SecItemAdd(insert as CFDictionary, nil)
+            }
+            if status == errSecSuccess {
+                onResult(true, "true", nil)
+            } else {
+                onResult(false, "false", "HARDWARE_ERROR: Keychain write OSStatus \(status)")
+            }
+        case "get":
+            let key = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: service,
+                kSecAttrAccount: key,
+                kSecReturnData: true,
+                kSecMatchLimit: kSecMatchLimitOne,
+            ]
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            if status == errSecItemNotFound {
+                onResult(true, "", nil)
+            } else if status == errSecSuccess, let data = result as? Data, let text = String(data: data, encoding: .utf8) {
+                onResult(true, text, nil)
+            } else {
+                onResult(false, "", "HARDWARE_ERROR: Keychain read OSStatus \(status)")
+            }
+        case "has":
+            let key = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: service,
+                kSecAttrAccount: key,
+                kSecMatchLimit: kSecMatchLimitOne,
+            ]
+            let status = SecItemCopyMatching(query as CFDictionary, nil)
+            onResult(true, status == errSecSuccess ? "true" : "false", nil)
+        case "remove":
+            let key = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: service,
+                kSecAttrAccount: key,
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            let ok = (status == errSecSuccess || status == errSecItemNotFound)
+            onResult(ok, ok ? "true" : "false", ok ? nil : "HARDWARE_ERROR: Keychain delete OSStatus \(status)")
+        case "clear":
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: service,
+            ]
+            let status = SecItemDelete(query as CFDictionary)
+            let ok = (status == errSecSuccess || status == errSecItemNotFound)
+            onResult(ok, ok ? "true" : "false", ok ? nil : "HARDWARE_ERROR: Keychain clear OSStatus \(status)")
+        default:
+            onResult(false, "", "UNSUPPORTED: Unknown secureStorage.\(method)")
+        }
+    }
+    #endif
 }
 #endif
