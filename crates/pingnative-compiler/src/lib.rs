@@ -920,4 +920,51 @@ export default function MediaAndAuth() {
             .unwrap()
             .contains("<circle"));
     }
+
+    #[test]
+    fn verifies_six_target_react_semantic_parity_including_context_and_linux() {
+        let tsx = r#"
+import { useState, useMemo, useReducer, createContext, useContext } from "react";
+
+const BrandCtx = createContext("PingNative 🌍");
+
+export default function ParityApp() {
+  const brand = useContext(BrandCtx);
+  const [city, setCity] = useState("హైదరాబాద్");
+  const [count, dispatch] = useReducer((c, a) => (a === "add" ? c + 1 : c), 1);
+  const tags = useMemo(() => ["web", "linux", "macos"].filter((t) => t !== "web"), []);
+
+  return (
+    <div>
+      <h1>{brand} • {city} ({count})</h1>
+      <button onClick={() => dispatch("add")}>Boost</button>
+      {tags.map((t) => <span key={t}>{t}</span>)}
+    </div>
+  );
+}
+"#;
+        for target in [
+            pingnative_runtime::CompileTarget::Web,
+            pingnative_runtime::CompileTarget::Android,
+            pingnative_runtime::CompileTarget::Ios,
+            pingnative_runtime::CompileTarget::Windows,
+            pingnative_runtime::CompileTarget::MacOS,
+            pingnative_runtime::CompileTarget::Linux,
+        ] {
+            let ir = compile_tsx_for_target(tsx, target).expect("compile across all 6 targets");
+            let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+            assert_eq!(
+                host.tree().children[0].text.as_deref(),
+                Some("PingNative 🌍 • హైదరాబాద్ (1)")
+            );
+            let ev = host.tree().children[1].on_click.unwrap();
+            assert!(host.trigger(ev));
+            assert_eq!(
+                host.tree().children[0].text.as_deref(),
+                Some("PingNative 🌍 • హైదరాబాద్ (2)")
+            );
+            assert_eq!(host.tree().children[2].text.as_deref(), Some("linux"));
+            assert_eq!(host.tree().children[3].text.as_deref(), Some("macos"));
+        }
+    }
 }

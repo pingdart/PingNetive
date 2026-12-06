@@ -324,6 +324,26 @@ pub fn sync_macos_icns(
     Ok(generated_ok)
 }
 
+/// Renders a 512x512 PNG icon byte buffer for Linux `.desktop`, `.deb`, and AppImage bundles.
+pub fn render_linux_icon_png(app_dir: &Path, cfg: &AppConfig) -> Result<Vec<u8>, String> {
+    if let Some(src_rel) = cfg.icon_src.as_deref() {
+        let src_path = app_dir.join(src_rel);
+        if src_path.is_file()
+            && src_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+        {
+            return fs::read(&src_path).map_err(|e| e.to_string());
+        }
+    }
+    let label = default_monogram(cfg);
+    let bg = parse_hex_rgba(&cfg.icon_bg_color, [0x25, 0x63, 0xEB, 0xFF]);
+    let fg = parse_hex_rgba(&cfg.icon_fg_color, [0xFF, 0xFF, 0xFF, 0xFF]);
+    let rgba = render_pingnative_icon(512, bg, fg, &label, IconShape::Squircle);
+    Ok(encode_png_rgba(512, 512, &rgba))
+}
+
 fn clear_android_mipmap_icons(res_dir: &Path) {
     for folder in [
         "mipmap-mdpi",

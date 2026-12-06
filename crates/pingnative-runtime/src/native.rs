@@ -403,8 +403,9 @@ impl NativeRuntime {
             }
             Some((entry.target_slot, None, value))
         } else {
-            let err_msg =
-                error.unwrap_or_else(|| format!("ERROR in {}.{}", entry.module, entry.method));
+            let err_msg = crate::security::redact_sensitive_for_log(
+                &error.unwrap_or_else(|| format!("ERROR in {}.{}", entry.module, entry.method)),
+            );
             self.last_error = Some(err_msg.clone());
             self.last_status = format!("{}.{}:error", entry.module, entry.method);
             Some((
@@ -470,6 +471,12 @@ impl NativeRuntime {
                         return StateValue::Text(txt);
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    if let Some(txt) = linux::clipboard_read() {
+                        return StateValue::Text(txt);
+                    }
+                }
                 StateValue::Text(self.clipboard_text.clone())
             }
             ("battery", "getInfo") => {
@@ -486,6 +493,16 @@ impl NativeRuntime {
                 #[cfg(target_os = "macos")]
                 if os.target == CompileTarget::MacOS {
                     if let Some((pct, charging)) = macos::battery_status() {
+                        return StateValue::Text(format!(
+                            "{}% ({})",
+                            (pct * 100.0).round() as i64,
+                            if charging { "charging" } else { "battery" }
+                        ));
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    if let Some((pct, charging)) = linux::battery_status() {
                         return StateValue::Text(format!(
                             "{}% ({})",
                             (pct * 100.0).round() as i64,
@@ -511,6 +528,15 @@ impl NativeRuntime {
                 #[cfg(target_os = "macos")]
                 if os.target == CompileTarget::MacOS {
                     let (connected, kind) = macos::network_status();
+                    return StateValue::Text(if connected {
+                        format!("connected ({kind})")
+                    } else {
+                        "offline".into()
+                    });
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    let (connected, kind) = linux::network_status();
                     return StateValue::Text(if connected {
                         format!("connected ({kind})")
                     } else {
@@ -631,6 +657,10 @@ impl NativeRuntime {
                 if os.target == CompileTarget::MacOS {
                     let _ = macos::clipboard_write(arg);
                 }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    let _ = linux::clipboard_write(arg);
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(true)
             }
@@ -644,6 +674,12 @@ impl NativeRuntime {
                 #[cfg(target_os = "macos")]
                 if os.target == CompileTarget::MacOS {
                     if let Some(txt) = macos::clipboard_read() {
+                        self.clipboard_text = txt;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    if let Some(txt) = linux::clipboard_read() {
                         self.clipboard_text = txt;
                     }
                 }
@@ -661,6 +697,13 @@ impl NativeRuntime {
                 #[cfg(target_os = "macos")]
                 if os.target == CompileTarget::MacOS {
                     if let Some((pct, charging)) = macos::battery_status() {
+                        self.battery_level = pct;
+                        self.battery_charging = charging;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    if let Some((pct, charging)) = linux::battery_status() {
                         self.battery_level = pct;
                         self.battery_charging = charging;
                     }
@@ -684,6 +727,12 @@ impl NativeRuntime {
                 #[cfg(target_os = "macos")]
                 if os.target == CompileTarget::MacOS {
                     let (connected, kind) = macos::network_status();
+                    self.network_connected = connected;
+                    self.network_type = kind;
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    let (connected, kind) = linux::network_status();
                     self.network_connected = connected;
                     self.network_type = kind;
                 }
@@ -764,6 +813,10 @@ impl NativeRuntime {
                 if os.target == CompileTarget::MacOS && !arg.is_empty() {
                     macos::alert("PingNative", arg);
                 }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux && !arg.is_empty() {
+                    linux::alert("PingNative", arg);
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(true)
             }
@@ -771,6 +824,14 @@ impl NativeRuntime {
                 #[cfg(target_os = "macos")]
                 if os.target == CompileTarget::MacOS {
                     if let Some(picked) = macos::pick_file(method == "pickSaveFile") {
+                        self.last_result = picked.clone();
+                        return StateValue::Text(picked);
+                    }
+                    return StateValue::Null;
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    if let Some(picked) = linux::pick_file(method == "pickSaveFile") {
                         self.last_result = picked.clone();
                         return StateValue::Text(picked);
                     }
@@ -789,6 +850,22 @@ impl NativeRuntime {
                         title
                     };
                     match macos::notify(&title, &body) {
+                        Ok(()) => return StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            return StateValue::Bool(false);
+                        }
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    let (title, body) = parse_kv_args(arg);
+                    let title = if title.is_empty() {
+                        "PingNative".to_string()
+                    } else {
+                        title
+                    };
+                    match linux::notify(&title, &body) {
                         Ok(()) => return StateValue::Bool(true),
                         Err(e) => {
                             self.last_error = Some(e);
@@ -1006,12 +1083,17 @@ impl NativeRuntime {
     #[cfg(target_os = "macos")]
     fn macos_keychain_service(&self) -> Result<String, String> {
         let dir = self.resolve_secure_dir()?;
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for b in dir.to_string_lossy().as_bytes() {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        Ok(format!("dev.pingnative.vault.{hash:016x}"))
+        let bundle_id = macos::bundle_identifier();
+        Ok(crate::security::derive_vault_service_id(
+            bundle_id.as_deref(),
+            &dir,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_vault_service(&self) -> Result<String, String> {
+        let dir = self.resolve_secure_dir()?;
+        Ok(crate::security::derive_vault_service_id(None, &dir))
     }
 
     pub fn secure_set(&self, key: &str, value: &str) -> Result<(), String> {
@@ -1037,7 +1119,16 @@ impl NativeRuntime {
                 .map_err(|e| format!("HARDWARE_ERROR: Failed writing encrypted secret: {e}"))?;
             Ok(())
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        {
+            let service = self.linux_vault_service()?;
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return Err("INVALID_ARGUMENT: Secure storage key must not be empty".into());
+            }
+            linux::secret_set(&service, trimmed, value)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = self.secure_entry_path(key)?;
             let _ = value;
@@ -1073,7 +1164,16 @@ impl NativeRuntime {
                 .map_err(|_| "HARDWARE_ERROR: Decrypted secret is not valid UTF-8".to_string())?;
             Ok(Some(text))
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        {
+            let service = self.linux_vault_service()?;
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return Err("INVALID_ARGUMENT: Secure storage key must not be empty".into());
+            }
+            linux::secret_get(&service, trimmed)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let path = self.secure_entry_path(key)?;
             if !path.exists() {
@@ -1091,7 +1191,14 @@ impl NativeRuntime {
             };
             macos::keychain_has(&service, key.trim())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(service) = self.linux_vault_service() else {
+                return false;
+            };
+            matches!(linux::secret_get(&service, key.trim()), Ok(Some(_)))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             self.secure_entry_path(key)
                 .map(|p| p.exists())
@@ -1105,7 +1212,12 @@ impl NativeRuntime {
             let service = self.macos_keychain_service()?;
             macos::keychain_remove(&service, key.trim())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let service = self.linux_vault_service()?;
+            linux::secret_remove(&service, key.trim())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let path = self.secure_entry_path(key)?;
             if path.exists() {
@@ -1122,7 +1234,12 @@ impl NativeRuntime {
             let service = self.macos_keychain_service()?;
             macos::keychain_clear(&service)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let service = self.linux_vault_service()?;
+            linux::secret_clear_service(&service)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let dir = self.resolve_secure_dir()?;
             if dir.exists() {
@@ -1295,8 +1412,28 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "secureStorage"
                 | "keychain"
         ),
-        // Linux desktop host does not have runtime window/binding implementations yet.
-        CompileTarget::Linux => false,
+        CompileTarget::Linux => matches!(
+            module,
+            "device"
+                | "deviceInfo"
+                | "battery"
+                | "network"
+                | "clipboard"
+                | "dialog"
+                | "filePicker"
+                | "notifications"
+                | "localNotifications"
+                | "app"
+                | "appLifecycle"
+                | "permissions"
+                | "filesystem"
+                | "localStorage"
+                | "preferences"
+                | "cache"
+                | "fetch"
+                | "secureStorage"
+                | "keystore"
+        ),
     }
 }
 
@@ -1321,18 +1458,25 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             CompileTarget::Android
             | CompileTarget::Ios
             | CompileTarget::Windows
-            | CompileTarget::MacOS,
+            | CompileTarget::MacOS
+            | CompileTarget::Linux,
             "dialog",
             m,
         ) => m == "alert",
-        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::MacOS, "network", m) => {
-            m == "getStatus"
-        }
+        (
+            CompileTarget::Android
+            | CompileTarget::Ios
+            | CompileTarget::MacOS
+            | CompileTarget::Linux,
+            "network",
+            m,
+        ) => m == "getStatus",
         (
             CompileTarget::Android
             | CompileTarget::Ios
             | CompileTarget::Windows
-            | CompileTarget::MacOS,
+            | CompileTarget::MacOS
+            | CompileTarget::Linux,
             "filesystem",
             m,
         ) => {
@@ -1345,7 +1489,8 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             CompileTarget::Android
             | CompileTarget::Ios
             | CompileTarget::Windows
-            | CompileTarget::MacOS,
+            | CompileTarget::MacOS
+            | CompileTarget::Linux,
             "clipboard",
             m,
         ) => {
@@ -1355,7 +1500,8 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             CompileTarget::Android
             | CompileTarget::Ios
             | CompileTarget::Windows
-            | CompileTarget::MacOS,
+            | CompileTarget::MacOS
+            | CompileTarget::Linux,
             "battery",
             m,
         ) => m == "getInfo",
@@ -1363,12 +1509,19 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             CompileTarget::Android
             | CompileTarget::Ios
             | CompileTarget::Windows
-            | CompileTarget::MacOS,
+            | CompileTarget::MacOS
+            | CompileTarget::Linux,
             "device" | "deviceInfo",
             m,
         ) => m == "getInfo",
-        (CompileTarget::MacOS, "filePicker", m) => matches!(m, "pickFile" | "pickSaveFile"),
-        (CompileTarget::MacOS, "notifications" | "localNotifications", m) => {
+        (CompileTarget::MacOS | CompileTarget::Linux, "filePicker", m) => {
+            matches!(m, "pickFile" | "pickSaveFile")
+        }
+        (
+            CompileTarget::MacOS | CompileTarget::Linux,
+            "notifications" | "localNotifications",
+            m,
+        ) => {
             matches!(m, "schedule" | "register")
         }
         (CompileTarget::Android | CompileTarget::Ios, "flashlight", m) => {
@@ -1385,7 +1538,8 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             CompileTarget::Android
             | CompileTarget::Ios
             | CompileTarget::Windows
-            | CompileTarget::MacOS,
+            | CompileTarget::MacOS
+            | CompileTarget::Linux,
             "fetch",
             m,
         ) => {
@@ -1395,7 +1549,8 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             CompileTarget::Android
             | CompileTarget::Ios
             | CompileTarget::Windows
-            | CompileTarget::MacOS,
+            | CompileTarget::MacOS
+            | CompileTarget::Linux,
             "secureStorage" | "keystore" | "keychain",
             m,
         ) => matches!(m, "get" | "set" | "remove" | "clear" | "has"),
@@ -1752,7 +1907,13 @@ pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
             let _ = (host, port, path);
             return macos::urlsession_fetch(&spec);
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        {
+            let raw_req = build_raw_http_request(&spec, host_port, &path);
+            let raw_resp = linux::https_exchange(host, port, raw_req.as_bytes(), spec.timeout_ms)?;
+            return parse_raw_http_response(&raw_resp);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = (&spec, host, port, path);
             return Err("UNSUPPORTED: Direct HTTPS fetch in core test runner uses platform URLSession/HttpURLConnection on mobile".into());
@@ -1771,6 +1932,24 @@ pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
+    let req = build_raw_http_request(&spec, host_port, &path);
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("HARDWARE_ERROR: Write failed: {e}"))?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
+            format!("TIMEOUT: Request timed out after {}ms", spec.timeout_ms)
+        } else {
+            format!("HARDWARE_ERROR: Read failed: {e}")
+        }
+    })?;
+
+    parse_raw_http_response(&raw)
+}
+
+fn build_raw_http_request(spec: &HttpRequestSpec, host_port: &str, path: &str) -> String {
     let mut req = format!(
         "{} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n",
         spec.method
@@ -1794,19 +1973,10 @@ pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
     if !spec.body.is_empty() {
         req.push_str(&spec.body);
     }
+    req
+}
 
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("HARDWARE_ERROR: Write failed: {e}"))?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
-            format!("TIMEOUT: Request timed out after {}ms", spec.timeout_ms)
-        } else {
-            format!("HARDWARE_ERROR: Read failed: {e}")
-        }
-    })?;
-
+fn parse_raw_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
     let split_pos = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -1819,7 +1989,13 @@ pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "HARDWARE_ERROR: Malformed HTTP response".to_string())?;
 
     let head = String::from_utf8_lossy(&raw[..split_pos.0]);
-    let body = raw[split_pos.1..].to_vec();
+    let mut body = raw[split_pos.1..].to_vec();
+    if head.lines().any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.starts_with("transfer-encoding:") && low.contains("chunked")
+    }) {
+        body = decode_chunked_body(&body);
+    }
     let status = head
         .lines()
         .next()
@@ -1827,12 +2003,40 @@ pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(500);
     if status >= 400 {
-        return Err(format!(
-            "HTTP {status}: {}",
-            String::from_utf8_lossy(&body).trim()
-        ));
+        let redacted =
+            crate::security::redact_sensitive_for_log(String::from_utf8_lossy(&body).trim());
+        return Err(format!("HTTP {status}: {redacted}"));
     }
     Ok(body)
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let Some(rel_end) = raw[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let len_hex = String::from_utf8_lossy(&raw[i..i + rel_end]);
+        let size_str = len_hex.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_str, 16) else {
+            break;
+        };
+        i += rel_end + 2;
+        if chunk_len == 0 || i + chunk_len > raw.len() {
+            break;
+        }
+        out.extend_from_slice(&raw[i..i + chunk_len]);
+        i += chunk_len;
+        if raw.get(i..i + 2) == Some(b"\r\n") {
+            i += 2;
+        }
+    }
+    if out.is_empty() {
+        raw.to_vec()
+    } else {
+        out
+    }
 }
 
 /// Minimal dependency-free JSON field lookup for flat JSON objects (`"key":"val"` or numbers/bools).
@@ -1921,6 +2125,7 @@ pub mod macos {
         fn pn_macos_pick_file(is_save: i32) -> *mut c_char;
         fn pn_macos_battery_status(out_pct: *mut f64, out_charging: *mut bool) -> i32;
         fn pn_macos_network_status(out_connected: *mut bool) -> *mut c_char;
+        fn pn_macos_bundle_id() -> *mut c_char;
         fn pn_macos_os_version() -> *mut c_char;
         fn pn_macos_device_model() -> *mut c_char;
         fn pn_macos_notify(
@@ -2074,10 +2279,9 @@ pub mod macos {
             v
         };
         if status >= 400 {
-            return Err(format!(
-                "HTTP {status}: {}",
-                String::from_utf8_lossy(&data).trim()
-            ));
+            let redacted =
+                crate::security::redact_sensitive_for_log(String::from_utf8_lossy(&data).trim());
+            return Err(format!("HTTP {status}: {redacted}"));
         }
         Ok(data)
     }
@@ -2118,6 +2322,10 @@ pub mod macos {
         let kind = take_c_string(unsafe { pn_macos_network_status(&mut connected) })
             .unwrap_or_else(|| "none".into());
         (connected, kind)
+    }
+
+    pub fn bundle_identifier() -> Option<String> {
+        take_c_string(unsafe { pn_macos_bundle_id() })
     }
 
     pub fn os_version() -> String {
@@ -2557,8 +2765,9 @@ mod win32 {
             let _ = close_handle(session);
 
             if status >= 400 {
-                let body = String::from_utf8_lossy(&out);
-                return Err(format!("HTTP {status}: {}", body.trim()));
+                let body =
+                    crate::security::redact_sensitive_for_log(String::from_utf8_lossy(&out).trim());
+                return Err(format!("HTTP {status}: {body}"));
             }
             Ok(out)
         }
@@ -2646,6 +2855,401 @@ mod win32 {
     }
 }
 
+pub mod linux {
+    /// Parses `/etc/os-release` `PRETTY_NAME` or `NAME`+`VERSION` fields cleanly.
+    pub fn parse_os_release_pretty_name(raw: &str) -> Option<String> {
+        let mut pretty = None;
+        let mut name = None;
+        let mut ver = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let clean = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                match k.trim() {
+                    "PRETTY_NAME" if !clean.is_empty() => pretty = Some(clean),
+                    "NAME" if !clean.is_empty() => name = Some(clean),
+                    "VERSION_ID" if !clean.is_empty() => ver = Some(clean),
+                    _ => {}
+                }
+            }
+        }
+        pretty.or_else(|| match (name, ver) {
+            (Some(n), Some(v)) => Some(format!("{n} {v}")),
+            (Some(n), None) => Some(n),
+            _ => None,
+        })
+    }
+
+    /// Parses Linux `/sys/class/power_supply/BAT*/capacity` and `status`.
+    pub fn parse_battery_sysfs(capacity_text: &str, status_text: &str) -> Option<(f64, bool)> {
+        let pct_val = capacity_text.trim().parse::<f64>().ok()?;
+        let pct = (pct_val / 100.0).clamp(0.0, 1.0);
+        let st = status_text.trim().to_ascii_lowercase();
+        let charging = matches!(st.as_str(), "charging" | "full");
+        Some((pct, charging))
+    }
+
+    /// Classifies a Linux `/sys/class/net/<iface>` interface state and medium.
+    pub fn classify_net_interface(
+        name: &str,
+        operstate: &str,
+        has_wireless: bool,
+    ) -> Option<&'static str> {
+        let n = name.trim();
+        if n == "lo" || operstate.trim() != "up" {
+            return None;
+        }
+        if has_wireless || n.starts_with("wl") {
+            Some("wifi")
+        } else if n.starts_with("en") || n.starts_with("eth") {
+            Some("ethernet")
+        } else if n.starts_with("ww") || n.starts_with("usb") {
+            Some("cellular")
+        } else {
+            Some("other")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    use std::ffi::{CStr, CString};
+    #[cfg(target_os = "linux")]
+    use std::os::raw::c_char;
+
+    #[cfg(target_os = "linux")]
+    extern "C" {
+        fn pn_linux_free_str(ptr: *mut c_char);
+        fn pn_linux_free_bytes(ptr: *mut u8);
+        fn pn_linux_secret_set(
+            service: *const c_char,
+            account: *const c_char,
+            secret_utf8: *const c_char,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+        fn pn_linux_secret_get(
+            service: *const c_char,
+            account: *const c_char,
+            out_found: *mut i32,
+            err_out: *mut *mut c_char,
+        ) -> *mut c_char;
+        fn pn_linux_secret_remove(
+            service: *const c_char,
+            account: *const c_char,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+        fn pn_linux_secret_clear_service(service: *const c_char, err_out: *mut *mut c_char) -> i32;
+        fn pn_linux_https_exchange(
+            host: *const c_char,
+            port: u16,
+            raw_req: *const c_char,
+            raw_req_len: usize,
+            timeout_ms: u64,
+            out_len: *mut usize,
+            err_out: *mut *mut c_char,
+        ) -> *mut u8;
+        fn pn_linux_notify_dbus(
+            app_name: *const c_char,
+            summary: *const c_char,
+            body: *const c_char,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_c_string(ptr: *mut c_char) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { pn_linux_free_str(ptr) };
+        Some(s)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn secret_set(service: &str, account: &str, secret: &str) -> Result<(), String> {
+        let s_c = CString::new(service).map_err(|_| "INVALID_ARGUMENT: NUL in service")?;
+        let a_c = CString::new(account).map_err(|_| "INVALID_ARGUMENT: NUL in account")?;
+        let v_c = CString::new(secret).map_err(|_| "INVALID_ARGUMENT: NUL in secret")?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc =
+            unsafe { pn_linux_secret_set(s_c.as_ptr(), a_c.as_ptr(), v_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "HARDWARE_ERROR: Secret Service write failed".into()))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn secret_get(service: &str, account: &str) -> Result<Option<String>, String> {
+        let s_c = CString::new(service).map_err(|_| "INVALID_ARGUMENT: NUL in service")?;
+        let a_c = CString::new(account).map_err(|_| "INVALID_ARGUMENT: NUL in account")?;
+        let mut found: i32 = 0;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let val_ptr =
+            unsafe { pn_linux_secret_get(s_c.as_ptr(), a_c.as_ptr(), &mut found, &mut err_ptr) };
+        if let Some(err) = take_c_string(err_ptr) {
+            if !val_ptr.is_null() {
+                unsafe { pn_linux_free_str(val_ptr) };
+            }
+            return Err(err);
+        }
+        if found == 0 {
+            return Ok(None);
+        }
+        Ok(take_c_string(val_ptr))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn secret_remove(service: &str, account: &str) -> Result<(), String> {
+        let s_c = CString::new(service).map_err(|_| "INVALID_ARGUMENT: NUL in service")?;
+        let a_c = CString::new(account).map_err(|_| "INVALID_ARGUMENT: NUL in account")?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_linux_secret_remove(s_c.as_ptr(), a_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "HARDWARE_ERROR: Secret Service remove failed".into()))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn secret_clear_service(service: &str) -> Result<(), String> {
+        let s_c = CString::new(service).map_err(|_| "INVALID_ARGUMENT: NUL in service")?;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_linux_secret_clear_service(s_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "HARDWARE_ERROR: Secret Service clear failed".into()))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn https_exchange(
+        host: &str,
+        port: u16,
+        raw_req: &[u8],
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        let h_c = CString::new(host).map_err(|_| "INVALID_ARGUMENT: NUL in host")?;
+        let mut out_len: usize = 0;
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe {
+            pn_linux_https_exchange(
+                h_c.as_ptr(),
+                port,
+                raw_req.as_ptr().cast::<c_char>(),
+                raw_req.len(),
+                timeout_ms,
+                &mut out_len,
+                &mut err_ptr,
+            )
+        };
+        if let Some(err) = take_c_string(err_ptr) {
+            if !ptr.is_null() {
+                unsafe { pn_linux_free_bytes(ptr) };
+            }
+            return Err(err);
+        }
+        if ptr.is_null() {
+            return Ok(Vec::new());
+        }
+        let data = unsafe { std::slice::from_raw_parts(ptr, out_len) }.to_vec();
+        unsafe { pn_linux_free_bytes(ptr) };
+        Ok(data)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn os_version() -> String {
+        std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|s| parse_os_release_pretty_name(&s))
+            .unwrap_or_else(|| "Linux".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn device_model() -> String {
+        for path in [
+            "/sys/devices/virtual/dmi/id/product_name",
+            "/proc/device-tree/model",
+        ] {
+            if let Ok(s) = std::fs::read_to_string(path) {
+                let clean = s.trim_end_matches('\0').trim();
+                if !clean.is_empty() {
+                    return clean.to_string();
+                }
+            }
+        }
+        "Linux PC".into()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn battery_status() -> Option<(f64, bool)> {
+        let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("BAT"))
+            {
+                let cap = std::fs::read_to_string(p.join("capacity")).ok()?;
+                let st = std::fs::read_to_string(p.join("status")).unwrap_or_default();
+                if let Some(parsed) = parse_battery_sysfs(&cap, &st) {
+                    return Some(parsed);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn network_status() -> (bool, String) {
+        let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+            return (false, "none".into());
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let op = std::fs::read_to_string(p.join("operstate")).unwrap_or_default();
+            let has_wl = p.join("wireless").exists();
+            if let Some(kind) = classify_net_interface(&name, &op, has_wl) {
+                return (true, kind.to_string());
+            }
+        }
+        (false, "none".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn clipboard_read() -> Option<String> {
+        use std::process::Command;
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if let Ok(out) = Command::new("wl-paste").arg("--no-newline").output() {
+                if out.status.success() {
+                    return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+            }
+        }
+        for (bin, args) in [
+            ("xclip", vec!["-selection", "clipboard", "-o"]),
+            ("xsel", vec!["--clipboard", "--output"]),
+        ] {
+            if let Ok(out) = Command::new(bin).args(&args).output() {
+                if out.status.success() {
+                    return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn clipboard_write(text: &str) -> bool {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let try_pipe = |bin: &str, args: &[&str]| -> bool {
+            let Ok(mut child) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            child.wait().map(|s| s.success()).unwrap_or(false)
+        };
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() && try_pipe("wl-copy", &[]) {
+            return true;
+        }
+        try_pipe("xclip", &["-selection", "clipboard"])
+            || try_pipe("xsel", &["--clipboard", "--input"])
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn alert(title: &str, message: &str) {
+        use std::process::Command;
+        let _ = Command::new("zenity")
+            .args(["--info", "--title", title, "--text", message])
+            .status()
+            .or_else(|_| {
+                Command::new("kdialog")
+                    .args(["--title", title, "--msgbox", message])
+                    .status()
+            });
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pick_file(save: bool) -> Option<String> {
+        use std::process::Command;
+        let zenity_arg = if save {
+            ["--file-selection", "--save"].as_slice()
+        } else {
+            ["--file-selection"].as_slice()
+        };
+        if let Ok(out) = Command::new("zenity").args(zenity_arg).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        let kdialog_arg = if save {
+            "--getsavefilename"
+        } else {
+            "--getopenfilename"
+        };
+        if let Ok(out) = Command::new("kdialog").arg(kdialog_arg).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn notify(title: &str, body: &str) -> Result<(), String> {
+        let a_c = CString::new("PingNative").unwrap_or_default();
+        let s_c = CString::new(title.replace('\0', "")).unwrap_or_default();
+        let b_c = CString::new(body.replace('\0', "")).unwrap_or_default();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc =
+            unsafe { pn_linux_notify_dbus(a_c.as_ptr(), s_c.as_ptr(), b_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = take_c_string(err_ptr)
+            .unwrap_or_else(|| "UNAVAILABLE: Linux notification service unavailable".into());
+        if std::process::Command::new("notify-send")
+            .args([title, body])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        Err(err)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2669,11 +3273,41 @@ mod tests {
         assert!(!web_sec.supported);
         assert!(!web_sec.available);
 
-        // macOS implements clipboard/Keychain/etc.; Linux does not have a host yet,
-        // and macOS still reports honest `false` for hardware without a macOS API (e.g. haptics).
+        // macOS and Linux implement core OS services (clipboard/secureStorage/fetch) while
+        // honestly reporting false for hardware without a desktop adapter (e.g. haptics/camera).
         assert!(is_module_available(CompileTarget::MacOS, "clipboard"));
         assert!(!is_module_available(CompileTarget::MacOS, "haptics"));
-        assert!(!is_module_available(CompileTarget::Linux, "clipboard"));
+        assert!(is_module_available(CompileTarget::Linux, "clipboard"));
+        assert!(is_module_available(CompileTarget::Linux, "secureStorage"));
+        assert!(is_module_available(CompileTarget::Linux, "fetch"));
+        assert!(!is_module_available(CompileTarget::Linux, "haptics"));
+        assert!(!is_module_available(CompileTarget::Linux, "geolocation"));
+    }
+
+    #[test]
+    fn linux_sysfs_parsers_and_os_release_are_accurate() {
+        let os_rel = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\n";
+        assert_eq!(
+            linux::parse_os_release_pretty_name(os_rel).as_deref(),
+            Some("Ubuntu 24.04.1 LTS")
+        );
+        assert_eq!(
+            linux::parse_battery_sysfs("87\n", "Discharging\n"),
+            Some((0.87, false))
+        );
+        assert_eq!(
+            linux::parse_battery_sysfs("100\n", "Charging\n"),
+            Some((1.0, true))
+        );
+        assert_eq!(linux::classify_net_interface("lo", "up", false), None);
+        assert_eq!(
+            linux::classify_net_interface("wlan0", "up", true),
+            Some("wifi")
+        );
+        assert_eq!(
+            linux::classify_net_interface("eth0", "up", false),
+            Some("ethernet")
+        );
     }
 
     #[test]

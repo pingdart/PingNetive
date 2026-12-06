@@ -992,4 +992,125 @@ mod tests {
         let _ = engine2.host.state.native.secure_clear();
         let _ = std::fs::remove_dir_all(&stor_dir);
     }
+
+    #[test]
+    fn linux_crm_emoji_scroll_resize_atspi_and_cross_target_parity_e2e() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app");
+        let manifest = scan_app_dir(&dir.join("app")).expect("scan my-app");
+        let stor_dir = std::env::temp_dir().join(format!("pn_linux_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stor_dir);
+
+        // Verify the same CRM routes lower cleanly across all five native compilation targets
+        for target in [
+            CompileTarget::Android,
+            CompileTarget::Ios,
+            CompileTarget::Windows,
+            CompileTarget::MacOS,
+            CompileTarget::Linux,
+        ] {
+            let s = DesktopShellApp::from_app_dir_for_target(dir.clone(), &manifest, target)
+                .expect("target CRM shell should compile");
+            let e = PingEngine::new(s, 960.0, 680.0);
+            assert!(
+                !e.commands().is_empty(),
+                "expected initial draw commands for {target:?}"
+            );
+        }
+
+        let shell =
+            DesktopShellApp::from_app_dir_for_target(dir.clone(), &manifest, CompileTarget::Linux)
+                .expect("build Linux shell");
+        let mut engine = PingEngine::new(shell, 960.0, 680.0);
+        engine.set_storage_dir(stor_dir.clone());
+        engine.set_device_info(
+            "Ubuntu 24.04 LTS".into(),
+            "Linux PC".into(),
+            "Linux".into(),
+            "0.1.0".into(),
+            false,
+            false,
+        );
+
+        let has_text = |eng: &PingEngine<DesktopShellApp>, needle: &str| -> bool {
+            eng.commands().iter().any(|c| match c {
+                DrawCommand::DrawText { text, .. } => text.contains(needle),
+                _ => false,
+            })
+        };
+        let button_center = |eng: &PingEngine<DesktopShellApp>, label: &str| -> (f32, f32) {
+            eng.commands()
+                .iter()
+                .find_map(|c| match c {
+                    DrawCommand::DrawText { text, box_rect, .. } if text == label => Some((
+                        box_rect.x + box_rect.width / 2.0,
+                        box_rect.y + box_rect.height / 2.0,
+                    )),
+                    _ => None,
+                })
+                .expect(label)
+        };
+
+        // 1. HiDPI resize, AT-SPI accessibility, and reactive counter
+        engine.host.state.os.pixel_ratio = 2.0;
+        engine.resize(1280.0, 800.0);
+        let a11y = pingnative_renderer::linux_preview::collect_atspi_tree(engine.layout().unwrap());
+        assert!(a11y
+            .iter()
+            .any(|n| n.role == "push-button" && n.name == "Increment"));
+        let (inc_x, inc_y) = button_center(&engine, "Increment");
+        assert!(engine.touch_down(inc_x, inc_y));
+        assert!(has_text(&engine, "Counter: 1"));
+
+        // 2. Dynamic CRM route + SVG/Image commands + scroll + Telugu & emoji grapheme input
+        let (cx, cy) = button_center(&engine, "Customers");
+        assert!(engine.touch_down(cx, cy));
+        assert!(has_text(&engine, "Customer CRM"));
+        assert!(engine.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::DrawSvg { .. } | DrawCommand::DrawImage { .. }
+        )));
+        let _ = engine.scroll_by(120.0);
+        let _ = engine.scroll_by(-120.0);
+
+        let input_rect = engine
+            .commands()
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::DrawText { text, box_rect, .. } if text.contains("Search name") => {
+                    Some(*box_rect)
+                }
+                _ => None,
+            })
+            .expect("search input rect");
+        assert!(engine.touch_down(
+            input_rect.x + input_rect.width / 2.0,
+            input_rect.y + input_rect.height / 2.0
+        ));
+        assert!(engine.text_input("హైదరాబాద్ 🚀👨‍👩‍👧👍🏽🇮🇳"));
+        assert!(engine.key_down("Backspace"));
+        assert!(engine.host.state.event_text.contains("హైదరాబాద్ 🚀👨‍👩‍👧👍🏽"));
+        assert!(!engine.host.state.event_text.contains("🇮🇳"));
+
+        // 3. Persistent Stor survives simulated Linux app restart
+        engine.host.state.stor_set(
+            "crm_theme",
+            pingnative_runtime::StateValue::Text("dark".into()),
+        );
+        let shell2 =
+            DesktopShellApp::from_app_dir_for_target(dir, &manifest, CompileTarget::Linux).unwrap();
+        let mut engine2 = PingEngine::new(shell2, 960.0, 680.0);
+        engine2.set_storage_dir(stor_dir.clone());
+        assert_eq!(
+            engine2
+                .host
+                .state
+                .stor_get("crm_theme", pingnative_runtime::StateValue::Null),
+            pingnative_runtime::StateValue::Text("dark".into())
+        );
+        let _ = std::fs::remove_dir_all(&stor_dir);
+    }
 }

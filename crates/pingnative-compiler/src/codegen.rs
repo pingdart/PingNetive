@@ -382,6 +382,8 @@ fn main() {{
 
     let fonts_dir = if exe_dir.join("fonts").is_dir() {{
         Some(exe_dir.join("fonts"))
+    }} else if exe_dir.join("../share/pingnative/fonts").is_dir() {{
+        Some(exe_dir.join("../share/pingnative/fonts"))
     }} else {{
         resources_dir.map(|p| p.join("fonts")).filter(|p| p.is_dir())
     }};
@@ -411,7 +413,19 @@ fn main() {{
                     &refs,
                     option_env!("PINGNATIVE_FONT_FAMILY"),
                 );
+                #[cfg(target_os = "linux")]
+                pingnative_renderer::linux_font::register_custom_font_files(
+                    &refs,
+                    option_env!("PINGNATIVE_FONT_FAMILY"),
+                );
             }}
+        }}
+    }}
+
+    if std::env::var_os("PINGNATIVE_ASSET_ROOT").is_none() {{
+        let share_dir = exe_dir.join("../share/pingnative");
+        if share_dir.join("public").is_dir() {{
+            std::env::set_var("PINGNATIVE_ASSET_ROOT", share_dir);
         }}
     }}
 
@@ -420,11 +434,13 @@ fn main() {{
     pingnative_renderer::win32_preview::run_window(title, {app_ctor}, 960, 680);
     #[cfg(target_os = "macos")]
     pingnative_renderer::macos_preview::run_window(title, {app_ctor}, 960, 680);
+    #[cfg(target_os = "linux")]
+    pingnative_renderer::linux_preview::run_window(title, {app_ctor}, 960, 680);
 }}
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn main() {{
-    eprintln!("pingnative_desktop binary currently supports Windows and macOS hosts.");
+    eprintln!("pingnative_desktop binary supports Windows, macOS, and Linux desktop hosts.");
 }}
 "#
     )

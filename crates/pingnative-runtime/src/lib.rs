@@ -3,6 +3,7 @@
 pub mod json;
 pub mod native;
 pub mod os;
+pub mod security;
 pub mod stor;
 
 use std::collections::BTreeMap;
@@ -17,6 +18,7 @@ pub use native::{
     PermissionState,
 };
 pub use os::{eval_compile_time_bool, eval_compile_time_string, CompileTarget, OsInfo};
+pub use security::{derive_vault_service_id, redact_sensitive_for_log, sha256, sha256_hex};
 pub use stor::{default_app_storage_dir, Stor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,7 +356,7 @@ impl StateStore {
         );
         if matches!(
             self.os.target,
-            CompileTarget::Windows | CompileTarget::MacOS
+            CompileTarget::Windows | CompileTarget::MacOS | CompileTarget::Linux
         ) {
             if module == "fetch" {
                 match http_fetch_arg(arg) {

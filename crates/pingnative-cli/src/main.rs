@@ -12,18 +12,19 @@ mod desktop_shell;
 mod font_sync;
 mod icon_gen;
 mod ios_proj;
+mod linux_pkg;
 mod term_log;
 
 use android_dev_server::{start_android_live_server, ANDROID_DEV_PORT};
 use config::{load_app_config, AppConfig};
 use desktop_shell::DesktopShellApp;
 use font_sync::{sync_android_fonts, sync_desktop_fonts, sync_ios_fonts};
-use icon_gen::{sync_android_icons, sync_ios_icons, sync_macos_icns};
+use icon_gen::{render_linux_icon_png, sync_android_icons, sync_ios_icons, sync_macos_icns};
 use pingnative_compiler::{
     compile_tsx_file_for_target, emit_full_app_crate, extract_safe_area_from_tsx, AppRouteCodegen,
 };
 use pingnative_router::scan_app_dir;
-use pingnative_runtime::CompileTarget;
+use pingnative_runtime::{get_module_capabilities, is_method_implemented, CompileTarget};
 
 fn main() -> ExitCode {
     term_log::init_console_colors();
@@ -58,12 +59,19 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let aab_flag = args.iter().any(|a| a == "--aab");
     let dmg_flag = args.iter().any(|a| a == "--dmg");
     let ipa_flag = args.iter().any(|a| a == "--ipa");
+    let appimage_flag = args.iter().any(|a| a == "--appimage");
+    let deb_flag = args.iter().any(|a| a == "--deb");
+    let rpm_flag = args.iter().any(|a| a == "--rpm");
     let notarize_flag = args.iter().any(|a| a == "--notarize");
     let release_flag = args.iter().any(|a| a == "--release");
 
     match cmd {
         "devices" => {
             list_devices();
+            Ok(())
+        }
+        "docs-matrix" => {
+            println!("{}", generate_capability_matrix_markdown());
             Ok(())
         }
         "routes" => {
@@ -164,10 +172,44 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         Err("macOS native preview requires a macOS host with Xcode Command Line Tools.".into())
                     }
                 }
-                "linux" => Err(
-                    "Linux native desktop host is not implemented yet (Wayland/X11 backend pending)."
-                        .into(),
-                ),
+                "linux" => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let cfg = load_app_config(&app_dir);
+                        term_log::set_terminal_title(&format!("{} • Linux", cfg.app_name));
+                        env::set_var("PINGNATIVE_ASSET_ROOT", &app_dir);
+                        if let Some(dir) =
+                            pingnative_runtime::default_app_storage_dir(&cfg.package_name)
+                        {
+                            env::set_var("PINGNATIVE_STORAGE_DIR", dir);
+                        }
+                        let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
+                        if let Some(fam) = loaded_fonts.family_name.as_deref() {
+                            println!(
+                                "Loaded custom native font `{fam}` ({} file(s))",
+                                loaded_fonts.files.len()
+                            );
+                        }
+                        let manifest =
+                            scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
+                        let shell = DesktopShellApp::from_app_dir_for_target(
+                            app_dir.clone(),
+                            &manifest,
+                            CompileTarget::Linux,
+                        )?;
+                        let title = format!("{} (Linux)", cfg.app_name);
+                        println!(
+                            "Launching native Linux X11/Wayland/Cairo preview ({} routes discovered)...",
+                            manifest.routes.len()
+                        );
+                        pingnative_renderer::linux_preview::run_window(&title, shell, 960, 680);
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        Err("Linux native preview requires a Linux host or Ubuntu CI runner with X11/Wayland/Cairo.".into())
+                    }
+                }
                 "android" => {
                     let cfg = load_app_config(&app_dir);
                     term_log::set_terminal_title(&format!("{} • Android", cfg.app_name));
@@ -257,7 +299,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         .env("PINGNATIVE_APP_NAME", &cfg.app_name)
                         .env("PINGNATIVE_PACKAGE_NAME", &cfg.package_name)
                         .env("PINGNATIVE_BUNDLE_ID", &cfg.bundle_id);
-                    if let Some(fam) = cfg.fonts_family.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(fam) = cfg
+                        .fonts_family
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         cargo.env("PINGNATIVE_FONT_FAMILY", fam);
                     }
                     println!(
@@ -301,10 +348,19 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     )?;
                     Ok(())
                 }
-                "linux" => Err(
-                    "Linux native desktop packaging is not implemented yet (Wayland/X11 host pending)."
-                        .into(),
-                ),
+                "linux" => {
+                    build_linux_app(
+                        &app_dir,
+                        &out_dir,
+                        &cfg,
+                        arch_flag.as_deref(),
+                        release_flag,
+                        deb_flag,
+                        appimage_flag,
+                        rpm_flag,
+                    )?;
+                    Ok(())
+                }
                 "ios" => {
                     build_ios_app(
                         &app_dir,
@@ -1221,6 +1277,192 @@ fn build_macos_app(
     Ok(app_bundle)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_linux_app(
+    app_dir: &Path,
+    out_dir: &Path,
+    cfg: &AppConfig,
+    arch_flag: Option<&str>,
+    release: bool,
+    build_deb: bool,
+    build_appimage: bool,
+    build_rpm: bool,
+) -> Result<PathBuf, String> {
+    let host_triple = if cfg!(target_arch = "aarch64") {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let (rust_triple, deb_arch, rpm_arch) = match arch_flag {
+        None => {
+            if cfg!(target_arch = "aarch64") {
+                (host_triple, "arm64", "aarch64")
+            } else {
+                (host_triple, "amd64", "x86_64")
+            }
+        }
+        Some("x86_64" | "amd64") => ("x86_64-unknown-linux-gnu", "amd64", "x86_64"),
+        Some("arm64" | "aarch64") => ("aarch64-unknown-linux-gnu", "arm64", "aarch64"),
+        Some(other) => {
+            return Err(format!(
+                "Unsupported Linux arch `{other}` (use `x86_64` or `arm64`)"
+            ))
+        }
+    };
+
+    if !cfg!(target_os = "linux") {
+        return Err(format!(
+            "Building native Linux ELF binaries (`{rust_triple}`) currently requires a Linux host (or CI runner) with GCC/libc and `rustup target add {rust_triple}`."
+        ));
+    }
+
+    let _ = emit_app_from_dir(app_dir, out_dir, CompileTarget::Linux)?;
+    let mut cargo = Command::new("cargo");
+    cargo.arg("build");
+    if release {
+        cargo.arg("--release");
+    }
+    cargo
+        .arg("--bin")
+        .arg("pingnative_desktop")
+        .current_dir(out_dir)
+        .env("PINGNATIVE_APP_NAME", &cfg.app_name)
+        .env("PINGNATIVE_PACKAGE_NAME", &cfg.package_name)
+        .env("PINGNATIVE_BUNDLE_ID", &cfg.bundle_id);
+    if arch_flag.is_some() {
+        cargo.arg("--target").arg(rust_triple);
+    }
+    if let Some(fam) = cfg
+        .fonts_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cargo.env("PINGNATIVE_FONT_FAMILY", fam);
+    }
+    println!(
+        "Building native Linux binary `{}` ({rust_triple})...",
+        out_dir.display()
+    );
+    let status = cargo.status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "cargo build exited with status {status} for `{rust_triple}`"
+        ));
+    }
+
+    let profile = if release { "release" } else { "debug" };
+    let bin_src = if arch_flag.is_some() {
+        out_dir
+            .join("target")
+            .join(rust_triple)
+            .join(profile)
+            .join("pingnative_desktop")
+    } else {
+        out_dir
+            .join("target")
+            .join(profile)
+            .join("pingnative_desktop")
+    };
+    if !bin_src.is_file() {
+        return Err(format!(
+            "Expected compiled Linux binary at `{}`",
+            bin_src.display()
+        ));
+    }
+
+    let linux_dir = app_dir.join(".pingnative").join("linux");
+    fs::create_dir_all(&linux_dir).map_err(|e| e.to_string())?;
+    let slug = sanitize_slug(&cfg.app_name, "pingnative");
+    let exe_dst = linux_dir.join(&slug);
+    fs::copy(&bin_src, &exe_dst).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&exe_dst)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exe_dst, perms).map_err(|e| e.to_string())?;
+    }
+
+    bundle_desktop_assets(app_dir, &linux_dir, cfg)?;
+    let icon_png = render_linux_icon_png(app_dir, cfg)?;
+    fs::write(linux_dir.join(format!("{slug}.png")), &icon_png).map_err(|e| e.to_string())?;
+    let desktop_entry = linux_pkg::linux_desktop_entry(cfg, &slug, &slug);
+    fs::write(linux_dir.join(format!("{slug}.desktop")), &desktop_entry)
+        .map_err(|e| e.to_string())?;
+
+    let bin_size = fs::metadata(&exe_dst).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "Built standalone Linux binary -> {} ({bin_size} bytes)",
+        exe_dst.display()
+    );
+
+    if build_deb {
+        let deb_path = linux_dir.join(format!("{slug}_{}_{deb_arch}.deb", cfg.version));
+        let bin_bytes = fs::read(&exe_dst).map_err(|e| e.to_string())?;
+        linux_pkg::build_deb_package(
+            &deb_path,
+            cfg,
+            &slug,
+            deb_arch,
+            &bin_bytes,
+            &linux_dir,
+            Some(&icon_png),
+        )?;
+        let sz = fs::metadata(&deb_path).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "Built Debian package -> {} ({sz} bytes)",
+            deb_path.display()
+        );
+    }
+
+    if build_appimage {
+        let appdir = linux_dir.join(format!("{slug}.AppDir"));
+        let appimage_path = linux_dir.join(format!("{slug}-{}-{rpm_arch}.AppImage", cfg.version));
+        let packed = linux_pkg::stage_appdir_and_maybe_pack(
+            &appdir,
+            &appimage_path,
+            cfg,
+            &slug,
+            &exe_dst,
+            &linux_dir,
+            Some(&icon_png),
+        )?;
+        if packed {
+            let sz = fs::metadata(&appimage_path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "Built Linux AppImage -> {} ({sz} bytes)",
+                appimage_path.display()
+            );
+        } else {
+            println!(
+                "Staged Linux AppDir -> {} (install `appimagetool` to pack `.AppImage`)",
+                appdir.display()
+            );
+        }
+    }
+
+    if build_rpm {
+        let rpm_staging = linux_dir.join(".rpm_staging");
+        let rpm_path = linux_dir.join(format!("{slug}-{}-1.{rpm_arch}.rpm", cfg.version));
+        linux_pkg::build_rpm_with_rpmbuild(
+            &rpm_staging,
+            &rpm_path,
+            cfg,
+            &slug,
+            rpm_arch,
+            &exe_dst,
+            &linux_dir,
+        )?;
+        let sz = fs::metadata(&rpm_path).map(|m| m.len()).unwrap_or(0);
+        println!("Built RPM package -> {} ({sz} bytes)", rpm_path.display());
+    }
+
+    Ok(exe_dst)
+}
+
 fn query_ios_simulators() -> Vec<String> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
@@ -1253,7 +1495,7 @@ fn list_devices() {
     } else if cfg!(target_os = "windows") {
         ("Windows (windows)", "windows", "Win32 PingEngine")
     } else {
-        ("Linux (linux)", "linux", "Linux host (planned)")
+        ("Linux (linux)", "linux", "X11 / Wayland / Cairo")
     };
 
     let total = 2 + android_devices.len() + ios_sims.len();
@@ -2705,6 +2947,26 @@ fn find_file_named(dir: &Path, target_name: &str, depth: usize) -> Option<PathBu
     None
 }
 
+pub fn find_file_named_with_ext(dir: &Path, ext: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        {
+            return Some(p);
+        }
+        if p.is_dir() {
+            if let Some(found) = find_file_named_with_ext(&p, ext) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn find_flag(args: &[String], name: &str) -> Result<Option<String>, String> {
     if let Some(pos) = args.iter().position(|a| a == name) {
         let val = args
@@ -2718,15 +2980,80 @@ fn find_flag(args: &[String], name: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+fn generate_capability_matrix_markdown() -> String {
+    let modules = [
+        ("device", "getInfo", "Device Hardware Info"),
+        ("battery", "getInfo", "Battery Level & Charging"),
+        ("network", "getStatus", "Network Reachability"),
+        ("fetch", "request", "HTTP / TLS Networking"),
+        (
+            "filesystem",
+            "readFile",
+            "Sandboxed Filesystem (`readFile`, `writeFile`, `deleteFile`, `exists`, `listDir`)",
+        ),
+        ("secureStorage", "set", "Encrypted Key-Value Vault"),
+        ("clipboard", "read", "System Clipboard"),
+        ("dialog", "alert", "Native Modal Dialogs"),
+        (
+            "notifications",
+            "schedule",
+            "Local Desktop / Push Notifications",
+        ),
+        ("filePicker", "pickFile", "Native File Open / Save Picker"),
+        ("haptics", "impact", "Haptic Feedback"),
+        (
+            "geolocation",
+            "getCurrentPosition",
+            "GPS / Location Coordinates",
+        ),
+        (
+            "biometrics",
+            "authenticate",
+            "Biometric Auth (Fingerprint / Face)",
+        ),
+        ("camera", "capture", "Camera Capture"),
+        ("microphone", "record", "Audio / Microphone"),
+        ("bluetooth", "scan", "Bluetooth / BLE"),
+    ];
+    let mut out = String::from(
+        "| Module (`native.<mod>`) | Web (`support`) | Android (`impl`) | iOS (`impl`) | Windows (`impl`) | macOS (`impl`) | Linux (`impl`) |\n| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n",
+    );
+    let label = |t: CompileTarget, m: &str, meth: &str| -> &'static str {
+        let cap = get_module_capabilities(t, m);
+        if !cap.supported {
+            "Unavailable"
+        } else if cap.implemented && is_method_implemented(t, m, meth) {
+            "Implemented"
+        } else {
+            "Pending"
+        }
+    };
+    for (m, meth, desc) in modules {
+        out.push_str(&format!(
+            "| **`native.{m}`** ({desc}) | {} | {} | {} | {} | {} | {} |\n",
+            get_module_capabilities(CompileTarget::Web, m)
+                .support
+                .as_str(),
+            label(CompileTarget::Android, m, meth),
+            label(CompileTarget::Ios, m, meth),
+            label(CompileTarget::Windows, m, meth),
+            label(CompileTarget::MacOS, m, meth),
+            label(CompileTarget::Linux, m, meth),
+        ));
+    }
+    out
+}
+
 fn print_help() {
     println!(
         "PingNative Compiler & Engine CLI (Rust)
 Usage:
   pingnative devices
+  pingnative docs-matrix
   pingnative routes --app <path>
   pingnative compile --app <path> [--out <dir>]
   pingnative dev <desktop|macos|windows|linux|android|ios> --app <path> [-d <device-id>] [--abi arm64-v8a,x86_64]
-  pingnative build <desktop|macos|windows|linux|android|ios> --app <path> [--out <dir>] [--abi arm64-v8a,x86_64,armeabi-v7a] [--aab] [--release] [--arch arm64|x86_64|universal|device|sim] [--dmg] [--ipa] [--sign <identity>] [--notarize]"
+  pingnative build <desktop|macos|windows|linux|android|ios> --app <path> [--out <dir>] [--abi arm64-v8a,x86_64,armeabi-v7a] [--aab] [--release] [--arch arm64|x86_64|universal|device|sim] [--dmg] [--ipa] [--deb] [--appimage] [--rpm] [--sign <identity>] [--notarize]"
     );
 }
 

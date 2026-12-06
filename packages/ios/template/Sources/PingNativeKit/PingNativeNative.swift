@@ -367,6 +367,12 @@ public enum PingNativeNative {
         onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
     ) {
         let service = Bundle.main.bundleIdentifier ?? "dev.pingnative.app"
+        let accessGroup = ProcessInfo.processInfo.environment["PINGNATIVE_KEYCHAIN_ACCESS_GROUP"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        func applyScope(_ dict: inout [CFString: Any]) {
+            if let g = accessGroup, !g.isEmpty {
+                dict[kSecAttrAccessGroup] = g
+            }
+        }
         switch method {
         case "set":
             let (rawKey, val) = parseKeyAndValue(arg)
@@ -375,11 +381,12 @@ public enum PingNativeNative {
                 onResult(false, "false", "INVALID_ARGUMENT: Keychain key must not be empty")
                 return
             }
-            let query: [CFString: Any] = [
+            var query: [CFString: Any] = [
                 kSecClass: kSecClassGenericPassword,
                 kSecAttrService: service,
                 kSecAttrAccount: key,
             ]
+            applyScope(&query)
             let attrs: [CFString: Any] = [
                 kSecValueData: data,
                 kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -398,13 +405,14 @@ public enum PingNativeNative {
             }
         case "get":
             let key = arg.trimmingCharacters(in: .whitespacesAndNewlines)
-            let query: [CFString: Any] = [
+            var query: [CFString: Any] = [
                 kSecClass: kSecClassGenericPassword,
                 kSecAttrService: service,
                 kSecAttrAccount: key,
                 kSecReturnData: true,
                 kSecMatchLimit: kSecMatchLimitOne,
             ]
+            applyScope(&query)
             var result: AnyObject?
             let status = SecItemCopyMatching(query as CFDictionary, &result)
             if status == errSecItemNotFound {
@@ -416,31 +424,34 @@ public enum PingNativeNative {
             }
         case "has":
             let key = arg.trimmingCharacters(in: .whitespacesAndNewlines)
-            let query: [CFString: Any] = [
+            var query: [CFString: Any] = [
                 kSecClass: kSecClassGenericPassword,
                 kSecAttrService: service,
                 kSecAttrAccount: key,
                 kSecMatchLimit: kSecMatchLimitOne,
             ]
+            applyScope(&query)
             let status = SecItemCopyMatching(query as CFDictionary, nil)
             onResult(true, status == errSecSuccess ? "true" : "false", nil)
         case "remove":
             let key = arg.trimmingCharacters(in: .whitespacesAndNewlines)
-            let query: [CFString: Any] = [
+            var query: [CFString: Any] = [
                 kSecClass: kSecClassGenericPassword,
                 kSecAttrService: service,
                 kSecAttrAccount: key,
             ]
+            applyScope(&query)
             let status = SecItemDelete(query as CFDictionary)
             let ok = (status == errSecSuccess || status == errSecItemNotFound)
             onResult(ok, ok ? "true" : "false", ok ? nil : "HARDWARE_ERROR: Keychain delete OSStatus \(status)")
         case "isAvailable":
             onResult(true, "true", nil)
         case "clear":
-            let query: [CFString: Any] = [
+            var query: [CFString: Any] = [
                 kSecClass: kSecClassGenericPassword,
                 kSecAttrService: service,
             ]
+            applyScope(&query)
             let status = SecItemDelete(query as CFDictionary)
             let ok = (status == errSecSuccess || status == errSecItemNotFound)
             onResult(ok, ok ? "true" : "false", ok ? nil : "HARDWARE_ERROR: Keychain clear OSStatus \(status)")

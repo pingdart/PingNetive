@@ -1,12 +1,13 @@
 {
   "name": "@pingnative/compiler",
   "version": "0.1.0",
-  "description": "TypeScript bridge to the Rust PingCompiler AOT binary",
+  "description": "TypeScript bridge and semantic pre-validator for the Rust PingCompiler AOT binary",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0"

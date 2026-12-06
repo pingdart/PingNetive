@@ -36,6 +36,30 @@ void pn_macos_free_bytes(uint8_t *ptr) {
     free(ptr);
 }
 
+static void pn_apply_keychain_scope(NSMutableDictionary *dict, BOOL for_write) {
+    NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
+    const char *envGroup = getenv("PINGNATIVE_KEYCHAIN_ACCESS_GROUP");
+    if (envGroup && envGroup[0]) {
+        NSString *groupStr = [NSString stringWithUTF8String:envGroup];
+        if (groupStr.length > 0) {
+            dict[(__bridge id)kSecAttrAccessGroup] = groupStr;
+        }
+    }
+    if (for_write) {
+        dict[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+        if (bundleId.length > 0) {
+            dict[(__bridge id)kSecAttrDescription] = bundleId;
+        }
+    }
+}
+
+char *pn_macos_bundle_id(void) {
+    @autoreleasepool {
+        NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
+        return bundleId.length ? pn_dup_nsstring(bundleId) : NULL;
+    }
+}
+
 int32_t pn_macos_keychain_set(
     const char *service_c,
     const char *account_c,
@@ -58,19 +82,21 @@ int32_t pn_macos_keychain_set(
             ? [NSData dataWithBytes:data_ptr length:data_len]
             : [NSData data];
 
-        NSDictionary *query = @{
+        NSMutableDictionary *query = [@{
             (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService : service,
             (__bridge id)kSecAttrAccount : account,
-        };
+        } mutableCopy];
+        pn_apply_keychain_scope(query, NO);
         NSDictionary *updateAttrs = @{
             (__bridge id)kSecValueData : valueData,
+            (__bridge id)kSecAttrAccessible : (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         };
         OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)updateAttrs);
         if (status == errSecItemNotFound) {
             NSMutableDictionary *insert = [query mutableCopy];
             insert[(__bridge id)kSecValueData] = valueData;
-            insert[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlock;
+            pn_apply_keychain_scope(insert, YES);
             status = SecItemAdd((__bridge CFDictionaryRef)insert, NULL);
         }
         if (status != errSecSuccess) {
@@ -97,13 +123,14 @@ uint8_t *pn_macos_keychain_get(
     @autoreleasepool {
         NSString *service = [NSString stringWithUTF8String:service_c];
         NSString *account = [NSString stringWithUTF8String:account_c];
-        NSDictionary *query = @{
+        NSMutableDictionary *query = [@{
             (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService : service,
             (__bridge id)kSecAttrAccount : account,
             (__bridge id)kSecReturnData : @YES,
             (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitOne,
-        };
+        } mutableCopy];
+        pn_apply_keychain_scope(query, NO);
         CFTypeRef result = NULL;
         OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
         if (status == errSecItemNotFound) {
@@ -136,12 +163,13 @@ int32_t pn_macos_keychain_has(const char *service_c, const char *account_c) {
         NSString *service = [NSString stringWithUTF8String:service_c];
         NSString *account = [NSString stringWithUTF8String:account_c];
         if (!service.length || !account.length) return 0;
-        NSDictionary *query = @{
+        NSMutableDictionary *query = [@{
             (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService : service,
             (__bridge id)kSecAttrAccount : account,
             (__bridge id)kSecMatchLimit : (__bridge id)kSecMatchLimitOne,
-        };
+        } mutableCopy];
+        pn_apply_keychain_scope(query, NO);
         OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, NULL);
         return status == errSecSuccess ? 1 : 0;
     }
@@ -152,11 +180,12 @@ int32_t pn_macos_keychain_remove(const char *service_c, const char *account_c, c
     @autoreleasepool {
         NSString *service = [NSString stringWithUTF8String:service_c];
         NSString *account = [NSString stringWithUTF8String:account_c];
-        NSDictionary *query = @{
+        NSMutableDictionary *query = [@{
             (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService : service,
             (__bridge id)kSecAttrAccount : account,
-        };
+        } mutableCopy];
+        pn_apply_keychain_scope(query, NO);
         OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
         if (status == errSecSuccess || status == errSecItemNotFound) {
             return 0;
@@ -170,10 +199,11 @@ int32_t pn_macos_keychain_clear(const char *service_c, char **err_out) {
     if (!service_c) return 0;
     @autoreleasepool {
         NSString *service = [NSString stringWithUTF8String:service_c];
-        NSDictionary *query = @{
+        NSMutableDictionary *query = [@{
             (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
             (__bridge id)kSecAttrService : service,
-        };
+        } mutableCopy];
+        pn_apply_keychain_scope(query, NO);
         OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
         if (status == errSecSuccess || status == errSecItemNotFound) {
             return 0;

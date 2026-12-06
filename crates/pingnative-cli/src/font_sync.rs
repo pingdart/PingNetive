@@ -301,6 +301,14 @@ pub fn sync_desktop_fonts(app_dir: &Path, cfg: &AppConfig) -> DiscoveredFonts {
             fonts.family_name.as_deref(),
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        let refs: Vec<&Path> = fonts.files.iter().map(PathBuf::as_path).collect();
+        pingnative_renderer::linux_font::register_custom_font_files(
+            &refs,
+            fonts.family_name.as_deref(),
+        );
+    }
     fonts
 }
 

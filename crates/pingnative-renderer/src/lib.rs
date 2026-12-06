@@ -2,6 +2,8 @@
 
 pub mod c_abi;
 pub mod layout;
+pub mod linux_font;
+pub mod linux_preview;
 #[cfg(target_os = "macos")]
 pub mod macos_font;
 #[cfg(target_os = "macos")]
