@@ -3557,12 +3557,11 @@ impl<'a> Parser<'a> {
             ExprIr::Literal(StateValue::Text(summary))
         } else if let Ok(first_expr) = self.parse_expr() {
             if self.peek().kind == TokenKind::Comma {
-                let mut segs = vec![TextSegmentIr::Expr(first_expr)];
+                let mut arg_exprs = vec![first_expr];
                 while self.peek().kind == TokenKind::Comma {
                     self.bump(); // ,
                     if let Ok(next_expr) = self.parse_expr() {
-                        segs.push(TextSegmentIr::Literal("|".into()));
-                        segs.push(TextSegmentIr::Expr(next_expr));
+                        arg_exprs.push(next_expr);
                     } else {
                         break;
                     }
@@ -3570,7 +3569,22 @@ impl<'a> Parser<'a> {
                 while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
                     self.bump();
                 }
-                ExprIr::Template(segs)
+                let mut entries = Vec::new();
+                if let Some(first) = arg_exprs.first() {
+                    entries.push(ObjectEntryIr::Prop("key".into(), first.clone()));
+                }
+                if let Some(second) = arg_exprs.get(1) {
+                    entries.push(ObjectEntryIr::Prop("value".into(), second.clone()));
+                }
+                if let Some(third) = arg_exprs.get(2) {
+                    entries.push(ObjectEntryIr::Prop("extra".into(), third.clone()));
+                }
+                let array_items = arg_exprs.into_iter().map(ArrayItemIr::Value).collect();
+                entries.push(ObjectEntryIr::Prop(
+                    "args".into(),
+                    ExprIr::ArrayLit(array_items),
+                ));
+                ExprIr::JsonStringify(Box::new(ExprIr::ObjectLit(entries)))
             } else {
                 while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
                     self.bump();

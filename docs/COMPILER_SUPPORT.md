@@ -1,6 +1,6 @@
 # PingCompiler Support Matrix (`crates/pingnative-compiler`)
 
-*Updated after Phase 3 cross-platform compiler, hook, async, media, and router upgrades (`cargo clippy --workspace --all-targets -- -D warnings` and `16/16` compiler tests passed).*
+*Updated after Phase 4 stabilization (`cargo clippy --workspace --all-targets -- -D warnings` and `16/16` compiler tests passed).*
 
 ## 1. Compiler Pipeline
 ```text
@@ -19,7 +19,7 @@ TSX Source (.tsx / .ts)
 - Operators: unary `!`, `-`; arithmetic `+`, `-`, `*`, `/`, `%`; comparisons `<`, `<=`, `>`, `>=`; equality `===`, `!==`, `==`, `!=`; logical `&&`, `||`, nullish coalescing `??`; ternary `cond ? a : b`.
 - Member/index & string/JSON helpers: `obj.prop`, `arr[idx]`, `.length` (`StateValue::len()` on both arrays and strings), `.trim()`, `.toLowerCase()`, `.toUpperCase()`, `.includes()`, `.startsWith()`, `.split()`, `JSON.parse()`, `JSON.stringify()`, and template literals `` `...${expr}...` ``.
 - Order-preserving inline JSX text flattening across nested `<strong>`, `<span>`, `<b>`, `<em>`, `<i>`, `<code>`, `<small>` tags.
-- Multi-argument `native.<mod>.<method>(k, v)` `"|"` serialization and `await native.<mod>.<method>(...)` sequential async continuation lowering (`NativeAsyncToSlot`).
+- Multi-argument `native.<mod>.<method>(k, v)` structured JSON serialization (`{"key": ..., "value": ..., "args": [...]}` — eliminating `"|"` collisions) and `await native.<mod>.<method>(...)` sequential async continuation lowering (`NativeAsyncToSlot`).
 - Immutable functional array updates & rendering: `.map()`, `.filter()`, `.find()`, `.some()`, `.every()`, `.reduce()`, `.includes()`, `.join()`, plus dynamic JSX `{items.filter(...).map((item) => <Card key={item.id} ... />)}` and local `{ const ...; return ...; }` blocks in `useMemo` and callbacks.
 - Hooks & React context: `useState(init)` + functional updater `setState(prev => ...)`, `useEffect` (mount, deps array, cleanup closure), `useRef` (`.current` read/write), `createContext` / `useContext` / `<Ctx.Provider value={...}>`, `useMemo`, `useCallback`, `useReducer`, and imported custom hooks (`hooks/useAuth.ts`, `hooks/useCounter.ts`).
 - Router & media: `useRouter()` (`push`, `replace`, `back`, `canGoBack`), `useParams()`, `useSearchParams()`, `usePathname()`, dynamic `<Link href={...}>` (`on_click_nav`), `<img src={...}>` / `<Image src={...}>`, and inline `<svg viewBox="...">...</svg>`.

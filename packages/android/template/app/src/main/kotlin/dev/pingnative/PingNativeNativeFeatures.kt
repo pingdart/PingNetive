@@ -105,6 +105,34 @@ object PingNativeNativeFeatures {
         }
     }
 
+    /** Parses structured JSON `{"key": ..., "value": ..., "args": [...]}` payloads safely. */
+    fun parseKeyAndValue(arg: String): Pair<String, String> {
+        val trimmed = arg.trim()
+        if (trimmed.startsWith("{")) {
+            try {
+                val obj = org.json.JSONObject(trimmed)
+                val argsArr = obj.optJSONArray("args")
+                if (argsArr != null) {
+                    if (argsArr.length() >= 2) {
+                        return Pair(argsArr.optString(0, ""), argsArr.optString(1, ""))
+                    }
+                    if (argsArr.length() == 1) {
+                        return Pair(argsArr.optString(0, ""), "")
+                    }
+                }
+                return Pair(obj.optString("key", ""), obj.optString("value", ""))
+            } catch (_: Exception) {
+                // Fall back to direct/legacy parsing below only when payload is not valid JSON.
+            }
+        }
+        val idx = arg.indexOf('|')
+        return if (idx >= 0) {
+            Pair(arg.substring(0, idx), arg.substring(idx + 1))
+        } else {
+            Pair(arg, "")
+        }
+    }
+
     fun dispatch(
         view: View,
         context: Context,
@@ -113,7 +141,7 @@ object PingNativeNativeFeatures {
         arg: String,
         onResult: ((ok: Boolean, valueText: String, errorText: String?) -> Unit)? = null,
     ) {
-        Log.i(TAG, "native.$module.$method($arg)")
+        Log.i(TAG, "native.$module.$method (argLen=${arg.length})")
         when (module) {
             "haptics" -> {
                 when (method) {
@@ -180,6 +208,22 @@ object PingNativeNativeFeatures {
                             urlStr = json.optString("url", "").trim()
                             httpMethod = json.optString("method", "GET").trim().uppercase().ifEmpty { "GET" }
                             reqBody = json.optString("body", "")
+                            val argsArr = json.optJSONArray("args")
+                            if (urlStr.isEmpty() && argsArr != null && argsArr.length() > 0) {
+                                when (argsArr.length()) {
+                                    1 -> urlStr = argsArr.optString(0, "").trim()
+                                    2 -> {
+                                        httpMethod = "POST"
+                                        urlStr = argsArr.optString(0, "").trim()
+                                        reqBody = argsArr.optString(1, "")
+                                    }
+                                    else -> {
+                                        httpMethod = argsArr.optString(0, "GET").trim().uppercase().ifEmpty { "GET" }
+                                        urlStr = argsArr.optString(1, "").trim()
+                                        reqBody = argsArr.optString(2, "")
+                                    }
+                                }
+                            }
                             timeoutMs = json.optInt("timeoutMs", 10_000).coerceIn(200, 60_000)
                             json.optJSONObject("headers")?.let { hdrObj ->
                                 val keys = hdrObj.keys()
@@ -255,9 +299,7 @@ object PingNativeNativeFeatures {
                 }
                 when (method) {
                     "writeFile" -> {
-                        val parts = arg.split("|", limit = 2)
-                        val rel = parts.getOrElse(0) { "" }
-                        val data = parts.getOrElse(1) { "" }
+                        val (rel, data) = parseKeyAndValue(arg)
                         val f = safeFile(rel)
                         if (f == null) {
                             onResult?.invoke(false, "false", "INVALID_ARGUMENT: Path outside app files dir")
@@ -500,9 +542,8 @@ object PingNativeNativeFeatures {
                     onResult?.invoke(true, "true", null)
                 }
                 "set" -> {
-                    val parts = arg.split("|", limit = 2)
-                    val key = parts.getOrElse(0) { "" }.trim()
-                    val plain = parts.getOrElse(1) { "" }
+                    val (rawKey, plain) = parseKeyAndValue(arg)
+                    val key = rawKey.trim()
                     if (key.isEmpty()) {
                         onResult?.invoke(false, "false", "INVALID_ARGUMENT: Secure key must not be empty")
                         return

@@ -27,6 +27,7 @@ public final class PingNativeView: UIView, UIKeyInput {
     }()
 
     private var engineHandle: OpaquePointer?
+    private var isDetached = false
     private let imageCache = NSCache<NSString, UIImage>()
     private var pendingImageUrls = Set<String>()
 
@@ -182,7 +183,8 @@ public final class PingNativeView: UIView, UIKeyInput {
         }
     }
 
-    private func flushNativeCalls(_ handle: OpaquePointer) {
+    private func flushNativeCalls(_ handle: OpaquePointer, depth: Int = 0) {
+        if isDetached || depth >= 32 { return }
         let count = pingnative_engine_native_call_count(handle)
         for idx in 0..<count {
             let reqId = pingnative_engine_native_call_id(handle, idx)
@@ -194,7 +196,7 @@ public final class PingNativeView: UIView, UIKeyInput {
                 PingNativeNative.dispatch(from: self, module: modName, method: fnName, arg: arg) { ok, valueText, errorText in
                     if reqId > 0 {
                         DispatchQueue.main.async { [weak self] in
-                            guard let self = self, let h = self.engineHandle else { return }
+                            guard let self = self, !self.isDetached, let h = self.engineHandle else { return }
                             let changed: Bool
                             if let err = errorText {
                                 changed = pingnative_engine_resolve_native_call(h, reqId, ok, valueText, err)
@@ -203,7 +205,7 @@ public final class PingNativeView: UIView, UIKeyInput {
                             }
                             if changed {
                                 self.syncSystemBarFromEngine()
-                                self.flushNativeCalls(h)
+                                self.flushNativeCalls(h, depth: depth + 1)
                                 self.setNeedsDisplay()
                             }
                         }
@@ -506,6 +508,7 @@ public final class PingNativeView: UIView, UIKeyInput {
     }
 
     deinit {
+        isDetached = true
         if let handle = engineHandle {
             pingnative_engine_destroy(handle)
         }

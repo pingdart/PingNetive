@@ -17,6 +17,27 @@ import Security
 #endif
 
 public enum PingNativeNative {
+    private static func parseKeyAndValue(_ arg: String) -> (String, String) {
+        let trimmed = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{"),
+           let jsonData = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+            if let argsArr = obj["args"] as? [Any] {
+                if argsArr.count >= 2 {
+                    return ("\(argsArr[0])", "\(argsArr[1])")
+                }
+                if argsArr.count == 1 {
+                    return ("\(argsArr[0])", "")
+                }
+            }
+            let key = obj["key"].map { "\($0)" } ?? ""
+            let val = obj["value"].map { "\($0)" } ?? ""
+            return (key, val)
+        }
+        let parts = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
+        return parts.count > 1 ? (String(parts[0]), String(parts[1])) : (arg, "")
+    }
+
     #if canImport(Network)
     private static var pathMonitor: NWPathMonitor?
     private static var monitorStarted = false
@@ -128,6 +149,21 @@ public enum PingNativeNative {
                 let m = (obj["method"] as? String ?? "GET").trimmingCharacters(in: .whitespacesAndNewlines)
                 httpMethod = m.isEmpty ? "GET" : m.uppercased()
                 bodyStr = obj["body"] as? String ?? ""
+                if urlStr.isEmpty(), let argsArr = obj["args"] as? [Any], !argsArr.isEmpty {
+                    let s0 = "\(argsArr[0])".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if argsArr.count == 1 {
+                        urlStr = s0
+                    } else if argsArr.count == 2 {
+                        httpMethod = "POST"
+                        urlStr = s0
+                        bodyStr = "\(argsArr[1])"
+                    } else {
+                        let m0 = s0.uppercased()
+                        httpMethod = m0.isEmpty ? "GET" : m0
+                        urlStr = "\(argsArr[1])".trimmingCharacters(in: .whitespacesAndNewlines)
+                        bodyStr = "\(argsArr[2])"
+                    }
+                }
                 if let tMs = obj["timeoutMs"] as? Double {
                     timeoutSec = max(0.2, min(60.0, tMs / 1000.0))
                 }
@@ -252,9 +288,8 @@ public enum PingNativeNative {
         let service = Bundle.main.bundleIdentifier ?? "dev.pingnative.app"
         switch method {
         case "set":
-            let parts = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false)
-            let key = String(parts.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let val = parts.count > 1 ? String(parts[1]) : ""
+            let (rawKey, val) = parseKeyAndValue(arg)
+            let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty, let data = val.data(using: .utf8) else {
                 onResult(false, "false", "INVALID_ARGUMENT: Keychain key must not be empty")
                 return

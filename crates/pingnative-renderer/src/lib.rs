@@ -706,6 +706,154 @@ fn collect_input_ids(layout: &LayoutNode, out: &mut Vec<(u32, usize)>) {
     }
 }
 
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+fn is_indic_virama(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D
+    )
+}
+
+fn is_indic_consonant(c: char) -> bool {
+    let cp = c as u32;
+    (0x0915..=0x0939).contains(&cp)
+        || (0x0958..=0x095F).contains(&cp)
+        || (0x0995..=0x09B9).contains(&cp)
+        || (0x0A15..=0x0A39).contains(&cp)
+        || (0x0A95..=0x0AB9).contains(&cp)
+        || (0x0B15..=0x0B39).contains(&cp)
+        || (0x0B95..=0x0BB9).contains(&cp)
+        || (0x0C15..=0x0C39).contains(&cp)
+        || (0x0C95..=0x0CB9).contains(&cp)
+        || (0x0D15..=0x0D3A).contains(&cp)
+}
+
+fn is_grapheme_extend_or_spacing(c: char) -> bool {
+    let cp = c as u32;
+    (0x0300..=0x036F).contains(&cp)
+        || (0x0483..=0x0489).contains(&cp)
+        || (0x0591..=0x05BD).contains(&cp)
+        || cp == 0x05BF
+        || (0x05C1..=0x05C2).contains(&cp)
+        || (0x05C4..=0x05C5).contains(&cp)
+        || cp == 0x05C7
+        || (0x0610..=0x061A).contains(&cp)
+        || (0x064B..=0x065F).contains(&cp)
+        || cp == 0x0670
+        || (0x06D6..=0x06DC).contains(&cp)
+        || (0x06DF..=0x06E4).contains(&cp)
+        || (0x06E7..=0x06E8).contains(&cp)
+        || (0x06EA..=0x06ED).contains(&cp)
+        || (0x0900..=0x0903).contains(&cp)
+        || (0x093A..=0x094F).contains(&cp)
+        || (0x0951..=0x0957).contains(&cp)
+        || (0x0962..=0x0963).contains(&cp)
+        || (0x0981..=0x0983).contains(&cp)
+        || (0x09BC..=0x09CD).contains(&cp)
+        || cp == 0x09D7
+        || (0x0A01..=0x0A03).contains(&cp)
+        || (0x0A3C..=0x0A4D).contains(&cp)
+        || (0x0A81..=0x0A83).contains(&cp)
+        || (0x0ABC..=0x0ACD).contains(&cp)
+        || (0x0B01..=0x0B03).contains(&cp)
+        || (0x0B3C..=0x0B4D).contains(&cp)
+        || (0x0B82..=0x0B83).contains(&cp)
+        || (0x0BBE..=0x0BCD).contains(&cp)
+        || (0x0C00..=0x0C04).contains(&cp)
+        || (0x0C3E..=0x0C56).contains(&cp)
+        || (0x0C62..=0x0C63).contains(&cp)
+        || (0x0C81..=0x0C83).contains(&cp)
+        || (0x0CBC..=0x0CCD).contains(&cp)
+        || (0x0D00..=0x0D03).contains(&cp)
+        || (0x0D3E..=0x0D4D).contains(&cp)
+        || (0x1AB0..=0x1AFF).contains(&cp)
+        || (0x1DC0..=0x1DFF).contains(&cp)
+        || (0x20D0..=0x20FF).contains(&cp)
+        || (0xFE00..=0xFE0F).contains(&cp)
+        || (0xFE20..=0xFE2F).contains(&cp)
+        || (0x1F3FB..=0x1F3FF).contains(&cp)
+        || (0xE0100..=0xE01EF).contains(&cp)
+}
+
+fn is_grapheme_boundary(chars: &[char], idx: usize) -> bool {
+    if idx == 0 || idx >= chars.len() {
+        return true;
+    }
+    let prev = chars[idx - 1];
+    let curr = chars[idx];
+    if prev == '\r' && curr == '\n' {
+        return false;
+    }
+    if prev == '\r'
+        || prev == '\n'
+        || prev.is_control()
+        || curr == '\r'
+        || curr == '\n'
+        || curr.is_control()
+    {
+        return true;
+    }
+    if curr == '\u{200D}' || is_grapheme_extend_or_spacing(curr) {
+        return false;
+    }
+    if prev == '\u{200D}' {
+        return false;
+    }
+    if is_indic_virama(prev) && is_indic_consonant(curr) && idx >= 2 {
+        let mut j = idx - 2;
+        loop {
+            let c = chars[j];
+            if is_indic_consonant(c) {
+                return false;
+            }
+            if !is_grapheme_extend_or_spacing(c) || j == 0 {
+                break;
+            }
+            j -= 1;
+        }
+    }
+    if is_regional_indicator(prev) && is_regional_indicator(curr) {
+        let mut count = 0usize;
+        let mut j = idx;
+        while j > 0 && is_regional_indicator(chars[j - 1]) {
+            count += 1;
+            j -= 1;
+        }
+        if count % 2 == 1 {
+            return false;
+        }
+    }
+    true
+}
+
+fn prev_grapheme_boundary(chars: &[char], idx: usize) -> usize {
+    let mut pos = idx.min(chars.len());
+    if pos == 0 {
+        return 0;
+    }
+    pos -= 1;
+    while pos > 0 && !is_grapheme_boundary(chars, pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn next_grapheme_boundary(chars: &[char], idx: usize) -> usize {
+    let len = chars.len();
+    let mut pos = idx.min(len);
+    if pos >= len {
+        return len;
+    }
+    pos += 1;
+    while pos < len && !is_grapheme_boundary(chars, pos) {
+        pos += 1;
+    }
+    pos
+}
+
 pub struct PingEngine<A: NativeApp> {
     pub host: RuntimeHost<A>,
     pub viewport_width: f32,
@@ -903,8 +1051,9 @@ impl<A: NativeApp> PingEngine<A> {
                 if idx == 0 {
                     return false;
                 }
-                chars.remove(idx - 1);
-                self.cursor_char_idx = idx - 1;
+                let prev = prev_grapheme_boundary(&chars, idx);
+                chars.drain(prev..idx);
+                self.cursor_char_idx = prev;
                 let next: String = chars.into_iter().collect();
                 self.commit_input_value(slot, on_change, next)
             }
@@ -912,13 +1061,14 @@ impl<A: NativeApp> PingEngine<A> {
                 if idx >= chars.len() {
                     return false;
                 }
-                chars.remove(idx);
+                let next_idx = next_grapheme_boundary(&chars, idx);
+                chars.drain(idx..next_idx);
                 let next: String = chars.into_iter().collect();
                 self.commit_input_value(slot, on_change, next)
             }
             "ArrowLeft" => {
                 if idx > 0 {
-                    self.cursor_char_idx = idx - 1;
+                    self.cursor_char_idx = prev_grapheme_boundary(&chars, idx);
                     self.relayout();
                     return true;
                 }
@@ -926,7 +1076,7 @@ impl<A: NativeApp> PingEngine<A> {
             }
             "ArrowRight" => {
                 if idx < chars.len() {
-                    self.cursor_char_idx = idx + 1;
+                    self.cursor_char_idx = next_grapheme_boundary(&chars, idx);
                     self.relayout();
                     return true;
                 }
@@ -1477,18 +1627,29 @@ mod tests {
 
         let r = engine.layout().unwrap().children[0].rect;
         assert!(engine.touch_down(r.x + 8.0, r.y + 8.0));
-        // Insert Telugu script + emoji, navigate cursor cleanly on scalar boundaries:
+        // Insert Telugu script + emoji, navigate & delete cleanly on Unicode grapheme boundaries:
         assert!(engine.text_input("తెలుగు🚀"));
         assert_eq!(engine.host.state.get_text(0), "తెలుగు🚀");
         assert!(engine.key_down("ArrowLeft"));
-        assert!(engine.key_down("Backspace")); // deletes 'ు' before 🚀
-        assert_eq!(engine.host.state.get_text(0), "తెలుగ🚀");
+        assert!(engine.key_down("Backspace")); // deletes whole grapheme 'గు' before 🚀
+        assert_eq!(engine.host.state.get_text(0), "తెలు🚀");
         assert!(engine.key_down("Home"));
         assert!(engine.text_input("A "));
-        assert_eq!(engine.host.state.get_text(0), "A తెలుగ🚀");
+        assert_eq!(engine.host.state.get_text(0), "A తెలు🚀");
+        assert!(engine.key_down("ArrowRight")); // jumps across 'తె'
+        assert!(engine.key_down("Delete")); // deletes whole grapheme 'లు'
+        assert_eq!(engine.host.state.get_text(0), "A తె🚀");
         assert!(engine.key_down("End"));
         assert!(engine.key_down("Backspace"));
-        assert_eq!(engine.host.state.get_text(0), "A తెలుగ");
+        assert_eq!(engine.host.state.get_text(0), "A తె");
+        // Verify ZWJ family emoji, skin tone modifier, and regional flag delete cleanly as single clusters:
+        assert!(engine.text_input("👨\u{200D}👩\u{200D}👧👍🏽🇮🇳"));
+        assert!(engine.key_down("Backspace"));
+        assert_eq!(engine.host.state.get_text(0), "A తె👨\u{200D}👩\u{200D}👧👍🏽");
+        assert!(engine.key_down("Backspace"));
+        assert_eq!(engine.host.state.get_text(0), "A తె👨\u{200D}👩\u{200D}👧");
+        assert!(engine.key_down("Backspace"));
+        assert_eq!(engine.host.state.get_text(0), "A తె");
     }
 
     #[test]

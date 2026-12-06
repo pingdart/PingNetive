@@ -830,10 +830,12 @@ mod tests {
         assert!(has_text(&engine, "Ananya Rao"));
         assert!(!has_text(&engine, "Marcus Chen"));
 
-        // Clear search and confirm list restores
-        for _ in 0.."హైదరాబాద్".chars().count() {
-            assert!(engine.key_down("Backspace"));
+        // Clear search across grapheme clusters and confirm list restores
+        let mut deleted = 0usize;
+        while engine.key_down("Backspace") && deleted < 20 {
+            deleted += 1;
         }
+        assert!(deleted > 0);
         assert!(has_text(&engine, "Marcus Chen"));
 
         // 3. Click first "View Profile" link -> /customers/cust_01

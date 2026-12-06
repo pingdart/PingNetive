@@ -78,6 +78,43 @@ pub struct NativeCallRequest {
     pub target_slot: Option<usize>,
 }
 
+pub const DEFAULT_NATIVE_ASYNC_TIMEOUT_MS: u64 = 30_000;
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Parses a structured JSON `{"key": ..., "value": ..., "args": [...]}` argument payload,
+/// falling back cleanly for direct non-JSON callers.
+pub fn parse_kv_args(arg: &str) -> (String, String) {
+    let trimmed = arg.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(StateValue::Object(obj)) = crate::json::parse_json(trimmed) {
+            if let Some(StateValue::Array(items)) = obj.get("args") {
+                if items.len() >= 2 {
+                    return (items[0].display(), items[1].display());
+                }
+                if items.len() == 1 {
+                    return (items[0].display(), String::new());
+                }
+            }
+            let key = obj.get("key").map(StateValue::display).unwrap_or_default();
+            let val = obj
+                .get("value")
+                .map(StateValue::display)
+                .unwrap_or_default();
+            return (key, val);
+        }
+    }
+    match arg.split_once('|') {
+        Some((k, v)) => (k.to_string(), v.to_string()),
+        None => (arg.to_string(), String::new()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingAsyncCall {
     pub request_id: u64,
@@ -86,6 +123,8 @@ pub struct PendingAsyncCall {
     pub target_slot: Option<usize>,
     pub on_resolve_event: Option<u32>,
     pub on_reject_event: Option<u32>,
+    pub created_epoch_ms: u64,
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -223,6 +262,30 @@ impl NativeRuntime {
         on_resolve_event: Option<u32>,
         on_reject_event: Option<u32>,
     ) -> u64 {
+        self.enqueue_async_with_timeout(
+            module,
+            method,
+            arg,
+            target_slot,
+            on_resolve_event,
+            on_reject_event,
+            DEFAULT_NATIVE_ASYNC_TIMEOUT_MS,
+            current_epoch_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_async_with_timeout(
+        &mut self,
+        module: impl Into<String>,
+        method: impl Into<String>,
+        arg: impl Into<String>,
+        target_slot: Option<usize>,
+        on_resolve_event: Option<u32>,
+        on_reject_event: Option<u32>,
+        timeout_ms: u64,
+        now_ms: u64,
+    ) -> u64 {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         let mod_s = module.into();
@@ -237,6 +300,8 @@ impl NativeRuntime {
                 target_slot,
                 on_resolve_event,
                 on_reject_event,
+                created_epoch_ms: now_ms,
+                timeout_ms: timeout_ms.max(1),
             },
         );
         self.pending_calls.push(NativeCallRequest {
@@ -257,6 +322,51 @@ impl NativeRuntime {
             self.last_error = Some("CANCELLED: Native operation cancelled".into());
         }
         removed
+    }
+
+    /// Cancels every queued or in-flight native async request (e.g. on view detach or route teardown).
+    pub fn cancel_all_async(&mut self) -> usize {
+        let count = self.in_flight.len();
+        self.in_flight.clear();
+        self.pending_calls.clear();
+        if count > 0 {
+            self.last_status = "cancelled".into();
+            self.last_error =
+                Some("CANCELLED: Pending native operations cancelled on teardown".into());
+        }
+        count
+    }
+
+    /// Completes any expired in-flight async calls cleanly with a `TIMEOUT` error (at most once).
+    pub fn sweep_expired_async(
+        &mut self,
+        now_ms: u64,
+    ) -> Vec<(u64, Option<usize>, Option<u32>, String)> {
+        let expired_ids: Vec<u64> = self
+            .in_flight
+            .iter()
+            .filter_map(|(&id, call)| {
+                let elapsed = now_ms.saturating_sub(call.created_epoch_ms);
+                (elapsed >= call.timeout_ms).then_some(id)
+            })
+            .collect();
+        let mut timed_out = Vec::new();
+        for id in expired_ids {
+            if let Some(entry) = self.in_flight.remove(&id) {
+                self.pending_calls.retain(|c| c.request_id != id);
+                let msg = format!(
+                    "TIMEOUT: native.{}.{} exceeded {}ms",
+                    entry.module, entry.method, entry.timeout_ms
+                );
+                self.last_error = Some(msg.clone());
+                self.last_status = format!("{}.{}:timeout", entry.module, entry.method);
+                if let Some(rej) = entry.on_reject_event {
+                    self.pending_dispatch_events.push(rej);
+                }
+                timed_out.push((id, entry.target_slot, entry.on_reject_event, msg));
+            }
+        }
+        timed_out
     }
 
     pub fn resolve_async(
@@ -538,8 +648,8 @@ impl NativeRuntime {
                 StateValue::Bool(true)
             }
             ("filesystem", "writeFile") => {
-                let (rel, content) = arg.split_once('|').unwrap_or((arg, ""));
-                match self.fs_write(rel, content) {
+                let (rel, content) = parse_kv_args(arg);
+                match self.fs_write(&rel, &content) {
                     Ok(()) => {
                         self.last_status = format!("filesystem.writeFile:{rel}");
                         self.last_error = None;
@@ -602,8 +712,8 @@ impl NativeRuntime {
                 StateValue::Bool(true)
             }
             ("secureStorage" | "keystore" | "keychain", "set") => {
-                let (key, val) = arg.split_once('|').unwrap_or((arg, ""));
-                match self.secure_set(key, val) {
+                let (key, val) = parse_kv_args(arg);
+                match self.secure_set(&key, &val) {
                     Ok(()) => {
                         self.last_status = format!("{module}.set:{key}");
                         self.last_error = None;
@@ -2305,5 +2415,109 @@ mod tests {
             timeout_err.contains("TIMEOUT") || timeout_err.contains("HARDWARE_ERROR"),
             "unexpected timeout error: {timeout_err}"
         );
+    }
+
+    #[test]
+    fn json_kv_preserves_pipes_and_unicode_across_fs_and_secure_storage() {
+        let base = std::env::temp_dir().join(format!("pn_json_kv_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut rt = NativeRuntime {
+            files_root: Some(base.join("files")),
+            secure_root: Some(base.join("secure")),
+            ..Default::default()
+        };
+        let os = OsInfo::for_current_process();
+
+        let pipe_payload = "{\"key\":\"auth_session\",\"value\":\"pn_tok|alpha|β🚀\",\"args\":[\"auth_session\",\"pn_tok|alpha|β🚀\"]}";
+        assert_eq!(
+            rt.call_module(&os, "secureStorage", "set", pipe_payload),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "secureStorage", "get", "auth_session"),
+            StateValue::Text("pn_tok|alpha|β🚀".into())
+        );
+
+        let file_payload = "{\"key\":\"notes/pipe.txt\",\"value\":\"line1|line2|తెలుగు\",\"args\":[\"notes/pipe.txt\",\"line1|line2|తెలుగు\"]}";
+        assert_eq!(
+            rt.call_module(&os, "filesystem", "writeFile", file_payload),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "filesystem", "readFile", "notes/pipe.txt"),
+            StateValue::Text("line1|line2|తెలుగు".into())
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn async_lifecycle_enforces_single_completion_cancel_and_timeout_sweep() {
+        let mut rt = NativeRuntime::default();
+        let id1 = rt.enqueue_async_with_timeout(
+            "fetch",
+            "get",
+            "https://example.com",
+            Some(0),
+            Some(10),
+            Some(11),
+            500,
+            1_000,
+        );
+        // First resolution succeeds once; duplicate resolution returns None
+        assert!(rt
+            .resolve_async_full(id1, true, StateValue::Text("ok".into()), None)
+            .is_some());
+        assert!(rt
+            .resolve_async_full(id1, true, StateValue::Text("duplicate".into()), None)
+            .is_none());
+
+        // Cancelled call cannot resolve afterwards
+        let id2 = rt.enqueue_async_with_timeout(
+            "fetch",
+            "get",
+            "https://example.com/2",
+            Some(1),
+            None,
+            Some(12),
+            500,
+            1_000,
+        );
+        assert!(rt.cancel_async(id2));
+        assert!(rt
+            .resolve_async_full(id2, true, StateValue::Text("late".into()), None)
+            .is_none());
+
+        // Timeout sweep fails expired operations cleanly and triggers reject event
+        let id3 = rt.enqueue_async_with_timeout(
+            "fetch",
+            "get",
+            "https://example.com/slow",
+            Some(2),
+            None,
+            Some(13),
+            500,
+            1_000,
+        );
+        let id4 = rt.enqueue_async_with_timeout(
+            "fetch",
+            "get",
+            "https://example.com/fresh",
+            Some(3),
+            None,
+            Some(14),
+            5_000,
+            1_400,
+        );
+        let expired = rt.sweep_expired_async(1_600);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].0, id3);
+        assert!(expired[0].3.starts_with("TIMEOUT:"));
+        assert_eq!(rt.drain_deferred_events(), vec![10, 13]);
+        assert_eq!(rt.in_flight_count(), 1);
+        assert_eq!(rt.cancel_all_async(), 1);
+        assert_eq!(rt.in_flight_count(), 0);
+        assert!(rt
+            .resolve_async_full(id4, true, StateValue::Text("late".into()), None)
+            .is_none());
     }
 }

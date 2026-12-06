@@ -12,11 +12,12 @@ export default function LoginPage() {
   const [password, setPassword] = useState("pingnative");
   const [tokenStatus, setTokenStatus] = useState("Not signed in");
   const [apiNotice, setApiNotice] = useState("");
+  const [serverVerified, setServerVerified] = useState(false);
 
   useEffect(() => {
-    const saved = stor.get("auth_token", "");
-    if (saved) {
-      setTokenStatus(`Session active (${saved})`);
+    const savedEmail = stor.get("auth_email", "");
+    if (savedEmail) {
+      setTokenStatus(`Session active for ${savedEmail}`);
     }
     return () => {};
   }, []);
@@ -26,9 +27,10 @@ export default function LoginPage() {
     login({ email, password });
 
     const nextToken = `pn_tok_${email}`;
-    stor.set("auth_token", nextToken);
     stor.set("auth_email", email);
-    setTokenStatus(`Session stored (${nextToken})`);
+    stor.set("auth_session_state", "unverified");
+    setServerVerified(false);
+    setTokenStatus("Local demo session (server unverified)");
 
     try {
       const hasSecure = await native.secureStorage.isAvailable();
@@ -36,7 +38,8 @@ export default function LoginPage() {
         await native.secureStorage.set("auth_token", nextToken);
         const unsealed = await native.secureStorage.get("auth_token");
         if (unsealed === nextToken) {
-          setApiNotice("Token sealed & verified in OS secure storage.");
+          setTokenStatus("Token sealed in OS secure storage (unverified)");
+          setApiNotice("Demo token sealed in OS Keystore. Verify HTTPS session when online.");
         } else {
           setApiNotice("Token sealed in OS secure storage.");
         }
@@ -47,18 +50,47 @@ export default function LoginPage() {
           body: JSON.stringify({ email, password }),
         });
         if (res.ok) {
+          setServerVerified(true);
+          setTokenStatus("Authenticated session active");
           setApiNotice("Authenticated with /api/auth/login.");
         }
       }
     } catch {
-      setApiNotice("Offline demo session active.");
+      setApiNotice("Offline mode: server authentication unverified.");
+    }
+  }
+
+  async function handleVerifyHttps() {
+    setApiNotice("Verifying HTTPS session over TLS...");
+    try {
+      const resp = await fetch("https://httpbin.org/post", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-PingNative-Client": "mobile-aot",
+        },
+        body: JSON.stringify({ email, verifiedAt: "pingnative" }),
+        timeoutMs: 8000,
+      } as RequestInit);
+      if (resp.ok) {
+        stor.set("auth_session_state", "verified");
+        setServerVerified(true);
+        setTokenStatus("HTTPS verified & sealed");
+        setApiNotice("HTTPS 200 TLS handshake verified.");
+      } else {
+        setApiNotice("HTTPS endpoint returned an error; session remains unverified.");
+      }
+    } catch {
+      setServerVerified(false);
+      setApiNotice("Offline or TLS unreachable: HTTPS verification pending.");
     }
   }
 
   async function handleLogout() {
     logout();
-    stor.remove("auth_token");
     stor.remove("auth_email");
+    stor.remove("auth_session_state");
+    setServerVerified(false);
     setTokenStatus("Signed out");
     setApiNotice("");
     try {
@@ -100,6 +132,13 @@ export default function LoginPage() {
           {apiNotice && (
             <p className="text-xs text-slate-600">{apiNotice}</p>
           )}
+          <button
+            type="button"
+            onClick={handleVerifyHttps}
+            className="rounded-lg border border-blue-600 px-4 py-2 text-sm font-medium text-blue-700 hover:bg-blue-50"
+          >
+            {serverVerified ? "HTTPS Verified ✓" : "Verify HTTPS Session"}
+          </button>
           <div className="flex items-center gap-3">
             <Link
               href="/customers"

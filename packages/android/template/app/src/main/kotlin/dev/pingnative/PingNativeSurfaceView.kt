@@ -92,6 +92,9 @@ object PingNativeBridge {
 class PingNativeSurfaceView(context: Context) : View(context) {
     private val tag = "PingNative"
     private var engineHandle: Long = 0L
+    private var viewDestroyed: Boolean = false
+    private var drainingNativeCalls: Boolean = false
+    private var pendingRedrainNativeCalls: Boolean = false
     private val density: Float = resources.displayMetrics.density.coerceAtLeast(1f)
     private val metricsBuf = FloatArray(13)
     private val systemBarBuf = IntArray(7)
@@ -837,22 +840,65 @@ class PingNativeSurfaceView(context: Context) : View(context) {
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT
         outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
         return object : BaseInputConnection(this, false) {
+            private var composingGraphemes = 0
+
+            private fun countGraphemes(s: String): Int {
+                if (s.isEmpty()) return 0
+                val bi = java.text.BreakIterator.getCharacterInstance()
+                bi.setText(s)
+                var count = 0
+                while (bi.next() != java.text.BreakIterator.DONE) {
+                    count++
+                }
+                return count.coerceAtLeast(1)
+            }
+
+            private fun clearComposing() {
+                for (i in 0 until composingGraphemes) {
+                    sendKeyToEngine("Backspace")
+                }
+                composingGraphemes = 0
+            }
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                val str = text?.toString().orEmpty()
+                clearComposing()
+                if (str.isNotEmpty()) {
+                    sendTextToEngine(str)
+                    composingGraphemes = countGraphemes(str)
+                }
+                return true
+            }
+
+            override fun finishComposingText(): Boolean {
+                composingGraphemes = 0
+                return true
+            }
+
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 val str = text?.toString().orEmpty()
+                clearComposing()
                 if (str.isNotEmpty()) sendTextToEngine(str)
                 return true
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (beforeLength > 0) sendKeyToEngine("Backspace")
+                clearComposing()
+                repeat(beforeLength.coerceAtMost(8)) { sendKeyToEngine("Backspace") }
+                repeat(afterLength.coerceAtMost(8)) { sendKeyToEngine("Delete") }
                 return true
             }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.keyCode == KeyEvent.KEYCODE_DEL && composingGraphemes > 0) {
+                        composingGraphemes = (composingGraphemes - 1).coerceAtLeast(0)
+                    } else if (event.keyCode != KeyEvent.KEYCODE_DEL) {
+                        composingGraphemes = 0
+                    }
                     return handleAndroidKey(event)
                 }
                 return super.sendKeyEvent(event)
@@ -931,25 +977,42 @@ class PingNativeSurfaceView(context: Context) : View(context) {
     }
 
     private fun flushEngineNativeCalls() {
-        val handle = engineHandle
-        if (handle == 0L) return
-        val count = PingNativeBridge.nativeCallCount(handle)
-        for (i in 0 until count) {
-            val reqId = PingNativeBridge.nativeCallId(handle, i)
-            val module = PingNativeBridge.nativeCallModule(handle, i) ?: continue
-            val method = PingNativeBridge.nativeCallMethod(handle, i) ?: continue
-            val arg = PingNativeBridge.nativeCallArg(handle, i) ?: ""
-            PingNativeNativeFeatures.dispatch(this, context, module, method, arg) { ok, valueText, errorText ->
-                if (reqId > 0L) {
-                    post {
-                        if (engineHandle != 0L && PingNativeBridge.nativeResolveCall(engineHandle, reqId, ok, valueText, errorText)) {
-                            syncSystemBarFromEngine()
-                            flushEngineNativeCalls()
-                            invalidate()
+        if (viewDestroyed || engineHandle == 0L) return
+        if (drainingNativeCalls) {
+            pendingRedrainNativeCalls = true
+            return
+        }
+        drainingNativeCalls = true
+        try {
+            var iterations = 0
+            while (!viewDestroyed && engineHandle != 0L && iterations < 32) {
+                iterations++
+                pendingRedrainNativeCalls = false
+                val handle = engineHandle
+                val count = PingNativeBridge.nativeCallCount(handle)
+                if (count <= 0) break
+                for (i in 0 until count) {
+                    val reqId = PingNativeBridge.nativeCallId(handle, i)
+                    val module = PingNativeBridge.nativeCallModule(handle, i) ?: continue
+                    val method = PingNativeBridge.nativeCallMethod(handle, i) ?: continue
+                    val arg = PingNativeBridge.nativeCallArg(handle, i) ?: ""
+                    PingNativeNativeFeatures.dispatch(this, context, module, method, arg) { ok, valueText, errorText ->
+                        if (reqId > 0L) {
+                            post {
+                                val h = engineHandle
+                                if (!viewDestroyed && h != 0L && PingNativeBridge.nativeResolveCall(h, reqId, ok, valueText, errorText)) {
+                                    syncSystemBarFromEngine()
+                                    flushEngineNativeCalls()
+                                    invalidate()
+                                }
+                            }
                         }
                     }
                 }
+                if (!pendingRedrainNativeCalls) break
             }
+        } finally {
+            drainingNativeCalls = false
         }
     }
 
@@ -1381,8 +1444,65 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         canvas.restore()
     }
 
+    internal fun collectRenderedTextsForTest(): List<String> {
+        val handle = engineHandle
+        if (handle == 0L) return emptyList()
+        val count = PingNativeBridge.nativeCommandCount(handle)
+        val out = ArrayList<String>(count)
+        for (i in 0 until count) {
+            PingNativeBridge.nativeCommandText(handle, i)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    internal fun findTextBoundsForTest(substring: String, exact: Boolean = false): RectF? {
+        val handle = engineHandle
+        if (handle == 0L) return null
+        val count = PingNativeBridge.nativeCommandCount(handle)
+        val buf = FloatArray(13)
+        for (i in 0 until count) {
+            val txt = PingNativeBridge.nativeCommandText(handle, i) ?: continue
+            val matched = if (exact) txt.trim() == substring else txt.contains(substring)
+            if (matched) {
+                PingNativeBridge.nativeCommandMetrics(handle, i, buf)
+                val bx = if (buf[9] > 1f) buf[7] else buf[0]
+                val by = if (buf[10] > 1f) buf[8] else buf[1]
+                val bw = if (buf[9] > 1f) buf[9] else buf[2].coerceAtLeast(40f)
+                val bh = if (buf[10] > 1f) buf[10] else buf[3].coerceAtLeast(24f)
+                return RectF(
+                    insetLeftPx + bx * density,
+                    insetTopPx + by * density,
+                    insetLeftPx + (bx + bw) * density,
+                    insetTopPx + (by + bh) * density,
+                )
+            }
+        }
+        return null
+    }
+
+    internal fun tapTextForTest(substring: String, exact: Boolean = false): Boolean {
+        val bounds = findTextBoundsForTest(substring, exact) ?: return false
+        val x = bounds.centerX()
+        val y = bounds.centerY()
+        val now = android.os.SystemClock.uptimeMillis()
+        devFrame = null
+        val down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0)
+        val up = MotionEvent.obtain(now, now + 20, MotionEvent.ACTION_UP, x, y, 0)
+        onTouchEvent(down)
+        onTouchEvent(up)
+        down.recycle()
+        up.recycle()
+        return true
+    }
+
+    internal fun isEngineReadyForTest(): Boolean = engineHandle != 0L
+
+    internal fun hasFocusedInputForTest(): Boolean =
+        engineHandle != 0L && PingNativeBridge.nativeHasFocusedInput(engineHandle)
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        viewDestroyed = true
         devStopRequested = true
         devPollThread?.interrupt()
         devPollThread = null

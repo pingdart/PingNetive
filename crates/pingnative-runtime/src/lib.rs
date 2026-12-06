@@ -736,12 +736,28 @@ impl<A: NativeApp> RuntimeHost<A> {
 
     pub fn set_storage_dir(&mut self, dir: std::path::PathBuf) {
         self.app.unmount_effects(&mut self.state);
+        self.state.native.cancel_all_async();
         self.state.reset_effects();
         self.state.set_storage_dir(dir);
         self.app.init_state(&mut self.state);
         self.app.sync_effects(&mut self.state);
         self.pump_deferred();
         self.cached_tree = None;
+    }
+
+    pub fn sweep_expired_async(&mut self, now_ms: u64) -> usize {
+        let expired = self.state.native.sweep_expired_async(now_ms);
+        let count = expired.len();
+        for (_id, maybe_slot, _rej_ev, msg) in expired {
+            if let Some(slot) = maybe_slot {
+                self.state.set(slot, StateValue::Text(msg));
+            }
+        }
+        if count > 0 {
+            self.state.dirty = true;
+            self.pump_deferred();
+        }
+        count
     }
 
     pub fn pump_deferred(&mut self) {
