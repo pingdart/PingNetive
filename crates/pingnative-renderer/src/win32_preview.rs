@@ -991,10 +991,29 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
     }
 }
 
+fn decode_wm_char(unit: u16, pending_surrogate: &mut Option<u16>) -> Option<char> {
+    if (0xD800..=0xDBFF).contains(&unit) {
+        *pending_surrogate = Some(unit);
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        if let Some(hi) = pending_surrogate.take() {
+            let cp = 0x10000 + ((((hi as u32) - 0xD800) << 10) | ((unit as u32) - 0xDC00));
+            return char::from_u32(cp);
+        }
+        return None;
+    }
+    *pending_surrogate = None;
+    char::from_u32(unit as u32)
+}
+
 struct WindowState {
     bridge: Box<dyn PreviewBridge>,
     dpi_scale: f32,
     gdip: Option<GdiPlusApi>,
+    pending_surrogate: Option<u16>,
+    smoke_exit_ms: Option<u64>,
+    smoke_painted: bool,
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1086,7 +1105,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CHAR => {
             if let Some(state) = unsafe { ptr.as_mut() } {
-                if let Some(ch) = char::from_u32(wparam as u32) {
+                let unit = (wparam & 0xFFFF) as u16;
+                if let Some(ch) = decode_wm_char(unit, &mut state.pending_surrogate) {
                     if !ch.is_control() {
                         let mut buf = [0u8; 4];
                         let s = ch.encode_utf8(&mut buf);
@@ -1105,6 +1125,11 @@ unsafe extern "system" fn wnd_proc(
                         unsafe { InvalidateRect(hwnd, null(), 0) };
                     }
                 }
+            } else if wparam == 2 {
+                unsafe {
+                    KillTimer(hwnd, 2);
+                    PostQuitMessage(0);
+                }
             }
             0
         }
@@ -1121,7 +1146,7 @@ unsafe extern "system" fn wnd_proc(
             let cw = (client.right - client.left).max(1);
             let ch = (client.bottom - client.top).max(1);
 
-            if let Some(state) = unsafe { ptr.as_ref() } {
+            if let Some(state) = unsafe { ptr.as_mut() } {
                 unsafe {
                     let mem_dc = CreateCompatibleDC(hdc);
                     let mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
@@ -1144,6 +1169,12 @@ unsafe extern "system" fn wnd_proc(
                         state
                             .bridge
                             .draw(hdc, &client, state.dpi_scale, state.gdip.as_ref());
+                    }
+                }
+                if !state.smoke_painted {
+                    state.smoke_painted = true;
+                    if let Some(ms) = state.smoke_exit_ms {
+                        unsafe { SetTimer(hwnd, 2, ms.max(50) as UINT, null()) };
                     }
                 }
             }
@@ -1175,12 +1206,32 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
         initial_scale,
     );
 
-    let engine = PingEngine::new(app, width as f32, height as f32);
+    let mut engine = PingEngine::new(app, width as f32, height as f32);
+    if let Some(storage_dir) = std::env::var_os("PINGNATIVE_STORAGE_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| pingnative_runtime::default_app_storage_dir("default"))
+    {
+        engine.set_storage_dir(storage_dir);
+    }
+    engine.set_device_info(
+        "Windows".to_string(),
+        "Desktop".to_string(),
+        "Microsoft".to_string(),
+        env!("CARGO_PKG_VERSION").to_string(),
+        false,
+        false,
+    );
+    let smoke_exit_ms = std::env::var("PINGNATIVE_SMOKE_EXIT_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
     let gdip = unsafe { GdiPlusApi::load() };
     let state = Box::into_raw(Box::new(WindowState {
         bridge: Box::new(engine),
         dpi_scale: initial_scale,
         gdip,
+        pending_surrogate: None,
+        smoke_exit_ms,
+        smoke_painted: false,
     }));
 
     unsafe {
@@ -1232,5 +1283,24 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
             TranslateMessage(msg.as_ptr());
             DispatchMessageW(msg.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_wm_char;
+
+    #[test]
+    fn decodes_utf16_surrogate_pairs_and_bmp_unicode_chars() {
+        let mut pending = None;
+        // Telugu 'హ' (0x0C39) + 'ై' (0x0C48)
+        assert_eq!(decode_wm_char(0x0C39, &mut pending), Some('హ'));
+        assert_eq!(pending, None);
+        assert_eq!(decode_wm_char(0x0C48, &mut pending), Some('ై'));
+        // Rocket emoji '🚀' (U+1F680 -> 0xD83D, 0xDE80)
+        assert_eq!(decode_wm_char(0xD83D, &mut pending), None);
+        assert_eq!(pending, Some(0xD83D));
+        assert_eq!(decode_wm_char(0xDE80, &mut pending), Some('🚀'));
+        assert_eq!(pending, None);
     }
 }

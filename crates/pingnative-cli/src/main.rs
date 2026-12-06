@@ -192,6 +192,18 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     };
                     let mut cargo = Command::new("cargo");
                     cargo.arg("build").arg("--release").current_dir(&out_dir);
+                    if target == "desktop" {
+                        cargo.arg("--bin").arg("pingnative_desktop");
+                        cargo.env("PINGNATIVE_APP_NAME", &cfg.app_name);
+                        cargo.env("PINGNATIVE_PACKAGE_NAME", &cfg.package_name);
+                        if let Some(fam) = cfg.fonts_family.as_deref() {
+                            if !fam.trim().is_empty() {
+                                cargo.env("PINGNATIVE_FONT_FAMILY", fam.trim());
+                            }
+                        }
+                    } else {
+                        cargo.arg("--lib");
+                    }
                     if let Some(triple) = rust_target {
                         cargo.arg("--target").arg(triple);
                     }
@@ -204,6 +216,49 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         return Err(format!(
                             "cargo build exited with status {status} (ensure target toolchain is installed for `{target}`)"
                         ));
+                    }
+                    if target == "desktop" && cfg!(target_os = "windows") {
+                        let bin_src = out_dir
+                            .join("target")
+                            .join("release")
+                            .join("pingnative_desktop.exe");
+                        if bin_src.is_file() {
+                            let desktop_dir = app_dir.join(".pingnative").join("desktop");
+                            fs::create_dir_all(&desktop_dir).map_err(|e| e.to_string())?;
+                            let raw_slug: String = cfg
+                                .app_name
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                .collect();
+                            let trimmed = raw_slug.trim_matches('-').to_ascii_lowercase();
+                            let base_name = if trimmed.is_empty() {
+                                "pingnative"
+                            } else {
+                                trimmed.as_str()
+                            };
+                            let exe_dst = desktop_dir.join(format!("{base_name}.exe"));
+                            fs::copy(&bin_src, &exe_dst).map_err(|e| e.to_string())?;
+                            let public_src = app_dir.join("public");
+                            if public_src.is_dir() {
+                                copy_dir_recursive(&public_src, &desktop_dir.join("public"))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
+                            if !loaded_fonts.files.is_empty() {
+                                let fonts_dst = desktop_dir.join("fonts");
+                                fs::create_dir_all(&fonts_dst).map_err(|e| e.to_string())?;
+                                for fp in &loaded_fonts.files {
+                                    if let Some(fname) = fp.file_name() {
+                                        let _ = fs::copy(fp, fonts_dst.join(fname));
+                                    }
+                                }
+                            }
+                            let size = fs::metadata(&exe_dst).map(|m| m.len()).unwrap_or(0);
+                            println!(
+                                "Built standalone Windows EXE -> {} ({size} bytes)",
+                                exe_dst.display()
+                            );
+                        }
                     }
                     Ok(())
                 }
@@ -332,6 +387,7 @@ fn build_android_apk(
         let mut cargo = Command::new("cargo");
         cargo
             .arg("build")
+            .arg("--lib")
             .arg("--release")
             .arg("--target")
             .arg(rust_triple)

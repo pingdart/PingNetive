@@ -316,6 +316,10 @@ edition = "2021"
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[[bin]]
+name = "pingnative_desktop"
+path = "src/main.rs"
+
 [dependencies]
 pingnative-css = {{ path = "{css_path}" }}
 pingnative-runtime = {{ path = "{runtime_path}" }}
@@ -337,6 +341,67 @@ pub extern "C" fn pingnative_create_app(width: f32, height: f32) -> *mut EngineH
 "#
     );
     fs::write(src_dir.join("lib.rs"), lib_rs)?;
+
+    let main_rs = r#"#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(target_os = "windows")]
+fn main() {
+    use std::path::PathBuf;
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if std::env::var_os("PINGNATIVE_ASSET_ROOT").is_none() {
+        if exe_dir.join("public").is_dir() {
+            std::env::set_var("PINGNATIVE_ASSET_ROOT", &exe_dir);
+        }
+    }
+    let pkg_name = option_env!("PINGNATIVE_PACKAGE_NAME").unwrap_or("dev.pingnative.desktop");
+    if std::env::var_os("PINGNATIVE_STORAGE_DIR").is_none() {
+        if let Some(dir) = pingnative_runtime::default_app_storage_dir(pkg_name) {
+            std::env::set_var("PINGNATIVE_STORAGE_DIR", dir);
+        }
+    }
+    let fonts_dir = exe_dir.join("fonts");
+    if fonts_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&fonts_dir) {
+            let mut font_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|ext| ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            font_paths.sort();
+            let refs: Vec<&std::path::Path> = font_paths.iter().map(|p| p.as_path()).collect();
+            if !refs.is_empty() {
+                pingnative_renderer::win32_font::register_custom_font_files(
+                    &refs,
+                    option_env!("PINGNATIVE_FONT_FAMILY"),
+                );
+            }
+        }
+    }
+    let title = option_env!("PINGNATIVE_APP_NAME").unwrap_or("PingNative");
+    pingnative_renderer::win32_preview::run_window(
+        title,
+        pingnative_app_aot::PingNativeMobileApp::new(),
+        960,
+        680,
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main() {
+    eprintln!("pingnative_desktop binary currently supports Windows hosts.");
+}
+"#;
+    fs::write(src_dir.join("main.rs"), main_rs)?;
     Ok(())
 }
 
@@ -377,6 +442,10 @@ edition = "2021"
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "pingnative_desktop"
+path = "src/main.rs"
 
 [dependencies]
 pingnative-css = {{ path = "{css_path}" }}
@@ -667,6 +736,67 @@ pub extern "C" fn pingnative_create_app(width: f32, height: f32) -> *mut EngineH
         root_classes = root_classes,
     );
     fs::write(src_dir.join("lib.rs"), lib_rs)?;
+
+    let main_rs = r#"#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(target_os = "windows")]
+fn main() {
+    use std::path::PathBuf;
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    if std::env::var_os("PINGNATIVE_ASSET_ROOT").is_none() {
+        if exe_dir.join("public").is_dir() {
+            std::env::set_var("PINGNATIVE_ASSET_ROOT", &exe_dir);
+        }
+    }
+    let pkg_name = option_env!("PINGNATIVE_PACKAGE_NAME").unwrap_or("dev.pingnative.desktop");
+    if std::env::var_os("PINGNATIVE_STORAGE_DIR").is_none() {
+        if let Some(dir) = pingnative_runtime::default_app_storage_dir(pkg_name) {
+            std::env::set_var("PINGNATIVE_STORAGE_DIR", dir);
+        }
+    }
+    let fonts_dir = exe_dir.join("fonts");
+    if fonts_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&fonts_dir) {
+            let mut font_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|ext| ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            font_paths.sort();
+            let refs: Vec<&std::path::Path> = font_paths.iter().map(|p| p.as_path()).collect();
+            if !refs.is_empty() {
+                pingnative_renderer::win32_font::register_custom_font_files(
+                    &refs,
+                    option_env!("PINGNATIVE_FONT_FAMILY"),
+                );
+            }
+        }
+    }
+    let title = option_env!("PINGNATIVE_APP_NAME").unwrap_or("PingNative");
+    pingnative_renderer::win32_preview::run_window(
+        title,
+        pingnative_app_aot::PingNativeMobileApp::new(),
+        960,
+        680,
+    );
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main() {
+    eprintln!("pingnative_desktop binary currently supports Windows hosts.");
+}
+"#;
+    fs::write(src_dir.join("main.rs"), main_rs)?;
     Ok(())
 }
 
