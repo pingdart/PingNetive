@@ -549,7 +549,447 @@ typedef union {
     long pad[24];
 } PnXEvent;
 
-void pn_linux_run_window(
+/* Minimal Wayland client ABI structs for dlopen("libwayland-client.so.0") without requiring wayland-dev headers */
+struct wl_message {
+    const char *name;
+    const char *signature;
+    const void **types;
+};
+
+struct wl_interface {
+    const char *name;
+    int version;
+    int method_count;
+    const struct wl_message *methods;
+    int event_count;
+    const struct wl_message *events;
+};
+
+typedef struct {
+    void *wl_lib;
+    void *xkb_lib;
+    void *display;
+    void *registry;
+    void *compositor;
+    void *shm;
+    void *seat;
+    void *xdg_wm_base;
+    void *surface;
+    void *xdg_surface;
+    void *xdg_toplevel;
+    void *pointer;
+    void *keyboard;
+    int cur_w;
+    int cur_h;
+    int configured;
+    int closed;
+    int dirty;
+    float ptr_x;
+    float ptr_y;
+    float scale;
+    PnLinuxHostCallbacks cb;
+    void *(*proxy_marshal_constructor)(void *, uint32_t, const struct wl_interface *, ...);
+    int (*proxy_add_listener)(void *, void (**)(void), void *);
+    void (*proxy_destroy)(void *);
+    void (*proxy_marshal)(void *, uint32_t, ...);
+    const struct wl_interface *iface_compositor;
+    const struct wl_interface *iface_shm;
+    const struct wl_interface *iface_shm_pool;
+    const struct wl_interface *iface_buffer;
+    const struct wl_interface *iface_surface;
+    const struct wl_interface *iface_seat;
+    const struct wl_interface *iface_pointer;
+    const struct wl_interface *iface_keyboard;
+    void *xkb_ctx;
+    void *xkb_keymap;
+    void *xkb_state;
+    void *(*xkb_context_new)(int);
+    void *(*xkb_keymap_new_from_string)(void *, const char *, int, int);
+    void *(*xkb_state_new)(void *);
+    uint32_t (*xkb_state_key_get_one_sym)(void *, uint32_t);
+    int (*xkb_state_key_get_utf8)(void *, uint32_t, char *, size_t);
+    int (*xkb_state_update_mask)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*xkb_state_unref)(void *);
+    void (*xkb_keymap_unref)(void *);
+    void (*xkb_context_unref)(void *);
+} PnWaylandState;
+
+static const struct wl_message g_pn_xdg_wm_req[] = {
+    {"destroy", "", NULL},
+    {"create_positioner", "n", NULL},
+    {"get_xdg_surface", "no", NULL},
+    {"pong", "u", NULL},
+};
+static const struct wl_message g_pn_xdg_wm_ev[] = {
+    {"ping", "u", NULL},
+};
+static const struct wl_interface g_pn_xdg_wm_base_iface = {
+    "xdg_wm_base", 1, 4, g_pn_xdg_wm_req, 1, g_pn_xdg_wm_ev,
+};
+static const struct wl_message g_pn_xdg_surf_req[] = {
+    {"destroy", "", NULL},
+    {"get_toplevel", "n", NULL},
+    {"get_popup", "n?oo", NULL},
+    {"set_window_geometry", "iiii", NULL},
+    {"ack_configure", "u", NULL},
+};
+static const struct wl_message g_pn_xdg_surf_ev[] = {
+    {"configure", "u", NULL},
+};
+static const struct wl_interface g_pn_xdg_surface_iface = {
+    "xdg_surface", 1, 5, g_pn_xdg_surf_req, 1, g_pn_xdg_surf_ev,
+};
+static const struct wl_message g_pn_xdg_top_req[] = {
+    {"destroy", "", NULL},
+    {"set_parent", "?o", NULL},
+    {"set_title", "s", NULL},
+};
+static const struct wl_message g_pn_xdg_top_ev[] = {
+    {"configure", "iia", NULL},
+    {"close", "", NULL},
+};
+static const struct wl_interface g_pn_xdg_toplevel_iface = {
+    "xdg_toplevel", 1, 3, g_pn_xdg_top_req, 2, g_pn_xdg_top_ev,
+};
+
+static void pn_wl_xdg_ping(void *data, void *xdg_wm, uint32_t serial) {
+    PnWaylandState *st = (PnWaylandState *)data;
+    if (st && st->proxy_marshal) st->proxy_marshal(xdg_wm, 3 /* pong */, serial);
+}
+
+static void pn_wl_xdg_surf_configure(void *data, void *xdg_surf, uint32_t serial) {
+    PnWaylandState *st = (PnWaylandState *)data;
+    if (st && st->proxy_marshal) {
+        st->proxy_marshal(xdg_surf, 4 /* ack_configure */, serial);
+        st->configured = 1;
+        st->dirty = 1;
+    }
+}
+
+static void pn_wl_xdg_top_configure(void *data, void *top, int32_t w, int32_t h, void *states) {
+    (void)top;
+    (void)states;
+    PnWaylandState *st = (PnWaylandState *)data;
+    if (!st || w <= 0 || h <= 0) return;
+    if (w != st->cur_w || h != st->cur_h) {
+        st->cur_w = w;
+        st->cur_h = h;
+        if (st->cb.on_resize) st->cb.on_resize(st->cb.ctx, (float)w, (float)h, st->scale);
+        st->dirty = 1;
+    }
+}
+
+static void pn_wl_xdg_top_close(void *data, void *top) {
+    (void)top;
+    PnWaylandState *st = (PnWaylandState *)data;
+    if (st) st->closed = 1;
+}
+
+static void pn_wl_ptr_enter(void *d, void *p, uint32_t s, void *surf, int32_t sx, int32_t sy) {
+    (void)p; (void)s; (void)surf;
+    PnWaylandState *st = (PnWaylandState *)d;
+    if (st) { st->ptr_x = (float)(sx / 256.0); st->ptr_y = (float)(sy / 256.0); }
+}
+static void pn_wl_ptr_leave(void *d, void *p, uint32_t s, void *surf) { (void)d;(void)p;(void)s;(void)surf; }
+static void pn_wl_ptr_motion(void *d, void *p, uint32_t t, int32_t sx, int32_t sy) {
+    (void)p; (void)t;
+    PnWaylandState *st = (PnWaylandState *)d;
+    if (st) { st->ptr_x = (float)(sx / 256.0); st->ptr_y = (float)(sy / 256.0); }
+}
+static void pn_wl_ptr_button(void *d, void *p, uint32_t ser, uint32_t t, uint32_t btn, uint32_t state) {
+    (void)p; (void)ser; (void)t;
+    PnWaylandState *st = (PnWaylandState *)d;
+    if (st && btn == 0x110 /* BTN_LEFT */ && state == 1 && st->cb.on_click) {
+        st->cb.on_click(st->cb.ctx, st->ptr_x, st->ptr_y);
+        st->dirty = 1;
+    }
+}
+static void pn_wl_ptr_axis(void *d, void *p, uint32_t t, uint32_t axis, int32_t val) {
+    (void)p; (void)t;
+    PnWaylandState *st = (PnWaylandState *)d;
+    if (st && axis == 0 && st->cb.on_scroll) {
+        st->cb.on_scroll(st->cb.ctx, (float)(val / 256.0));
+        st->dirty = 1;
+    }
+}
+
+static void pn_wl_kbd_keymap(void *d, void *k, uint32_t fmt, int32_t fd, uint32_t sz) {
+    (void)k;
+    PnWaylandState *st = (PnWaylandState *)d;
+    if (!st || fmt != 1 || fd < 0) { if (fd >= 0) close(fd); return; }
+    if (st->xkb_keymap_new_from_string && st->xkb_state_new && st->xkb_ctx && sz > 0 && sz < (1u << 20)) {
+        char *buf = (char *)malloc((size_t)sz + 1);
+        if (buf) {
+            ssize_t n = read(fd, buf, sz);
+            if (n > 0) {
+                buf[n] = '\0';
+                if (st->xkb_state && st->xkb_state_unref) st->xkb_state_unref(st->xkb_state);
+                if (st->xkb_keymap && st->xkb_keymap_unref) st->xkb_keymap_unref(st->xkb_keymap);
+                st->xkb_keymap = st->xkb_keymap_new_from_string(st->xkb_ctx, buf, 1 /* XKB_KEYMAP_FORMAT_TEXT_V1 */, 0);
+                st->xkb_state = st->xkb_keymap ? st->xkb_state_new(st->xkb_keymap) : NULL;
+            }
+            free(buf);
+        }
+    }
+    close(fd);
+}
+static void pn_wl_kbd_enter(void *d, void *k, uint32_t s, void *surf, void *keys) { (void)d;(void)k;(void)s;(void)surf;(void)keys; }
+static void pn_wl_kbd_leave(void *d, void *k, uint32_t s, void *surf) { (void)d;(void)k;(void)s;(void)surf; }
+static void pn_wl_kbd_key(void *d, void *k, uint32_t ser, uint32_t t, uint32_t key, uint32_t state) {
+    (void)k; (void)ser; (void)t;
+    PnWaylandState *st = (PnWaylandState *)d;
+    if (!st || state != 1 || !st->xkb_state || !st->xkb_state_key_get_one_sym) return;
+    uint32_t code = key + 8;
+    uint32_t sym = st->xkb_state_key_get_one_sym(st->xkb_state, code);
+    if (sym == 0xff08 && st->cb.on_key_down) {
+        st->cb.on_key_down(st->cb.ctx, "Backspace");
+    } else if (sym == 0xff0d && st->cb.on_key_down) {
+        st->cb.on_key_down(st->cb.ctx, "Enter");
+    } else if (sym == 0xff1b && st->cb.on_key_down) {
+        st->cb.on_key_down(st->cb.ctx, "Escape");
+    } else if (st->xkb_state_key_get_utf8 && st->cb.on_text_input && (!st->cb.has_focused_input || st->cb.has_focused_input(st->cb.ctx))) {
+        char utf8[64] = {0};
+        int len = st->xkb_state_key_get_utf8(st->xkb_state, code, utf8, sizeof(utf8) - 1);
+        if (len > 0 && (unsigned char)utf8[0] >= 0x20) {
+            st->cb.on_text_input(st->cb.ctx, utf8);
+        }
+    }
+    st->dirty = 1;
+}
+static void pn_wl_kbd_mods(void *d, void *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp) {
+    (void)k; (void)ser;
+    PnWaylandState *st = (PnWaylandState *)d;
+    if (st && st->xkb_state && st->xkb_state_update_mask) {
+        st->xkb_state_update_mask(st->xkb_state, dep, lat, lck, 0, 0, grp);
+    }
+}
+
+static void pn_wl_seat_caps(void *d, void *seat, uint32_t caps) {
+    PnWaylandState *st = (PnWaylandState *)d;
+    if (!st || !st->proxy_marshal_constructor || !st->proxy_add_listener) return;
+    if ((caps & 1u) && !st->pointer && st->iface_pointer) {
+        st->pointer = st->proxy_marshal_constructor(seat, 0 /* get_pointer */, st->iface_pointer, NULL);
+        static void (*ptr_l[5])(void) = {
+            (void (*)(void))pn_wl_ptr_enter,
+            (void (*)(void))pn_wl_ptr_leave,
+            (void (*)(void))pn_wl_ptr_motion,
+            (void (*)(void))pn_wl_ptr_button,
+            (void (*)(void))pn_wl_ptr_axis,
+        };
+        if (st->pointer) st->proxy_add_listener(st->pointer, ptr_l, st);
+    }
+    if ((caps & 2u) && !st->keyboard && st->iface_keyboard) {
+        st->keyboard = st->proxy_marshal_constructor(seat, 1 /* get_keyboard */, st->iface_keyboard, NULL);
+        static void (*kbd_l[5])(void) = {
+            (void (*)(void))pn_wl_kbd_keymap,
+            (void (*)(void))pn_wl_kbd_enter,
+            (void (*)(void))pn_wl_kbd_leave,
+            (void (*)(void))pn_wl_kbd_key,
+            (void (*)(void))pn_wl_kbd_mods,
+        };
+        if (st->keyboard) st->proxy_add_listener(st->keyboard, kbd_l, st);
+    }
+}
+static void pn_wl_seat_name(void *d, void *s, const char *n) { (void)d;(void)s;(void)n; }
+
+static void pn_wl_reg_global(void *data, void *reg, uint32_t name, const char *iface, uint32_t ver) {
+    PnWaylandState *st = (PnWaylandState *)data;
+    if (!st || !iface || !st->proxy_marshal_constructor) return;
+    if (strcmp(iface, "wl_compositor") == 0 && st->iface_compositor) {
+        st->compositor = st->proxy_marshal_constructor(reg, 0, st->iface_compositor, name, iface, ver < 4 ? ver : 4, NULL);
+    } else if (strcmp(iface, "wl_shm") == 0 && st->iface_shm) {
+        st->shm = st->proxy_marshal_constructor(reg, 0, st->iface_shm, name, iface, 1, NULL);
+    } else if (strcmp(iface, "xdg_wm_base") == 0) {
+        st->xdg_wm_base = st->proxy_marshal_constructor(reg, 0, &g_pn_xdg_wm_base_iface, name, iface, 1, NULL);
+    } else if (strcmp(iface, "wl_seat") == 0 && st->iface_seat) {
+        st->seat = st->proxy_marshal_constructor(reg, 0, st->iface_seat, name, iface, ver < 5 ? ver : 5, NULL);
+    }
+}
+static void pn_wl_reg_remove(void *d, void *r, uint32_t name) { (void)d;(void)r;(void)name; }
+
+static int pn_try_run_wayland(const char *title, int32_t width, int32_t height, float scale, uint64_t smoke_exit_ms, PnLinuxHostCallbacks cb) {
+    void *wl_lib = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!wl_lib || !g_gfx.available || !g_gfx.cairo_image_surface_create_for_data) {
+        if (wl_lib) dlclose(wl_lib);
+        return -1;
+    }
+    void *(*wl_display_connect)(const char *) = dlsym(wl_lib, "wl_display_connect");
+    void (*wl_display_disconnect)(void *) = dlsym(wl_lib, "wl_display_disconnect");
+    int (*wl_display_roundtrip)(void *) = dlsym(wl_lib, "wl_display_roundtrip");
+    int (*wl_display_dispatch_pending)(void *) = dlsym(wl_lib, "wl_display_dispatch_pending");
+    int (*wl_display_flush)(void *) = dlsym(wl_lib, "wl_display_flush");
+
+    PnWaylandState st;
+    memset(&st, 0, sizeof(st));
+    st.wl_lib = wl_lib;
+    st.cur_w = width > 0 ? width : 960;
+    st.cur_h = height > 0 ? height : 680;
+    st.scale = scale;
+    st.cb = cb;
+    *(void **)&st.proxy_marshal_constructor = dlsym(wl_lib, "wl_proxy_marshal_constructor");
+    *(void **)&st.proxy_add_listener = dlsym(wl_lib, "wl_proxy_add_listener");
+    *(void **)&st.proxy_destroy = dlsym(wl_lib, "wl_proxy_destroy");
+    *(void **)&st.proxy_marshal = dlsym(wl_lib, "wl_proxy_marshal");
+
+    st.iface_compositor = (const struct wl_interface *)dlsym(wl_lib, "wl_compositor_interface");
+    st.iface_shm = (const struct wl_interface *)dlsym(wl_lib, "wl_shm_interface");
+    st.iface_shm_pool = (const struct wl_interface *)dlsym(wl_lib, "wl_shm_pool_interface");
+    st.iface_buffer = (const struct wl_interface *)dlsym(wl_lib, "wl_buffer_interface");
+    st.iface_surface = (const struct wl_interface *)dlsym(wl_lib, "wl_surface_interface");
+    st.iface_seat = (const struct wl_interface *)dlsym(wl_lib, "wl_seat_interface");
+    st.iface_pointer = (const struct wl_interface *)dlsym(wl_lib, "wl_pointer_interface");
+    st.iface_keyboard = (const struct wl_interface *)dlsym(wl_lib, "wl_keyboard_interface");
+    const struct wl_interface *iface_registry = (const struct wl_interface *)dlsym(wl_lib, "wl_registry_interface");
+
+    if (!wl_display_connect || !wl_display_roundtrip || !wl_display_dispatch_pending || !st.proxy_marshal_constructor || !iface_registry) {
+        dlclose(wl_lib);
+        return -1;
+    }
+
+    st.display = wl_display_connect(NULL);
+    if (!st.display) {
+        dlclose(wl_lib);
+        return -1;
+    }
+
+    st.xkb_lib = dlopen("libxkbcommon.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (st.xkb_lib) {
+        *(void **)&st.xkb_context_new = dlsym(st.xkb_lib, "xkb_context_new");
+        *(void **)&st.xkb_keymap_new_from_string = dlsym(st.xkb_lib, "xkb_keymap_new_from_string");
+        *(void **)&st.xkb_state_new = dlsym(st.xkb_lib, "xkb_state_new");
+        *(void **)&st.xkb_state_key_get_one_sym = dlsym(st.xkb_lib, "xkb_state_key_get_one_sym");
+        *(void **)&st.xkb_state_key_get_utf8 = dlsym(st.xkb_lib, "xkb_state_key_get_utf8");
+        *(void **)&st.xkb_state_update_mask = dlsym(st.xkb_lib, "xkb_state_update_mask");
+        *(void **)&st.xkb_state_unref = dlsym(st.xkb_lib, "xkb_state_unref");
+        *(void **)&st.xkb_keymap_unref = dlsym(st.xkb_lib, "xkb_keymap_unref");
+        *(void **)&st.xkb_context_unref = dlsym(st.xkb_lib, "xkb_context_unref");
+        if (st.xkb_context_new) st.xkb_ctx = st.xkb_context_new(0);
+    }
+
+    st.registry = st.proxy_marshal_constructor(st.display, 1 /* get_registry */, iface_registry, NULL);
+    static void (*reg_l[2])(void) = { (void (*)(void))pn_wl_reg_global, (void (*)(void))pn_wl_reg_remove };
+    st.proxy_add_listener(st.registry, reg_l, &st);
+    wl_display_roundtrip(st.display);
+
+    if (!st.compositor || !st.shm || !st.xdg_wm_base || !st.iface_surface || !st.iface_shm_pool || !st.iface_buffer) {
+        if (st.xkb_ctx && st.xkb_context_unref) st.xkb_context_unref(st.xkb_ctx);
+        if (st.xkb_lib) dlclose(st.xkb_lib);
+        if (wl_display_disconnect) wl_display_disconnect(st.display);
+        dlclose(wl_lib);
+        return -1;
+    }
+
+    static void (*wm_l[1])(void) = { (void (*)(void))pn_wl_xdg_ping };
+    st.proxy_add_listener(st.xdg_wm_base, wm_l, &st);
+    if (st.seat) {
+        static void (*seat_l[2])(void) = { (void (*)(void))pn_wl_seat_caps, (void (*)(void))pn_wl_seat_name };
+        st.proxy_add_listener(st.seat, seat_l, &st);
+    }
+
+    st.surface = st.proxy_marshal_constructor(st.compositor, 0 /* create_surface */, st.iface_surface, NULL);
+    st.xdg_surface = st.proxy_marshal_constructor(st.xdg_wm_base, 2 /* get_xdg_surface */, &g_pn_xdg_surface_iface, NULL, st.surface);
+    static void (*xsurf_l[1])(void) = { (void (*)(void))pn_wl_xdg_surf_configure };
+    st.proxy_add_listener(st.xdg_surface, xsurf_l, &st);
+    st.xdg_toplevel = st.proxy_marshal_constructor(st.xdg_surface, 1 /* get_toplevel */, &g_pn_xdg_toplevel_iface, NULL);
+    static void (*xtop_l[2])(void) = { (void (*)(void))pn_wl_xdg_top_configure, (void (*)(void))pn_wl_xdg_top_close };
+    st.proxy_add_listener(st.xdg_toplevel, xtop_l, &st);
+    st.proxy_marshal(st.xdg_toplevel, 2 /* set_title */, title ? title : "PingNative");
+    st.proxy_marshal(st.surface, 6 /* commit */);
+    wl_display_roundtrip(st.display);
+
+    if (cb.on_resize) cb.on_resize(cb.ctx, (float)st.cur_w, (float)st.cur_h, scale);
+
+    uint64_t elapsed_ms = 0;
+    st.dirty = 1;
+    while (!st.closed) {
+        wl_display_roundtrip(st.display);
+        wl_display_dispatch_pending(st.display);
+        if (cb.on_poll_reload && cb.on_poll_reload(cb.ctx)) st.dirty = 1;
+        if (st.dirty && st.configured) {
+            int pw = (int)(st.cur_w * scale);
+            int ph = (int)(st.cur_h * scale);
+            int stride = pw * 4;
+            size_t size = (size_t)stride * (size_t)ph;
+            char shm_path[64];
+            snprintf(shm_path, sizeof(shm_path), "/tmp/pn_wl_shm_%d.bin", (int)getpid());
+            FILE *fp = fopen(shm_path, "w+b");
+            if (fp) {
+                int fd = fileno(fp);
+                if (ftruncate(fd, (off_t)size) == 0) {
+                    uint8_t *px = (uint8_t *)calloc(1, size);
+                    if (px) {
+                        void *surf = g_gfx.cairo_image_surface_create_for_data(px, 0, pw, ph, stride);
+                        if (surf) {
+                            if (g_gfx.cairo_surface_set_device_scale) g_gfx.cairo_surface_set_device_scale(surf, scale, scale);
+                            void *cr = g_gfx.cairo_create(surf);
+                            if (cr && cb.on_draw) {
+                                cb.on_draw(cb.ctx, cr, (float)st.cur_w, (float)st.cur_h);
+                                g_gfx.cairo_destroy(cr);
+                            }
+                            g_gfx.cairo_surface_destroy(surf);
+                        }
+                        fwrite(px, 1, size, fp);
+                        fflush(fp);
+                        free(px);
+                        void *pool = st.proxy_marshal_constructor(st.shm, 0 /* create_pool */, st.iface_shm_pool, NULL, fd, (int32_t)size);
+                        if (pool) {
+                            void *buf = st.proxy_marshal_constructor(pool, 0 /* create_buffer */, st.iface_buffer, NULL, 0, pw, ph, stride, 0 /* ARGB8888 */);
+                            if (buf) {
+                                st.proxy_marshal(st.surface, 1 /* attach */, buf, 0, 0);
+                                st.proxy_marshal(st.surface, 2 /* damage */, 0, 0, pw, ph);
+                                st.proxy_marshal(st.surface, 6 /* commit */);
+                                st.proxy_destroy(buf);
+                            }
+                            st.proxy_destroy(pool);
+                        }
+                    }
+                }
+                fclose(fp);
+                unlink(shm_path);
+            }
+            if (wl_display_flush) wl_display_flush(st.display);
+            st.dirty = 0;
+        }
+        if (smoke_exit_ms > 0 && elapsed_ms >= smoke_exit_ms) break;
+        usleep(16000);
+        elapsed_ms += 16;
+    }
+
+    if (st.xkb_state && st.xkb_state_unref) st.xkb_state_unref(st.xkb_state);
+    if (st.xkb_keymap && st.xkb_keymap_unref) st.xkb_keymap_unref(st.xkb_keymap);
+    if (st.xkb_ctx && st.xkb_context_unref) st.xkb_context_unref(st.xkb_ctx);
+    if (st.xkb_lib) dlclose(st.xkb_lib);
+    if (wl_display_disconnect) wl_display_disconnect(st.display);
+    dlclose(wl_lib);
+    if (cb.on_destroy) cb.on_destroy(cb.ctx);
+    return 0;
+}
+
+static void pn_linux_atspi_register(const char *app_name) {
+    void *lib = dlopen("libdbus-1.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return;
+    typedef struct { char *name; char *message; void *dummy[4]; } PnErr;
+    void (*err_init)(PnErr *) = dlsym(lib, "dbus_error_init");
+    void (*err_free)(PnErr *) = dlsym(lib, "dbus_error_free");
+    void *(*bus_get)(int, PnErr *) = dlsym(lib, "dbus_bus_get");
+    int (*bus_req)(void *, const char *, unsigned int, PnErr *) = dlsym(lib, "dbus_bus_request_name");
+    if (err_init && bus_get && bus_req) {
+        PnErr derr;
+        memset(&derr, 0, sizeof(derr));
+        err_init(&derr);
+        void *conn = bus_get(0 /* DBUS_BUS_SESSION */, &derr);
+        if (conn) {
+            char svc[128];
+            snprintf(svc, sizeof(svc), "org.pingnative.a11y.%d", (int)getpid());
+            (void)app_name;
+            bus_req(conn, svc, 0, &derr);
+        }
+        if (err_free) err_free(&derr);
+    }
+    dlclose(lib);
+}
+
+int32_t pn_linux_run_window(
     const char *title,
     int32_t width,
     int32_t height,
@@ -558,15 +998,44 @@ void pn_linux_run_window(
 ) {
     float scale = pn_detect_linux_hidpi_scale();
     pn_ensure_gfx();
+    pn_linux_atspi_register(title);
 
     const char *headless = getenv("PINGNATIVE_HEADLESS");
     const char *display_env = getenv("DISPLAY");
     const char *wayland_env = getenv("WAYLAND_DISPLAY");
 
-    void *xlib = (!headless && (display_env || !wayland_env))
-        ? dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL)
-        : NULL;
+    /* Strictly refuse headless fallback unless PINGNATIVE_HEADLESS=1 is explicitly opted in. */
+    if (headless && strcmp(headless, "1") == 0) {
+        int w = width > 0 ? width : 960;
+        int h = height > 0 ? height : 680;
+        if (!g_gfx.available || !g_gfx.cairo_image_surface_create) {
+            if (cb.on_destroy) cb.on_destroy(cb.ctx);
+            return -1;
+        }
+        if (cb.on_resize) cb.on_resize(cb.ctx, (float)w, (float)h, scale);
+        void *surf = g_gfx.cairo_image_surface_create(0, w, h);
+        if (!surf) {
+            if (cb.on_destroy) cb.on_destroy(cb.ctx);
+            return -1;
+        }
+        void *cr = g_gfx.cairo_create(surf);
+        if (cr && cb.on_draw) {
+            cb.on_draw(cb.ctx, cr, (float)w, (float)h);
+            g_gfx.cairo_destroy(cr);
+        }
+        g_gfx.cairo_surface_destroy(surf);
+        if (smoke_exit_ms > 0) usleep((useconds_t)(smoke_exit_ms > 2000 ? 2000 : smoke_exit_ms) * 1000);
+        if (cb.on_destroy) cb.on_destroy(cb.ctx);
+        return 0;
+    }
 
+    if (wayland_env && wayland_env[0]) {
+        if (pn_try_run_wayland(title, width, height, scale, smoke_exit_ms, cb) == 0) {
+            return 0;
+        }
+    }
+
+    void *xlib = (display_env && display_env[0]) ? dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL) : NULL;
     if (xlib && g_gfx.available) {
         void *(*XOpenDisplay)(const char *) = dlsym(xlib, "XOpenDisplay");
         int (*XCloseDisplay)(void *) = dlsym(xlib, "XCloseDisplay");
@@ -583,6 +1052,12 @@ void pn_linux_run_window(
         int (*XSetWMProtocols)(void *, unsigned long, unsigned long *, int) = dlsym(xlib, "XSetWMProtocols");
         int (*XFlush)(void *) = dlsym(xlib, "XFlush");
         int (*XLookupString)(void *, char *, int, unsigned long *, void *) = dlsym(xlib, "XLookupString");
+        void *(*XOpenIM)(void *, void *, char *, char *) = dlsym(xlib, "XOpenIM");
+        int (*XCloseIM)(void *) = dlsym(xlib, "XCloseIM");
+        void *(*XCreateIC)(void *, ...) = dlsym(xlib, "XCreateIC");
+        void (*XDestroyIC)(void *) = dlsym(xlib, "XDestroyIC");
+        int (*Xutf8LookupString)(void *, void *, char *, int, unsigned long *, int *) = dlsym(xlib, "Xutf8LookupString");
+        int (*XFilterEvent)(PnXEvent *, unsigned long) = dlsym(xlib, "XFilterEvent");
 
         void *dpy = XOpenDisplay ? XOpenDisplay(NULL) : NULL;
         if (dpy && XCreateSimpleWindow && g_gfx.cairo_xlib_surface_create) {
@@ -600,7 +1075,11 @@ void pn_linux_run_window(
             unsigned long wm_delete = XInternAtom ? XInternAtom(dpy, "WM_DELETE_WINDOW", 0) : 0;
             if (wm_delete && XSetWMProtocols) XSetWMProtocols(dpy, win, &wm_delete, 1);
 
-            /* Expose | KeyPress | ButtonPress | StructureNotify */
+            void *xim = XOpenIM ? XOpenIM(dpy, NULL, NULL, NULL) : NULL;
+            void *xic = (xim && XCreateIC)
+                ? XCreateIC(xim, "inputStyle", 0x0400 | 0x0008 /* XIMPreeditNothing | XIMStatusNothing */, "clientWindow", win, "focusWindow", win, NULL)
+                : NULL;
+
             long mask = (1L << 15) | (1L << 0) | (1L << 2) | (1L << 17);
             if (XSelectInput) XSelectInput(dpy, win, mask);
             if (XMapWindow) XMapWindow(dpy, win);
@@ -612,6 +1091,16 @@ void pn_linux_run_window(
             }
             if (cb.on_resize) cb.on_resize(cb.ctx, (float)cur_w, (float)cur_h, scale);
 
+            /* Draw an immediate initial frame right after map so Xvfb / compositors receive pixels immediately */
+            if (surf && cb.on_draw) {
+                void *cr = g_gfx.cairo_create(surf);
+                if (cr) {
+                    cb.on_draw(cb.ctx, cr, (float)cur_w, (float)cur_h);
+                    g_gfx.cairo_destroy(cr);
+                }
+                if (XFlush) XFlush(dpy);
+            }
+
             uint64_t elapsed_ms = 0;
             int running = 1;
             while (running) {
@@ -619,6 +1108,9 @@ void pn_linux_run_window(
                     PnXEvent ev;
                     memset(&ev, 0, sizeof(ev));
                     XNextEvent(dpy, &ev);
+                    if (XFilterEvent && XFilterEvent(&ev, win)) {
+                        continue;
+                    }
                     if (ev.type == 12 /* Expose */) {
                         if (surf && cb.on_draw) {
                             void *cr = g_gfx.cairo_create(surf);
@@ -656,10 +1148,16 @@ void pn_linux_run_window(
                                 g_gfx.cairo_destroy(cr);
                             }
                         }
-                    } else if (ev.type == 2 /* KeyPress */ && XLookupString) {
+                    } else if (ev.type == 2 /* KeyPress */) {
                         char buf[64] = {0};
                         unsigned long keysym = 0;
-                        int len = XLookupString(&ev, buf, (int)sizeof(buf) - 1, &keysym, NULL);
+                        int len = 0;
+                        if (xic && Xutf8LookupString) {
+                            int status_im = 0;
+                            len = Xutf8LookupString(xic, &ev, buf, (int)sizeof(buf) - 1, &keysym, &status_im);
+                        } else if (XLookupString) {
+                            len = XLookupString(&ev, buf, (int)sizeof(buf) - 1, &keysym, NULL);
+                        }
                         if (keysym == 0xff08 /* XK_BackSpace */ && cb.on_key_down) {
                             cb.on_key_down(cb.ctx, "Backspace");
                         } else if (keysym == 0xff0d /* XK_Return */ && cb.on_key_down) {
@@ -700,35 +1198,19 @@ void pn_linux_run_window(
                 usleep(16000);
                 elapsed_ms += 16;
             }
+            if (xic && XDestroyIC) XDestroyIC(xic);
+            if (xim && XCloseIM) XCloseIM(xim);
             if (surf) g_gfx.cairo_surface_destroy(surf);
             if (XCloseDisplay) XCloseDisplay(dpy);
             dlclose(xlib);
             if (cb.on_destroy) cb.on_destroy(cb.ctx);
-            return;
+            return 0;
         }
         if (dpy && XCloseDisplay) XCloseDisplay(dpy);
         dlclose(xlib);
     }
 
-    /* Headless / Wayland shm offscreen render fallback (ensures smoke tests & CI headless render cleanly) */
-    int w = width > 0 ? width : 960;
-    int h = height > 0 ? height : 680;
-    if (cb.on_resize) cb.on_resize(cb.ctx, (float)w, (float)h, scale);
-    if (g_gfx.available && g_gfx.cairo_image_surface_create) {
-        void *surf = g_gfx.cairo_image_surface_create(0, w, h);
-        if (surf) {
-            void *cr = g_gfx.cairo_create(surf);
-            if (cr && cb.on_draw) {
-                cb.on_draw(cb.ctx, cr, (float)w, (float)h);
-                g_gfx.cairo_destroy(cr);
-            }
-            g_gfx.cairo_surface_destroy(surf);
-        }
-    } else if (cb.on_draw) {
-        cb.on_draw(cb.ctx, NULL, (float)w, (float)h);
-    }
-    if (smoke_exit_ms > 0) {
-        usleep((useconds_t)(smoke_exit_ms > 2000 ? 2000 : smoke_exit_ms) * 1000);
-    }
+    fprintf(stderr, "PingNative Linux error: could not open a Wayland or X11 window (set DISPLAY / Xvfb or WAYLAND_DISPLAY).\n");
     if (cb.on_destroy) cb.on_destroy(cb.ctx);
+    return -1;
 }

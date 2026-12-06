@@ -1,12 +1,16 @@
 {
   "name": "create-pingnative-app",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
+  "license": "MIT",
   "description": "Scaffold a new PingNative application (Next.js + React + Native AOT)",
   "type": "module",
   "bin": {
     "create-pingnative-app": "dist/index.js"
   },
   "main": "dist/index.js",
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json"
   },

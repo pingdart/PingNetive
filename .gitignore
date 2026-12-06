@@ -5,6 +5,7 @@
 
 # Node / pnpm / Next.js
 **/node_modules/
+**/dist/
 **/.next/
 **/out/
 **/.pnpm-store/

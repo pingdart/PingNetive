@@ -1,10 +1,14 @@
 {
   "name": "@pingnative/next",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
+  "license": "MIT",
   "description": "Next.js SSR & SEO adapter for PingNative applications",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json"
   },

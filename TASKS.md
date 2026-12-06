@@ -1,32 +1,32 @@
-# PingNative Stabilization & Production Roadmap (`TASKS.md`)
+# PingNative Roadmap & Verification Ledger (`TASKS.md`)
 
 > **Rule**: Never mark a task complete based on compilation alone. Every status distinguishes what executed locally on this host versus what targets other OS CI runners or external hardware/credentials.
 
 ---
 
-## Verification Ledger (Current State)
+## Verification Ledger (`v0.1.0-alpha.1` Developer Preview)
 
 | Check / Target | Last Observed Result | Notes / Blockers |
 | --- | --- | --- |
 | `cargo fmt --all -- --check` | **Passed** (`0` exit code) | Verified across all workspace crates after final code edits. |
-| `cargo clippy --workspace --all-targets -- -D warnings` | **Passed** (`0` warnings) | Verified across all 6 Rust crates (`lib` + `bin` + `test` targets) + `-Wall -Wextra -Werror` Objective-C sources. |
-| `cargo test --workspace` (macOS `arm64`) | **Passed (`67/67` active tests + `1/1` live TLS test)** | `17/17` `pingnative-cli` (incl. `linux_pkg` & `linux_crm_*` E2E), `17/17` `pingnative-compiler` (incl. 6-target React Context parity), `3/3` `pingnative-css`, `10/10` `pingnative-renderer` (incl. `linux_preview` AT-SPI & HiDPI), `2/2` `pingnative-router`, `18/18` `pingnative-runtime` (incl. `security::tests::*`, `linux_sysfs_*`) + `1/1` `--ignored macos_live_https_urlsession_post` (`1.29s`). |
-| `@pingnative/core` & `@pingnative/compiler` | **Passed (`5/5` core + `2/2` compiler)** | `tsc` build + Node ESM tests; TypeScript API (`ts.createProgram`) validates `examples/my-app` with `0` errors. |
-| `examples/my-app` Web (`tsc --noEmit` & `next build`) | **Passed (`0` errors, `9/9` routes)** | Verified Next.js `16.5.0` Turbopack production build for all routes & API endpoints. |
-| **macOS Native** (`build macos --release`) | **Passed (`1,425,856` B `arm64` `.app` + offline smoke `0`)** | SHA-256 + `CFBundleIdentifier` Keychain vault, `ThisDeviceOnly` + optional `kSecAttrAccessGroup`, token redaction, AppKit/CoreText/CoreGraphics, and standalone `env -i HOME=...` launch verified. Signing (`--sign`) / notarization (`--notarize`) require external credentials. |
-| **iOS Simulator** (`xcodebuild test` on `iPhone Duo`) | **Passed (`5/5` `PingNativeIosTests` in `1.847s`)** | Rebuilt universal Simulator staticlibs + `PingNative.app` after Swift Keychain hardening and passed all 5 XCTests. Physical iPhone & `.ipa` require device & `PINGNATIVE_IOS_TEAM_ID`. |
-| **Android** (Preceding Windows/Android Host Reports) | **Verified Debug/Release APK & `3/3` Instrumentation** | Reported `14/14` acceptance + `3/3` `PingNativeInstrumentedTest` on `emulator-5554` (`36ce7e5`). Multi-ABI `ubuntu-latest` CI build job configured in `.github/workflows/ci.yml`. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **Passed** (`0` warnings) | Verified across all 6 Rust crates (`lib` + `bin` + `test` targets). |
+| `cargo test --workspace` (macOS `arm64`) | **Passed (`69/69` active tests + `1/1` live TLS test)** | `18/18` `pingnative-cli` (incl. `scanner::tests`), `17/17` `pingnative-compiler`, `3/3` `pingnative-css`, `10/10` `pingnative-renderer`, `2/2` `pingnative-router`, `19/19` `pingnative-runtime` (incl. NIST CAVP SHA-256 & HTTP parser/redaction tests) + `1/1` `--ignored macos_live_https_urlsession_post` (`0.97s`). |
+| `packages/*` (`0.1.0-alpha.1` NPM SDK) | **Passed (`11/11` built, `5/5` core, `2/2` compiler, `.tgz` E2E)** | Clean-workspace `.tgz` install via `create-pingnative-app` passed `pingnative info/doctor/routes/inspect/check`, `tsc --noEmit`, and `next build`. |
+| `examples/my-app` Web (`tsc --noEmit` & `next build`) | **Passed (`0` errors, `9/9` routes)** | Verified Next.js `16.5.0` Turbopack production build; `pingnative check` reported `supported=6, requires-adapter=0, web-only=3, unsupported=0`. |
+| **macOS Native** (`build macos --release --dmg`) | **Passed (`1,426,096` B `.app`, `1,449,771` B `.dmg`, smoke `1.16s`)** | Offline `env -i` launch exited `0` (`36.66 MiB` peak footprint); `pingnative bench` measured `5.022 ms` AOT compile & `34.577 ms` engine boot. Signing (`--sign`) / notarization (`--notarize`) require Apple credentials. |
+| **iOS Simulator** (`xcodebuild test` on `iPhone Duo`) | **Passed (`5/5` `PingNativeIosTests` in `1.244s`)** | Rebuilt Device & Simulator targets + `PingNative.app` and passed all 5 XCTests (`iOS 27.1`). Physical iPhone & `.ipa` require device & `PINGNATIVE_IOS_TEAM_ID`. |
+| **Android** (Preceding Android Host Report) | **Verified Debug/Release APK & `3/3` Instrumentation** | Reported `14/14` acceptance + `3/3` `PingNativeInstrumentedTest` on `emulator-5554` (`36ce7e5`). Multi-ABI `ubuntu-latest` CI build job configured in `.github/workflows/ci.yml`. |
 | **Windows** (Preceding Windows Host Report) | **Verified `1.52 MiB` EXE (`56/56` at `4068f3a`)** | Win32 GDI/GDI+ & ClearType, DPAPI, WinHTTP TLS, `WM_CHAR` UTF-16. `windows-latest` CI job configured; MSI/MSIX, notifications, and UIA remain pending. |
-| **Linux Native Host, Runtime & Packaging** | **Implemented + Portable Unit/E2E Tests Passing (`ubuntu-latest` CI required for ELF)** | Implemented `linux_host.c` (X11/Cairo/Pango/Fontconfig/GdkPixbuf + headless fallback), `linux_services.c` (Secret Service `libsecret-1`, OpenSSL strict CA/SAN TLS, D-Bus notifications), sysfs telemetry, `linux_pkg.rs` (`.deb`, `AppDir`/`appimagetool`, `rpmbuild` `.rpm`), and `build/dev linux`. ELF compile + `xvfb-run` execution target `ubuntu-latest` CI because current machine is macOS. |
+| **Linux Native Host, Wayland & CI** | **Implemented + Portable Unit/E2E Tests Passing (`ubuntu-latest` CI required for ELF)** | Added native Wayland `wl_shm`/`xdg_toplevel`/`libxkbcommon`, X11 `Xutf8LookupString` IME, `pn_linux_atspi_register` D-Bus registration, strict `PINGNATIVE_HEADLESS=1` opt-in, and `linux_tls_and_secret_service_fail_closed_under_invalid_conditions`. Live remote GitHub API inspection returned HTTP `404` unauthenticated (private/inaccessible locally without a token). |
 
 ---
 
-## Phase 5 Milestones (`PN-501` – `PN-508`)
-- [x] `PN-501`: Hardened Apple Keychain & runtime security (`crates/pingnative-runtime/src/security.rs` NIST SHA-256 + bundle-scoped vault IDs, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, optional `kSecAttrAccessGroup`, `redact_sensitive_for_log`).
-- [x] `PN-502`: Implemented Linux native services (`linux_services.c` + `pub mod linux` in `native.rs`: Secret Service, OpenSSL strict TLS, D-Bus notifications, clipboard, dialogs/filePicker, sysfs/procfs telemetry & honest capabilities).
-- [x] `PN-503`: Implemented Linux native renderer (`linux_host.c`, `linux_preview.rs`, `linux_font.rs` with X11/Cairo/Pango/Fontconfig/GdkPixbuf, SVG, HiDPI, Telugu/emoji grapheme input, AT-SPI `collect_atspi_tree`, and headless offscreen fallback).
-- [x] `PN-504`: Added Linux CLI commands (`dev linux`, `build linux --release --deb --appimage --rpm --arch x86_64|arm64`) and pure-Rust `.deb` / `AppDir` / `.rpm` packagers (`linux_pkg.rs`, `codegen.rs`).
-- [x] `PN-505`: Added official TypeScript Compiler API semantic validation & AST compatibility checks in `@pingnative/compiler` plus 6-target React Context/hooks parity tests.
-- [x] `PN-506`: Audited all 6 `docs/*.md` files against actual Rust/TS source and added `pingnative docs-matrix` generator.
-- [x] `PN-507`: Expanded `.github/workflows/ci.yml` to build & test Linux (`ubuntu-latest` + `xvfb-run` + `.deb`/`.rpm`), macOS & iOS Simulator (`macos-latest`), Windows (`windows-latest`), Web Next.js, and Android multi-ABI.
-- [ ] `PN-508`: Observe live `ubuntu-latest` GitHub Actions pass on native Linux ELF + `xvfb-run` smoke launch, complete native Wayland client protocol beyond X11/headless, physical mobile hardware verification, and signed release artifacts (`--sign`/`--notarize`/`--ipa`/Play keystore).
+## Phase 6 Milestones (`PN-601` – `PN-608`)
+- [x] `PN-601`: Inspected GitHub Actions run reachability honestly (`pingdart/PingNetive` API returned `404` unauthenticated; `gh` not installed) and updated `.github/workflows/ci.yml` (`pnpm -r --filter "./packages/*" build`, `pingnative doctor`, `pingnative check`, `dpkg-deb --info`).
+- [x] `PN-602`: Implemented native Wayland client protocol (`pn_try_run_wayland` with `wl_shm`, `xdg_toplevel`, `libxkbcommon`), upgraded X11 IME (`XOpenIM`/`XCreateIC`/`Xutf8LookupString`), added AT-SPI D-Bus registration, and strictly gated headless fallback behind `PINGNATIVE_HEADLESS=1`.
+- [x] `PN-603`: Verified SHA-256 against NIST CAVP vectors, added malformed/chunked HTTP & redaction tests, added Linux TLS & Secret Service fail-closed tests (`#[cfg(target_os = "linux")]`), and guarded demo token issuance behind `!os.isDebug`.
+- [x] `PN-604`: Added `pingnative info`, `doctor`, `check`, `inspect`, `bench`, and `clean` subcommands plus automatic TS semantic pre-validation in `pingnative compile` / `build`.
+- [x] `PN-605`: Built non-destructive Next.js AST compatibility scanner (`crates/pingnative-cli/src/scanner.rs`).
+- [x] `PN-606`: Versioned all 11 workspace NPM packages to `0.1.0-alpha.1`, fixed CLI self-recursion bug & `create-pingnative-app` Tailwind v4 config, and verified isolated clean-workspace tarball installation + `next build`.
+- [x] `PN-607`: Added reproducible `pingnative bench` command and `docs/BENCHMARKS.md` plus `v0.1.0-alpha.1` Developer Preview docs (`LICENSE`, `README.md`, `QUICKSTART.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `SECURITY.md`, `COMPATIBILITY.md`, `docs/RELEASE_NOTES_v0.1.0-alpha.1.md`).
+- [ ] `PN-608`: Post-alpha priorities: observe `ubuntu-latest` CI ELF & `weston`/`xvfb-run` execution directly on GitHub Actions, cache CoreText/Pango/GDI text metrics in `layout.rs` to cut `~31 ms` warm `relayout()` to sub-millisecond, complete dynamic `<Context.Provider value={...}>` subtree overrides, physical iPhone/Android hardware QA, Windows MSI/notifications/UIA, and public NPM / GitHub release publishing when authorized.

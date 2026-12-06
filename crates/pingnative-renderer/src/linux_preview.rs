@@ -141,7 +141,7 @@ extern "C" {
         height: i32,
         smoke_exit_ms: u64,
         callbacks: PnLinuxHostCallbacks,
-    );
+    ) -> i32;
     fn pn_linux_cairo_fill_rect(
         cr: *mut c_void,
         x: f32,
@@ -727,8 +727,10 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
         on_destroy: cb_destroy,
     };
 
-    unsafe {
-        pn_linux_run_window(title_c.as_ptr(), width, height, smoke_exit_ms, callbacks);
+    let rc =
+        unsafe { pn_linux_run_window(title_c.as_ptr(), width, height, smoke_exit_ms, callbacks) };
+    if rc != 0 {
+        std::process::exit(1);
     }
 }
 

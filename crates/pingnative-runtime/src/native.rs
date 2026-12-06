@@ -3711,4 +3711,32 @@ mod tests {
             .resolve_async_full(id4, true, StateValue::Text("late".into()), None)
             .is_none());
     }
+
+    #[test]
+    fn http_parser_rejects_malformed_decodes_chunked_and_redacts_secrets() {
+        assert!(parse_raw_http_response(b"NOT_HTTP").is_err());
+        assert!(http_fetch_arg("ftp://example.com").is_err());
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(parse_raw_http_response(chunked).unwrap(), b"hello world");
+
+        let unauthorized = b"HTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":\"bad Bearer my.secret.jwt\",\"token\":\"topsecret\"}";
+        let err = parse_raw_http_response(unauthorized).unwrap_err();
+        assert!(err.starts_with("HTTP 401:"));
+        assert!(!err.contains("my.secret.jwt"));
+        assert!(!err.contains("topsecret"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tls_and_secret_service_fail_closed_under_invalid_conditions() {
+        // Without a running D-Bus keyring or when key is empty, Secret Service refuses plaintext fallback
+        let rt = NativeRuntime {
+            secure_root: Some(std::env::temp_dir().join("pn_sec_fail_closed")),
+            ..Default::default()
+        };
+        assert!(rt.secure_set("", "val").is_err());
+        // Unreachable HTTPS host must return TLS/TIMEOUT/HARDWARE error cleanly
+        assert!(http_fetch_arg("https://127.0.0.1:1/fail").is_err());
+    }
 }

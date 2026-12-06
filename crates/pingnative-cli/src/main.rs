@@ -13,6 +13,7 @@ mod font_sync;
 mod icon_gen;
 mod ios_proj;
 mod linux_pkg;
+mod scanner;
 mod term_log;
 
 use android_dev_server::{start_android_live_server, ANDROID_DEV_PORT};
@@ -64,6 +65,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let rpm_flag = args.iter().any(|a| a == "--rpm");
     let notarize_flag = args.iter().any(|a| a == "--notarize");
     let release_flag = args.iter().any(|a| a == "--release");
+    let json_flag = args.iter().any(|a| a == "--json");
+    let skip_tc_flag = args.iter().any(|a| a == "--skip-typecheck");
+    if skip_tc_flag {
+        env::set_var("PINGNATIVE_SKIP_TYPECHECK", "1");
+    }
 
     match cmd {
         "devices" => {
@@ -74,6 +80,56 @@ fn run(args: Vec<String>) -> Result<(), String> {
             println!("{}", generate_capability_matrix_markdown());
             Ok(())
         }
+        "doctor" => scanner::run_doctor(),
+        "info" => {
+            println!("PingNative CLI & Engine v0.1.0-alpha.1");
+            println!(
+                "  Host OS / Arch : {} / {}",
+                env::consts::OS,
+                env::consts::ARCH
+            );
+            println!("  Targets        : web, android, ios, windows, macos, linux");
+            println!("  Compiler IR    : TypeScript/TSX -> Rust/LLVM AOT (Zero JS Engine)");
+            println!("  Renderer       : PingEngine Flexbox/Grid + Vector DrawCommand");
+            Ok(())
+        }
+        "check" => {
+            scanner::run_ts_semantic_precheck(&app_dir, skip_tc_flag)?;
+            let rep = scanner::scan_nextjs_app_compatibility(&app_dir);
+            if json_flag {
+                println!("{}", rep.format_json());
+            } else {
+                println!("{}", rep.format_human());
+            }
+            let unsupported = rep.count_by(scanner::CompatCategory::Unsupported);
+            if unsupported > 0 {
+                return Err(format!(
+                    "Found {unsupported} unsupported construct(s) for Native AOT in `{}`.",
+                    app_dir.display()
+                ));
+            }
+            Ok(())
+        }
+        "inspect" => {
+            let rep = scanner::scan_nextjs_app_compatibility(&app_dir);
+            if json_flag {
+                println!("{}", rep.format_json());
+            } else {
+                println!("{}", rep.format_human());
+            }
+            Ok(())
+        }
+        "clean" => {
+            let dot_pn = app_dir.join(".pingnative");
+            if dot_pn.is_dir() {
+                fs::remove_dir_all(&dot_pn).map_err(|e| e.to_string())?;
+                println!("Cleaned PingNative build artifacts -> {}", dot_pn.display());
+            } else {
+                println!("Nothing to clean under `{}`.", app_dir.display());
+            }
+            Ok(())
+        }
+        "bench" => scanner::run_benchmark(&app_dir),
         "routes" => {
             let manifest = scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
             println!("PingNative Routes ({}):", app_dir.display());
@@ -2669,6 +2725,8 @@ fn emit_app_from_dir(
     out_dir: &Path,
     target: CompileTarget,
 ) -> Result<usize, String> {
+    let skip_tc = env::var("PINGNATIVE_SKIP_TYPECHECK").as_deref() == Ok("1");
+    scanner::run_ts_semantic_precheck(app_dir, skip_tc)?;
     let manifest = scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
     if manifest.routes.is_empty() {
         let hint = if app_dir == Path::new(".") && Path::new("examples/my-app/app").is_dir() {
@@ -3046,14 +3104,20 @@ fn generate_capability_matrix_markdown() -> String {
 
 fn print_help() {
     println!(
-        "PingNative Compiler & Engine CLI (Rust)
+        "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.1
 Usage:
+  pingnative info
+  pingnative doctor
   pingnative devices
   pingnative docs-matrix
   pingnative routes --app <path>
-  pingnative compile --app <path> [--out <dir>]
+  pingnative check --app <path> [--json] [--skip-typecheck]
+  pingnative inspect --app <path> [--json]
+  pingnative bench --app <path>
+  pingnative clean --app <path>
+  pingnative compile --app <path> [--out <dir>] [--skip-typecheck]
   pingnative dev <desktop|macos|windows|linux|android|ios> --app <path> [-d <device-id>] [--abi arm64-v8a,x86_64]
-  pingnative build <desktop|macos|windows|linux|android|ios> --app <path> [--out <dir>] [--abi arm64-v8a,x86_64,armeabi-v7a] [--aab] [--release] [--arch arm64|x86_64|universal|device|sim] [--dmg] [--ipa] [--deb] [--appimage] [--rpm] [--sign <identity>] [--notarize]"
+  pingnative build <desktop|macos|windows|linux|android|ios> --app <path> [--out <dir>] [--abi arm64-v8a,x86_64,armeabi-v7a] [--aab] [--release] [--arch arm64|x86_64|universal|device|sim] [--dmg] [--ipa] [--deb] [--appimage] [--rpm] [--sign <identity>] [--notarize] [--skip-typecheck]"
     );
 }
 

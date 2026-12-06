@@ -1,10 +1,14 @@
 {
   "name": "@pingnative/css",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
+  "license": "MIT",
   "description": "PingCSS: Tailwind-compatible utility schema shared between Web and PingEngine",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json"
   }

@@ -31,11 +31,15 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Rust workspace tests on Linux (under Xvfb)
-        run: xvfb-run -a cargo test --workspace
+        run: |
+          xvfb-run -a cargo test --workspace
+          cargo run -p pingnative-cli -- doctor
+          cargo run -p pingnative-cli -- check --app examples/my-app
 
       - name: Build standalone Linux binary + DEB + RPM + AppDir and run smoke test
         run: |
           cargo run -p pingnative-cli -- build linux --app examples/my-app --release --deb --appimage --rpm
+          dpkg-deb --info ./examples/my-app/.pingnative/linux/*.deb
           PINGNATIVE_SMOKE_TEST=1 PINGNATIVE_SMOKE_EXIT_MS=700 xvfb-run -a ./examples/my-app/.pingnative/linux/pingnative
 
       - name: Setup pnpm & Node.js
@@ -51,11 +55,10 @@ jobs:
       - name: Install JS workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build and test @pingnative/core & @pingnative/compiler + Next.js Web build
+      - name: Build all workspace packages, test SDK & compiler, and run Next.js Web build
         run: |
-          pnpm --filter @pingnative/core build
+          pnpm -r --filter "./packages/*" build
           pnpm --filter @pingnative/core test
-          pnpm --filter @pingnative/compiler build
           pnpm --filter @pingnative/compiler test
           pnpm --filter my-app exec tsc --noEmit
           pnpm --filter my-app build
@@ -106,9 +109,8 @@ jobs:
       - name: Install JS workspace dependencies and run TypeScript tests
         run: |
           pnpm install --frozen-lockfile
-          pnpm --filter @pingnative/core build
+          pnpm -r --filter "./packages/*" build
           pnpm --filter @pingnative/core test
-          pnpm --filter @pingnative/compiler build
           pnpm --filter @pingnative/compiler test
           pnpm --filter my-app exec tsc --noEmit
 
@@ -141,9 +143,8 @@ jobs:
       - name: Install JS workspace dependencies and run TypeScript tests
         run: |
           pnpm install --frozen-lockfile
-          pnpm --filter @pingnative/core build
+          pnpm -r --filter "./packages/*" build
           pnpm --filter @pingnative/core test
-          pnpm --filter @pingnative/compiler build
           pnpm --filter @pingnative/compiler test
           pnpm --filter my-app exec tsc --noEmit
 

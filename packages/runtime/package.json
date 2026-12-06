@@ -1,10 +1,14 @@
 {
   "name": "@pingnative/runtime",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
+  "license": "MIT",
   "description": "Shared runtime abstractions for PingNative Web and Native targets",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json"
   }

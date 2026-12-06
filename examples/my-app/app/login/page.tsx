@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import Link from "next/link";
-import { native, stor } from "@pingnative/core";
+import { native, os, stor } from "@pingnative/core";
 import { useAuth } from "../../hooks/useAuth";
 import { DEMO_USERS } from "../../models";
 
@@ -26,37 +26,43 @@ export default function LoginPage() {
     e.preventDefault();
     login({ email, password });
 
-    const nextToken = `pn_tok_${email}`;
-    stor.set("auth_email", email);
-    stor.set("auth_session_state", "unverified");
-    setServerVerified(false);
-    setTokenStatus("Local demo session (server unverified)");
+    if (!os.isDebug) {
+      setServerVerified(false);
+      setTokenStatus("Production build requires live server authentication");
+      setApiNotice("Demo session tokens are disabled in release builds.");
+    } else {
+      const nextToken = `pn_tok_${email}`;
+      stor.set("auth_email", email);
+      stor.set("auth_session_state", "unverified");
+      setServerVerified(false);
+      setTokenStatus("Local demo session (server unverified)");
 
-    try {
-      const hasSecure = await native.secureStorage.isAvailable();
-      if (hasSecure) {
-        await native.secureStorage.set("auth_token", nextToken);
-        const unsealed = await native.secureStorage.get("auth_token");
-        if (unsealed === nextToken) {
-          setTokenStatus("Token sealed in OS secure storage (unverified)");
-          setApiNotice("Demo token sealed in OS Keystore. Verify HTTPS session when online.");
+      try {
+        const hasSecure = await native.secureStorage.isAvailable();
+        if (hasSecure) {
+          await native.secureStorage.set("auth_token", nextToken);
+          const unsealed = await native.secureStorage.get("auth_token");
+          if (unsealed === nextToken) {
+            setTokenStatus("Token sealed in OS secure storage (unverified)");
+            setApiNotice("Demo token sealed in OS Keystore. Verify HTTPS session when online.");
+          } else {
+            setApiNotice("Token sealed in OS secure storage.");
+          }
         } else {
-          setApiNotice("Token sealed in OS secure storage.");
+          const res = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ email, password }),
+          });
+          if (res.ok) {
+            setServerVerified(true);
+            setTokenStatus("Authenticated session active");
+            setApiNotice("Authenticated with /api/auth/login.");
+          }
         }
-      } else {
-        const res = await fetch("/api/auth/login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ email, password }),
-        });
-        if (res.ok) {
-          setServerVerified(true);
-          setTokenStatus("Authenticated session active");
-          setApiNotice("Authenticated with /api/auth/login.");
-        }
+      } catch {
+        setApiNotice("Offline mode: server authentication unverified.");
       }
-    } catch {
-      setApiNotice("Offline mode: server authentication unverified.");
     }
   }
 

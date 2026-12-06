@@ -1,0 +1,39 @@
+# Next.js Compatibility & Migration Guide (`COMPATIBILITY.md`)
+
+PingNative compiles a structured **TypeScript / React / Next.js App Router** subset into standalone native binaries while running standard **Next.js (`next build`)** for Web. Complete 100% React DOM / Next.js parity is **not claimed** in `v0.1.0-alpha.1`.
+
+## Inspecting an Existing Next.js App (`check` & `inspect`)
+
+PingNative includes a non-destructive AST & App Router scanner (`crates/pingnative-cli/src/scanner.rs`) that inspects any Next.js app **without modifying source files**:
+
+```bash
+pingnative check --app ./my-next-app
+pingnative inspect --app ./my-next-app --json
+```
+
+Diagnostics classify every route, hook, package import, browser API, and CSS feature into four buckets:
+
+| Classification | Meaning | Native Build Behavior |
+| :--- | :--- | :--- |
+| `supported` | Compiles directly via `pingnative-compiler` + `pingnative-css` | Emits zero-overhead Rust `NativeApp` code |
+| `requires-adapter` | Pattern works cleanly once bridged via `@pingnative/core` (`native.*`) or minor TSX adjustments | Reported cleanly in `inspect` report |
+| `web-only` | Server API route (`route.ts`), `next/headers`, `next/server`, SSR-only construct | Runs in Next.js Web; skipped on standalone client native targets |
+| `unsupported` | Unsupported construct (`eval()`, DOM libraries using `document.*`/`window.*`, CSS-in-JS runtime, unsupported loops/classes) | Rejected/flagged during `check` or `compile` |
+
+## Supported Subset (`v0.1.0-alpha.1`)
+
+- **App Router**: `app/**/page.tsx`, `app/layout.tsx`, dynamic routes (`app/customers/[id]/page.tsx`), `app/api/**/route.ts` (Web-only server routes), `Link` from `next/link`, `useRouter`, `useParams`, `useSearchParams`, `usePathname` from `next/navigation`.
+- **React Hooks & Components**: Function components, typed/destructured props, custom `use*` hooks, `useState`, `useEffect` (with dependency arrays and cleanup), `useReducer`, `useRef`, `useMemo`, `useCallback`, `createContext(defaultValue)` + `useContext(Ctx)` (default context lowering; dynamic `<Provider value={...}>` subtree overrides remain planned).
+- **Control Flow & Expressions**: Ternaries (`?:`), `&&`/`||`, `??`, `.map()`, `.filter()`, `.reduce()`, `.find()`, `.some()`, `.every()`, `.includes()`, `.join()`, template literals, `async`/`await`, `try`/`catch`/`finally`.
+- **Styling (`PingCSS`)**: Core Tailwind utility subset (`flex`, `flex-col`, `grid`, `gap-*`, `p-*`/`px-*`/`py-*`, `m-*`, `w-*`, `h-*`, `bg-*`, `text-*`, `rounded-*`, `border*`, `shadow-*`, `font-*`, `items-*`, `justify-*`).
+- **Native Modules (`@pingnative/core`)**: Import lowercase `native` (`native.filesystem`, `native.secureStorage`, `native.fetch`, `native.device`, `native.battery`, `native.network`, `native.clipboard`, `native.dialog`, `native.notifications`, `native.filePicker`, `native.haptics`).
+
+## Unsupported / Web-Only Patterns in Native AOT
+
+- Classic imperative loops (`for`, `while`, `do`) — use `.map()` / `.filter()` / `.reduce()` (`PING-E1003`).
+- `switch` statements — use `if / else if / else` (`PING-E1002`).
+- Class components / `class` declarations (`PING-E1007` / `PING-TS001`) and `eval()` (`PING-TS002`).
+- Hook calls inside nested conditional branches (`PING-E1005`), including early returns before hook setup or AOT event control-flow restrictions — prefer explicit `if / else` blocks.
+- Third-party NPM packages that directly mutate DOM (`document.createElement`, `getBoundingClientRect`, Canvas/WebGL libraries, CSS-in-JS runtime injectors) without native adapters.
+
+See also [docs/REACT_COMPATIBILITY.md](docs/REACT_COMPATIBILITY.md) and [docs/COMPILER_SUPPORT.md](docs/COMPILER_SUPPORT.md).

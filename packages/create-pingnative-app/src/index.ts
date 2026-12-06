@@ -2,7 +2,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const appName = process.argv[2] ?? "my-pingnative-app";
+const rawArg = process.argv.slice(2).find((a) => !a.startsWith("-"));
+const appName = rawArg ?? "my-pingnative-app";
 const root = path.resolve(process.cwd(), appName);
 
 const dirs = [
@@ -49,6 +50,33 @@ export default defineConfig({
   },
 });
 `
+);
+
+fs.writeFileSync(
+  path.join(root, "tsconfig.json"),
+  JSON.stringify(
+    {
+      compilerOptions: {
+        target: "ES2022",
+        lib: ["dom", "dom.iterable", "esnext"],
+        allowJs: true,
+        skipLibCheck: true,
+        strict: true,
+        noEmit: true,
+        esModuleInterop: true,
+        module: "esnext",
+        moduleResolution: "bundler",
+        resolveJsonModule: true,
+        isolatedModules: true,
+        jsx: "react-jsx",
+        plugins: [{ name: "next" }],
+      },
+      include: ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
+      exclude: ["node_modules"],
+    },
+    null,
+    2
+  ) + "\n"
 );
 
 fs.writeFileSync(
@@ -136,6 +164,18 @@ fs.writeFileSync(
 );
 
 fs.writeFileSync(
+  path.join(root, "postcss.config.mjs"),
+  `const config = {
+  plugins: {
+    "@tailwindcss/postcss": {},
+  },
+};
+
+export default config;
+`
+);
+
+fs.writeFileSync(
   path.join(root, "styles/globals.css"),
   `@import "tailwindcss";\n@import "../.pingnative/web-fonts.css";\n`
 );
@@ -153,17 +193,26 @@ fs.writeFileSync(
         "dev:android": "pingnative dev android",
         "dev:ios": "pingnative dev ios",
         build: "pingnative build web",
+        check: "pingnative check",
+        inspect: "pingnative inspect",
+        doctor: "pingnative doctor",
+        clean: "pingnative clean",
+        typecheck: "tsc --noEmit",
       },
       dependencies: {
-        "@pingnative/core": "^0.1.0",
-        "@pingnative/next": "^0.1.0",
+        "@pingnative/core": "0.1.0-alpha.1",
+        "@pingnative/next": "0.1.0-alpha.1",
         next: "^16.5.0",
         react: "^19.0.0",
         "react-dom": "^19.0.0",
       },
       devDependencies: {
-        "@pingnative/cli": "^0.1.0",
+        "@pingnative/cli": "0.1.0-alpha.1",
+        "@tailwindcss/postcss": "^4.0.0",
+        "@types/node": "^22.10.0",
         "@types/react": "^19.0.0",
+        "@types/react-dom": "^19.0.0",
+        tailwindcss: "^4.0.0",
         typescript: "^5.7.2",
       },
     },
