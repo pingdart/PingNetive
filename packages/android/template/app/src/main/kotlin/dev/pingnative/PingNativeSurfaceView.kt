@@ -2,6 +2,7 @@ package dev.pingnative
 
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -17,24 +18,45 @@ import android.util.LruCache
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.max
 import kotlin.math.min
 
 object PingNativeBridge {
-    init {
-        System.loadLibrary("pingnative_app_aot")
-        System.loadLibrary("pingnative_jni")
+    @Volatile
+    var loaded: Boolean = false
+        private set
+
+    @Volatile
+    var loadError: String? = null
+        private set
+
+    fun ensureLoaded(): Boolean {
+        if (loaded) return true
+        synchronized(this) {
+            if (loaded) return true
+            return try {
+                System.loadLibrary("pingnative_app_aot")
+                System.loadLibrary("pingnative_jni")
+                loadError = null
+                loaded = true
+                true
+            } catch (t: Throwable) {
+                loadError = t.message ?: t.javaClass.simpleName
+                Log.e("PingNative", "Failed to load native libraries: ${loadError}", t)
+                false
+            }
+        }
     }
 
     external fun nativeCreate(width: Float, height: Float): Long
@@ -91,7 +113,13 @@ object PingNativeBridge {
  */
 class PingNativeSurfaceView(context: Context) : View(context) {
     private val tag = "PingNative"
+    @Volatile
     private var engineHandle: Long = 0L
+    @Volatile
+    private var engineInitStarted: Boolean = false
+    @Volatile
+    private var nativeLoadError: String? = null
+    @Volatile
     private var viewDestroyed: Boolean = false
     private var drainingNativeCalls: Boolean = false
     private var pendingRedrainNativeCalls: Boolean = false
@@ -107,12 +135,15 @@ class PingNativeSurfaceView(context: Context) : View(context) {
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val safeAreaPaint = Paint()
-    private val assetTypefaceCache = mutableMapOf<String, Typeface>()
+    private val assetTypefaceCache = ConcurrentHashMap<String, Typeface>()
     private val imageBitmapCache = LruCache<String, Bitmap>(64)
     private val imagePending = mutableSetOf<String>()
     private val imageExecutor: ExecutorService = Executors.newFixedThreadPool(2)
-    private val customRegularTypeface: Typeface? = loadAssetTypeface(PingNativeAppConfig.FONT_REGULAR_ASSET)
-    private val customBoldTypeface: Typeface? = loadAssetTypeface(PingNativeAppConfig.FONT_BOLD_ASSET)
+    private val engineInitExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var customRegularTypeface: Typeface? = null
+    @Volatile
+    private var customBoldTypeface: Typeface? = null
 
     private fun loadAssetTypeface(assetPath: String): Typeface? {
         if (assetPath.isBlank()) return null
@@ -272,14 +303,22 @@ class PingNativeSurfaceView(context: Context) : View(context) {
     init {
         isFocusable = true
         isFocusableInTouchMode = true
-        ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
-            )
-            insetLeftPx = bars.left
-            insetRightPx = bars.right
-            insetTopPx = if (safeAreaTop) bars.top else 0
-            insetBottomPx = if (safeAreaBottom) bars.bottom else 0
+        @Suppress("DEPRECATION")
+        setOnApplyWindowInsetsListener { _, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                insetLeftPx = bars.left
+                insetRightPx = bars.right
+                insetTopPx = if (safeAreaTop) bars.top else 0
+                insetBottomPx = if (safeAreaBottom) bars.bottom else 0
+            } else {
+                insetLeftPx = insets.systemWindowInsetLeft
+                insetRightPx = insets.systemWindowInsetRight
+                insetTopPx = if (safeAreaTop) insets.systemWindowInsetTop else 0
+                insetBottomPx = if (safeAreaBottom) insets.systemWindowInsetBottom else 0
+            }
             Log.d(
                 tag,
                 "SafeArea insets px=(l=$insetLeftPx, t=$insetTopPx, r=$insetRightPx, b=$insetBottomPx) iconStyle=$safeAreaIconStyle"
@@ -307,8 +346,11 @@ class PingNativeSurfaceView(context: Context) : View(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        ViewCompat.requestApplyInsets(this)
-        startDevLiveSync()
+        requestApplyInsets()
+        val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable) {
+            startDevLiveSync()
+        }
     }
 
     private fun isEmulatorDevice(): Boolean {
@@ -364,7 +406,7 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                         }
                     }
                     try {
-                        Thread.sleep(if (devFrame == null) 1000 else 300)
+                        Thread.sleep(if (devFrame == null && missedPolls >= 3) 5000 else if (devFrame == null) 1000 else 300)
                     } catch (_: InterruptedException) {
                         break
                     }
@@ -638,32 +680,82 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         val logicalH = usableH.toFloat() / density
         lastLogicalW = logicalW
         lastLogicalH = logicalH
-        if (engineHandle == 0L) {
-            engineHandle = PingNativeBridge.nativeCreate(logicalW, logicalH)
-            PingNativeBridge.nativeSetDeviceInfo(
-                engineHandle,
-                Build.VERSION.RELEASE ?: "",
-                Build.MODEL ?: "",
-                Build.MANUFACTURER ?: "",
-                Build.VERSION.SDK_INT.toString(),
-                isEmulatorDevice(),
-                isTabletDevice(),
-            )
-            PingNativeBridge.nativeSetStorageDir(engineHandle, context.filesDir.absolutePath)
-            val tele = PingNativeNativeFeatures.collectTelemetry(context)
-            PingNativeBridge.nativeSetTelemetry(
-                engineHandle,
-                tele.batteryLevel,
-                tele.batteryCharging,
-                tele.networkConnected,
-                tele.networkType,
-                tele.clipboardText,
-            )
-            flushEngineNativeCalls()
-        } else {
-            PingNativeBridge.nativeResize(engineHandle, logicalW, logicalH)
+        val currentHandle = engineHandle
+        if (currentHandle != 0L) {
+            PingNativeBridge.nativeResize(currentHandle, logicalW, logicalH)
+            syncSystemBarFromEngine()
+            invalidate()
+            return
         }
-        syncSystemBarFromEngine()
+        if (!engineInitStarted && nativeLoadError == null && !viewDestroyed) {
+            engineInitStarted = true
+            startEngineInitAsync(logicalW, logicalH)
+        }
+    }
+
+    private fun startEngineInitAsync(initialW: Float, initialH: Float) {
+        engineInitExecutor.execute {
+            if (viewDestroyed) return@execute
+            customRegularTypeface = loadAssetTypeface(PingNativeAppConfig.FONT_REGULAR_ASSET)
+            customBoldTypeface = loadAssetTypeface(PingNativeAppConfig.FONT_BOLD_ASSET)
+            if (!PingNativeBridge.ensureLoaded()) {
+                nativeLoadError = "Unsupported device ABI or native library load failure: ${PingNativeBridge.loadError ?: "unknown"}"
+                postInvalidate()
+                return@execute
+            }
+            val handle = try {
+                PingNativeBridge.nativeCreate(initialW, initialH)
+            } catch (t: Throwable) {
+                Log.e(tag, "nativeCreate failed", t)
+                0L
+            }
+            if (handle == 0L) {
+                nativeLoadError = "PingNative engine initialization failed"
+                postInvalidate()
+                return@execute
+            }
+            try {
+                PingNativeBridge.nativeSetDeviceInfo(
+                    handle,
+                    Build.VERSION.RELEASE ?: "",
+                    Build.MODEL ?: "",
+                    Build.MANUFACTURER ?: "",
+                    Build.VERSION.SDK_INT.toString(),
+                    isEmulatorDevice(),
+                    isTabletDevice(),
+                )
+                PingNativeBridge.nativeSetStorageDir(handle, context.filesDir.absolutePath)
+                val tele = PingNativeNativeFeatures.collectTelemetry(context)
+                PingNativeBridge.nativeSetTelemetry(
+                    handle,
+                    tele.batteryLevel,
+                    tele.batteryCharging,
+                    tele.networkConnected,
+                    tele.networkType,
+                    tele.clipboardText,
+                )
+            } catch (t: Throwable) {
+                Log.e(tag, "Engine configuration failed", t)
+            }
+            post {
+                if (viewDestroyed) {
+                    try {
+                        PingNativeBridge.nativeDestroy(handle)
+                    } catch (_: Throwable) {
+                    }
+                    return@post
+                }
+                engineHandle = handle
+                val curW = lastLogicalW
+                val curH = lastLogicalH
+                if (curW > 0f && curH > 0f && (curW != initialW || curH != initialH)) {
+                    PingNativeBridge.nativeResize(handle, curW, curH)
+                }
+                syncSystemBarFromEngine()
+                flushEngineNativeCalls()
+                invalidate()
+            }
+        }
     }
 
     private fun syncSystemBarFromEngine() {
@@ -723,7 +815,7 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                 PingNativeSystemBars.apply(activity, topSafeAreaColor, bottomSafeAreaColor, safeAreaIconStyle)
             }
             if (insetsChanged) {
-                ViewCompat.requestApplyInsets(this)
+                requestApplyInsets()
             }
             invalidate()
         }
@@ -1345,7 +1437,14 @@ class PingNativeSurfaceView(context: Context) : View(context) {
 
         val activeDev = devFrame
         val handle = engineHandle
-        if (activeDev == null && handle == 0L) return
+        if (activeDev == null && handle == 0L) {
+            textPaint.color = if (nativeLoadError != null) Color.rgb(185, 28, 28) else Color.rgb(100, 116, 139)
+            textPaint.textSize = 15f * density
+            textPaint.typeface = Typeface.DEFAULT
+            val msg = nativeLoadError ?: "Loading PingNative..."
+            canvas.drawText(msg, 24f * density, insetTopPx + 48f * density, textPaint)
+            return
+        }
 
         canvas.save()
         canvas.translate(insetLeftPx.toFloat(), insetTopPx.toFloat())
@@ -1508,6 +1607,7 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         devPollThread = null
         devTouchExecutor.shutdownNow()
         imageExecutor.shutdownNow()
+        engineInitExecutor.shutdownNow()
         if (engineHandle != 0L) {
             PingNativeBridge.nativeDestroy(engineHandle)
             engineHandle = 0L

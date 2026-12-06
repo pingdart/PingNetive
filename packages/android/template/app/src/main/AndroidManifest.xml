@@ -10,7 +10,7 @@
         android:hardwareAccelerated="true"
         android:usesCleartextTraffic="true"
         android:label="PingNative"
-        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
         <activity
             android:name=".MainActivity"
             android:exported="true"

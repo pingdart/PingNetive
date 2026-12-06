@@ -53,13 +53,12 @@ object PingNativeNativeFeatures {
     fun collectTelemetry(context: Context): NativeTelemetrySnapshot {
         val (battLevel, battCharging) = readBattery(context)
         val (netConnected, netType) = readNetwork(context)
-        val clipText = readClipboard(context)
         return NativeTelemetrySnapshot(
             batteryLevel = battLevel,
             batteryCharging = battCharging,
             networkConnected = netConnected,
             networkType = netType,
-            clipboardText = clipText,
+            clipboardText = "",
         )
     }
 

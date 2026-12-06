@@ -1284,7 +1284,7 @@ object PingNativeAppConfig {{
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="{escaped_label}"
-        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+        android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
         <activity
             android:name="dev.pingnative.MainActivity"
             android:exported="true"
@@ -1408,8 +1408,7 @@ android {{
 }}
 
 dependencies {{
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.appcompat:appcompat:1.7.0"){app_firebase_deps}
+    implementation("androidx.core:core-ktx:1.15.0"){app_firebase_deps}
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("androidx.test:rules:1.6.1")

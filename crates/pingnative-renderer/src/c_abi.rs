@@ -483,17 +483,22 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn new<A: NativeApp + 'static>(app: A, width: f32, height: f32) -> *mut Self {
-        let mut engine = PingEngine::new(app, width, height);
-        let frame = CFrameBuffer::from_commands(engine.commands());
-        let bar = CSystemBarStyle::from(engine.active_system_bar());
-        let mut handle = Self {
-            engine: Box::new(engine),
-            frame,
-            bar,
-            native_calls: Vec::new(),
-        };
-        drain_c_native_calls(&mut handle);
-        Box::into_raw(Box::new(handle))
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut engine = PingEngine::new(app, width, height);
+            let frame = CFrameBuffer::from_commands(engine.commands());
+            let bar = CSystemBarStyle::from(engine.active_system_bar());
+            let mut handle = Self {
+                engine: Box::new(engine),
+                frame,
+                bar,
+                native_calls: Vec::new(),
+            };
+            drain_c_native_calls(&mut handle);
+            Box::into_raw(Box::new(handle))
+        })) {
+            Ok(ptr) => ptr,
+            Err(_) => std::ptr::null_mut(),
+        }
     }
 }
 
@@ -507,11 +512,13 @@ pub unsafe extern "C" fn pingnative_engine_resize(
     width: f32,
     height: f32,
 ) {
-    if let Some(h) = unsafe { handle.as_mut() } {
-        h.engine.resize(width, height);
-        h.frame = h.engine.snapshot();
-        h.bar = h.engine.system_bar();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(h) = unsafe { handle.as_mut() } {
+            h.engine.resize(width, height);
+            h.frame = h.engine.snapshot();
+            h.bar = h.engine.system_bar();
+        }
+    }));
 }
 
 fn drain_c_native_calls(h: &mut EngineHandle) {
@@ -540,16 +547,19 @@ pub unsafe extern "C" fn pingnative_engine_touch_down(
     x: f32,
     y: f32,
 ) -> bool {
-    if let Some(h) = unsafe { handle.as_mut() } {
-        let changed = h.engine.touch_down(x, y);
-        drain_c_native_calls(h);
-        if changed {
-            h.frame = h.engine.snapshot();
-            h.bar = h.engine.system_bar();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(h) = unsafe { handle.as_mut() } {
+            let changed = h.engine.touch_down(x, y);
+            drain_c_native_calls(h);
+            if changed {
+                h.frame = h.engine.snapshot();
+                h.bar = h.engine.system_bar();
+            }
+            return changed;
         }
-        return changed;
-    }
-    false
+        false
+    }))
+    .unwrap_or(false)
 }
 
 /// Returns the active system bar style for the current frame.
@@ -640,16 +650,18 @@ pub unsafe extern "C" fn pingnative_engine_set_device_info(
             .into_owned()
     };
     if let Some(h) = unsafe { handle.as_mut() } {
-        h.engine.set_device_info(
-            read_str(os_version),
-            read_str(device_model),
-            read_str(device_manufacturer),
-            read_str(sdk_version),
-            is_emulator,
-            is_tablet,
-        );
-        h.frame = h.engine.snapshot();
-        h.bar = h.engine.system_bar();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            h.engine.set_device_info(
+                read_str(os_version),
+                read_str(device_model),
+                read_str(device_manufacturer),
+                read_str(sdk_version),
+                is_emulator,
+                is_tablet,
+            );
+            h.frame = h.engine.snapshot();
+            h.bar = h.engine.system_bar();
+        }));
     }
 }
 
@@ -672,9 +684,11 @@ pub unsafe extern "C" fn pingnative_engine_set_storage_dir(
         return;
     }
     if let Some(h) = unsafe { handle.as_mut() } {
-        h.engine.set_storage_dir(std::path::PathBuf::from(path_str));
-        h.frame = h.engine.snapshot();
-        h.bar = h.engine.system_bar();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            h.engine.set_storage_dir(std::path::PathBuf::from(path_str));
+            h.frame = h.engine.snapshot();
+            h.bar = h.engine.system_bar();
+        }));
     }
 }
 
@@ -789,15 +803,18 @@ pub unsafe extern "C" fn pingnative_engine_resolve_native_call(
     let val = read_str(value_text).unwrap_or_default();
     let err = read_str(error_text);
     if let Some(h) = unsafe { handle.as_mut() } {
-        let changed = h
-            .engine
-            .resolve_native_async(request_id, ok, &val, err.as_deref());
-        drain_c_native_calls(h);
-        if changed {
-            h.frame = h.engine.snapshot();
-            h.bar = h.engine.system_bar();
-        }
-        return changed;
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let changed = h
+                .engine
+                .resolve_native_async(request_id, ok, &val, err.as_deref());
+            drain_c_native_calls(h);
+            if changed {
+                h.frame = h.engine.snapshot();
+                h.bar = h.engine.system_bar();
+            }
+            changed
+        }))
+        .unwrap_or(false);
     }
     false
 }
@@ -824,14 +841,16 @@ pub unsafe extern "C" fn pingnative_engine_set_native_telemetry(
             .into_owned()
     };
     if let Some(h) = unsafe { handle.as_mut() } {
-        h.engine.set_native_telemetry(
-            battery_level as f64,
-            battery_charging,
-            network_connected,
-            read_str(network_type),
-            read_str(clipboard_text),
-        );
-        h.frame = h.engine.snapshot();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            h.engine.set_native_telemetry(
+                battery_level as f64,
+                battery_charging,
+                network_connected,
+                read_str(network_type),
+                read_str(clipboard_text),
+            );
+            h.frame = h.engine.snapshot();
+        }));
     }
 }
 
@@ -845,11 +864,14 @@ pub unsafe extern "C" fn pingnative_engine_scroll_by(
     delta_y: f32,
 ) -> bool {
     if let Some(h) = unsafe { handle.as_mut() } {
-        let changed = h.engine.scroll_by(delta_y);
-        if changed {
-            h.frame = h.engine.snapshot();
-        }
-        return changed;
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let changed = h.engine.scroll_by(delta_y);
+            if changed {
+                h.frame = h.engine.snapshot();
+            }
+            changed
+        }))
+        .unwrap_or(false);
     }
     false
 }
@@ -883,12 +905,15 @@ pub unsafe extern "C" fn pingnative_engine_text_input(
         .to_string_lossy()
         .into_owned();
     if let Some(h) = unsafe { handle.as_mut() } {
-        let changed = h.engine.text_input(&txt);
-        if changed {
-            h.frame = h.engine.snapshot();
-            h.bar = h.engine.system_bar();
-        }
-        return changed;
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let changed = h.engine.text_input(&txt);
+            if changed {
+                h.frame = h.engine.snapshot();
+                h.bar = h.engine.system_bar();
+            }
+            changed
+        }))
+        .unwrap_or(false);
     }
     false
 }
@@ -909,12 +934,15 @@ pub unsafe extern "C" fn pingnative_engine_key_down(
         .to_string_lossy()
         .into_owned();
     if let Some(h) = unsafe { handle.as_mut() } {
-        let changed = h.engine.key_down(&k);
-        if changed {
-            h.frame = h.engine.snapshot();
-            h.bar = h.engine.system_bar();
-        }
-        return changed;
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let changed = h.engine.key_down(&k);
+            if changed {
+                h.frame = h.engine.snapshot();
+                h.bar = h.engine.system_bar();
+            }
+            changed
+        }))
+        .unwrap_or(false);
     }
     false
 }

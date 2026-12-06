@@ -4,9 +4,9 @@ import android.app.Activity
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsControllerCompat
+import android.view.View
+import android.view.WindowInsetsController
+import android.view.WindowManager
 
 object PingNativeSystemBars {
     fun parseHexColor(hex: String, fallback: Int = Color.WHITE): Int {
@@ -32,6 +32,7 @@ object PingNativeSystemBars {
         }
     }
 
+    @Suppress("DEPRECATION")
     fun apply(
         activity: Activity,
         topBgColor: Int,
@@ -39,25 +40,42 @@ object PingNativeSystemBars {
         iconStyle: String = PingNativeAppConfig.SAFE_AREA_ICON_STYLE,
     ) {
         val window = activity.window
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        @Suppress("DEPRECATION")
-        run {
-            window.statusBarColor = Color.TRANSPARENT
-            window.navigationBarColor = Color.TRANSPARENT
-        }
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isStatusBarContrastEnforced = false
             window.isNavigationBarContrastEnforced = false
         }
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        controller.isAppearanceLightStatusBars = shouldUseDarkIcons(topBgColor, iconStyle)
-        controller.isAppearanceLightNavigationBars = shouldUseDarkIcons(bottomBgColor, iconStyle)
+        val lightStatus = shouldUseDarkIcons(topBgColor, iconStyle)
+        val lightNav = shouldUseDarkIcons(bottomBgColor, iconStyle)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.let { ctrl ->
+                val statusMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                val navMask = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                ctrl.setSystemBarsAppearance(if (lightStatus) statusMask else 0, statusMask)
+                ctrl.setSystemBarsAppearance(if (lightNav) navMask else 0, navMask)
+            }
+        } else {
+            var flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            if (lightStatus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            }
+            if (lightNav && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            }
+            window.decorView.systemUiVisibility = flags
+        }
     }
 }
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setContentView(PingNativeSurfaceView(this))
         val topColor = PingNativeSystemBars.parseHexColor(PingNativeAppConfig.SAFE_AREA_BG_COLOR)
         val bottomColor =
             PingNativeSystemBars.parseHexColor(PingNativeAppConfig.SAFE_AREA_BOTTOM_BG_COLOR)
@@ -67,6 +85,5 @@ class MainActivity : AppCompatActivity() {
             bottomColor,
             PingNativeAppConfig.SAFE_AREA_ICON_STYLE,
         )
-        setContentView(PingNativeSurfaceView(this))
     }
 }
