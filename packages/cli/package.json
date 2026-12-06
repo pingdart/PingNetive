@@ -1,0 +1,23 @@
+{
+  "name": "@pingnative/cli",
+  "version": "0.1.0",
+  "description": "Unified CLI for PingNative (web, desktop, android, ios)",
+  "type": "module",
+  "bin": {
+    "pingnative": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@pingnative/android": "file:../android",
+    "@pingnative/compiler": "file:../compiler",
+    "@pingnative/ios": "file:../ios",
+    "@pingnative/router": "file:../router"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "@pingnative/ios",
+  "version": "0.1.0",
+  "description": "iOS Swift / C-ABI / Metal host bridge and build driver for PingNative",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0"
+  }
+}

@@ -1,0 +1,1458 @@
+//! Universal `native` device API runtime, honest capability reporting,
+//! async request/callback queue, and Win32 bindings.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+
+use crate::os::{CompileTarget, OsInfo};
+use crate::StateValue;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeErrorCode {
+    Unavailable,
+    PermissionDenied,
+    Cancelled,
+    Unsupported,
+    Timeout,
+    InvalidArgument,
+    HardwareError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionState {
+    Granted,
+    Denied,
+    Prompt,
+    Unavailable,
+}
+
+impl PermissionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PermissionState::Granted => "granted",
+            PermissionState::Denied => "denied",
+            PermissionState::Prompt => "prompt",
+            PermissionState::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSupportLevel {
+    Supported,
+    Limited,
+    Unavailable,
+}
+
+impl NativeSupportLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativeSupportLevel::Supported => "supported",
+            NativeSupportLevel::Limited => "limited",
+            NativeSupportLevel::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCapabilities {
+    pub module: &'static str,
+    pub method: Option<String>,
+    pub platform: &'static str,
+    pub supported: bool,
+    pub implemented: bool,
+    pub hardware_available: bool,
+    pub available: bool,
+    pub support: NativeSupportLevel,
+    pub permission_status: PermissionState,
+    pub backend_api: &'static str,
+    pub limitations: &'static [&'static str],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCallRequest {
+    pub request_id: u64,
+    pub module: String,
+    pub method: String,
+    pub arg: String,
+    pub target_slot: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAsyncCall {
+    pub request_id: u64,
+    pub module: String,
+    pub method: String,
+    pub target_slot: Option<usize>,
+    pub on_reject_event: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeRuntime {
+    pub flashlight_on: bool,
+    pub battery_level: f64,
+    pub battery_charging: bool,
+    pub network_connected: bool,
+    pub network_type: String,
+    pub clipboard_text: String,
+    pub last_result: String,
+    pub last_status: String,
+    pub last_error: Option<String>,
+    pub files_root: Option<PathBuf>,
+    next_request_id: u64,
+    pending_calls: Vec<NativeCallRequest>,
+    in_flight: HashMap<u64, PendingAsyncCall>,
+    pending_dispatch_events: Vec<u32>,
+    pub hardware_overrides: HashMap<String, bool>,
+    pub permission_overrides: HashMap<String, PermissionState>,
+}
+
+impl Default for NativeRuntime {
+    fn default() -> Self {
+        Self {
+            flashlight_on: false,
+            battery_level: 1.0,
+            battery_charging: true,
+            network_connected: true,
+            network_type: "wifi".to_string(),
+            clipboard_text: String::new(),
+            last_result: String::new(),
+            last_status: String::new(),
+            last_error: None,
+            files_root: None,
+            next_request_id: 1,
+            pending_calls: Vec::new(),
+            in_flight: HashMap::new(),
+            pending_dispatch_events: Vec::new(),
+            hardware_overrides: HashMap::new(),
+            permission_overrides: HashMap::new(),
+        }
+    }
+}
+
+impl NativeRuntime {
+    pub fn drain_calls(&mut self) -> Vec<NativeCallRequest> {
+        std::mem::take(&mut self.pending_calls)
+    }
+
+    pub fn push_deferred_event(&mut self, ev: u32) {
+        self.pending_dispatch_events.push(ev);
+    }
+
+    pub fn drain_deferred_events(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_dispatch_events)
+    }
+
+    pub fn pending_calls(&self) -> &[NativeCallRequest] {
+        &self.pending_calls
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn clear_calls(&mut self) {
+        self.pending_calls.clear();
+    }
+
+    pub fn set_hardware_available(&mut self, module: impl Into<String>, available: bool) {
+        self.hardware_overrides.insert(module.into(), available);
+    }
+
+    pub fn set_permission_state(&mut self, module: impl Into<String>, perm: PermissionState) {
+        self.permission_overrides.insert(module.into(), perm);
+    }
+
+    pub fn module_capabilities(&self, os: &OsInfo, module: &str) -> NativeCapabilities {
+        self.apply_overrides(get_module_capabilities(os.target, module), module)
+    }
+
+    pub fn method_capabilities(
+        &self,
+        os: &OsInfo,
+        module: &str,
+        method: &str,
+    ) -> NativeCapabilities {
+        self.apply_overrides(get_method_capabilities(os.target, module, method), module)
+    }
+
+    fn apply_overrides(&self, mut caps: NativeCapabilities, module: &str) -> NativeCapabilities {
+        if let Some(&hw) = self.hardware_overrides.get(module) {
+            caps.hardware_available = hw;
+        }
+        if module == "filesystem" && caps.implemented && self.files_root.is_none() {
+            caps.limitations = &["App files directory not initialized"];
+        }
+        if let Some(&perm) = self.permission_overrides.get(module) {
+            caps.permission_status = perm;
+        }
+        caps.available = caps.supported && caps.implemented && caps.hardware_available;
+        caps
+    }
+
+    pub fn enqueue(
+        &mut self,
+        module: impl Into<String>,
+        method: impl Into<String>,
+        arg: impl Into<String>,
+        target_slot: Option<usize>,
+    ) -> u64 {
+        self.enqueue_with_reject(module, method, arg, target_slot, None)
+    }
+
+    pub fn enqueue_with_reject(
+        &mut self,
+        module: impl Into<String>,
+        method: impl Into<String>,
+        arg: impl Into<String>,
+        target_slot: Option<usize>,
+        on_reject_event: Option<u32>,
+    ) -> u64 {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        let mod_s = module.into();
+        let meth_s = method.into();
+        let arg_s = arg.into();
+        self.in_flight.insert(
+            request_id,
+            PendingAsyncCall {
+                request_id,
+                module: mod_s.clone(),
+                method: meth_s.clone(),
+                target_slot,
+                on_reject_event,
+            },
+        );
+        self.pending_calls.push(NativeCallRequest {
+            request_id,
+            module: mod_s,
+            method: meth_s,
+            arg: arg_s,
+            target_slot,
+        });
+        request_id
+    }
+
+    pub fn cancel_async(&mut self, request_id: u64) -> bool {
+        let removed = self.in_flight.remove(&request_id).is_some();
+        self.pending_calls.retain(|c| c.request_id != request_id);
+        if removed {
+            self.last_status = "cancelled".into();
+            self.last_error = Some("CANCELLED: Native operation cancelled".into());
+        }
+        removed
+    }
+
+    pub fn resolve_async(
+        &mut self,
+        request_id: u64,
+        ok: bool,
+        value: StateValue,
+        error: Option<String>,
+    ) -> Option<(Option<usize>, StateValue)> {
+        let (slot, _, val) = self.resolve_async_full(request_id, ok, value, error)?;
+        Some((slot, val))
+    }
+
+    pub fn resolve_async_full(
+        &mut self,
+        request_id: u64,
+        ok: bool,
+        value: StateValue,
+        error: Option<String>,
+    ) -> Option<(Option<usize>, Option<u32>, StateValue)> {
+        let entry = self.in_flight.remove(&request_id)?;
+        if ok {
+            let disp = value.display();
+            if entry.module == "clipboard" && entry.method == "read" {
+                self.clipboard_text = disp.clone();
+            } else if entry.module == "flashlight" {
+                self.flashlight_on = value.as_bool();
+            }
+            self.last_result = disp;
+            self.last_status = format!("{}.{}:ok", entry.module, entry.method);
+            self.last_error = None;
+            Some((entry.target_slot, None, value))
+        } else {
+            let err_msg =
+                error.unwrap_or_else(|| format!("ERROR in {}.{}", entry.module, entry.method));
+            self.last_error = Some(err_msg.clone());
+            self.last_status = format!("{}.{}:error", entry.module, entry.method);
+            Some((
+                entry.target_slot,
+                entry.on_reject_event,
+                StateValue::Text(err_msg),
+            ))
+        }
+    }
+
+    pub fn query_module(&self, os: &OsInfo, module: &str, method: &str, arg: &str) -> StateValue {
+        let caps = if !arg.is_empty() && method == "getCapabilities" {
+            self.method_capabilities(os, module, arg)
+        } else {
+            self.module_capabilities(os, module)
+        };
+        if method == "isAvailable" {
+            if !arg.is_empty() {
+                return StateValue::Bool(self.method_capabilities(os, module, arg).available);
+            }
+            return StateValue::Bool(caps.available);
+        }
+        if method == "getCapabilities" {
+            let scope = caps
+                .method
+                .as_deref()
+                .map(|m| format!(".{m}"))
+                .unwrap_or_default();
+            return StateValue::Text(format!(
+                "{}{scope}:{} implemented={} hw={} ({})",
+                caps.platform,
+                caps.support.as_str(),
+                caps.implemented,
+                caps.hardware_available,
+                caps.backend_api
+            ));
+        }
+        if matches!(
+            method,
+            "checkPermission" | "checkPermissions" | "requestPermission" | "requestPermissions"
+        ) {
+            return StateValue::Text(caps.permission_status.as_str().to_string());
+        }
+        if !self.method_capabilities(os, module, method).implemented {
+            return StateValue::Text(format!(
+                "UNIMPLEMENTED: native.{module}.{method} on {}",
+                caps.platform
+            ));
+        }
+
+        match (module, method) {
+            ("flashlight", "isOn") => StateValue::Bool(self.flashlight_on),
+            ("clipboard", "read") => {
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    if let Some(txt) = win32::clipboard_read() {
+                        return StateValue::Text(txt);
+                    }
+                }
+                StateValue::Text(self.clipboard_text.clone())
+            }
+            ("battery", "getInfo") => {
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    if let Some((pct, charging)) = win32::battery_status() {
+                        return StateValue::Text(format!(
+                            "{}% ({})",
+                            (pct * 100.0).round() as i64,
+                            if charging { "charging" } else { "battery" }
+                        ));
+                    }
+                }
+                StateValue::Text(format!(
+                    "{}% ({})",
+                    (self.battery_level * 100.0).round() as i64,
+                    if self.battery_charging {
+                        "charging"
+                    } else {
+                        "battery"
+                    }
+                ))
+            }
+            ("device" | "deviceInfo", "getInfo") => StateValue::Text(format!(
+                "{} {} ({})",
+                os.device_manufacturer, os.device_model, os.os_version
+            )),
+            ("network", "getStatus") => StateValue::Text(if self.network_connected {
+                format!("connected ({})", self.network_type)
+            } else {
+                "offline".into()
+            }),
+            ("filesystem", "exists") => StateValue::Bool(self.fs_exists(arg)),
+            ("filesystem", "readFile") => match self.fs_read(arg) {
+                Ok(text) => StateValue::Text(text),
+                Err(e) => StateValue::Text(e),
+            },
+            ("filesystem", "listDir") => match self.fs_list_dir(arg) {
+                Ok(items) => StateValue::Text(items.join(", ")),
+                Err(e) => StateValue::Text(e),
+            },
+            ("haptics" | "vibration", _) => StateValue::Bool(caps.available),
+            _ if !arg.is_empty() && !self.last_result.is_empty() => {
+                StateValue::Text(self.last_result.clone())
+            }
+            _ if !self.last_result.is_empty() => StateValue::Text(self.last_result.clone()),
+            _ => StateValue::Bool(caps.available),
+        }
+    }
+
+    pub fn call_module(
+        &mut self,
+        os: &OsInfo,
+        module: &str,
+        method: &str,
+        arg: &str,
+    ) -> StateValue {
+        let caps = self.method_capabilities(os, module, method);
+        if method == "isAvailable" {
+            return StateValue::Bool(if arg.is_empty() {
+                self.module_capabilities(os, module).available
+            } else {
+                self.method_capabilities(os, module, arg).available
+            });
+        }
+        if method == "getCapabilities" {
+            return self.query_module(os, module, method, arg);
+        }
+        if matches!(method, "checkPermission" | "checkPermissions") {
+            return StateValue::Text(caps.permission_status.as_str().to_string());
+        }
+        if matches!(method, "requestPermission" | "requestPermissions") {
+            let mod_caps = self.module_capabilities(os, module);
+            if !mod_caps.supported || !mod_caps.implemented {
+                self.last_error = Some(format!(
+                    "UNAVAILABLE: native.{module} is not implemented on {}",
+                    mod_caps.platform
+                ));
+                return StateValue::Text("unavailable".into());
+            }
+            self.enqueue("permissions", "request", module, None);
+            return StateValue::Text(mod_caps.permission_status.as_str().to_string());
+        }
+        if !caps.implemented {
+            let err = format!(
+                "UNSUPPORTED: native.{module}.{method} is not yet implemented on {}",
+                caps.platform
+            );
+            self.last_status = "unimplemented".into();
+            self.last_error = Some(err.clone());
+            return StateValue::Text(err);
+        }
+
+        match (module, method) {
+            ("flashlight", "turnOn") => {
+                self.flashlight_on = true;
+                self.last_status = "flashlight:on".into();
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(true)
+            }
+            ("flashlight", "turnOff") => {
+                self.flashlight_on = false;
+                self.last_status = "flashlight:off".into();
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(false)
+            }
+            ("flashlight", "toggle") => {
+                self.flashlight_on = !self.flashlight_on;
+                self.last_status = if self.flashlight_on {
+                    "flashlight:on".into()
+                } else {
+                    "flashlight:off".into()
+                };
+                self.enqueue(
+                    module,
+                    method,
+                    if self.flashlight_on { "on" } else { "off" },
+                    None,
+                );
+                StateValue::Bool(self.flashlight_on)
+            }
+            ("flashlight", "isOn") => StateValue::Bool(self.flashlight_on),
+            ("clipboard", "write") => {
+                self.clipboard_text = arg.to_string();
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    let _ = win32::clipboard_write(arg);
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(true)
+            }
+            ("clipboard", "read") => {
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    if let Some(txt) = win32::clipboard_read() {
+                        self.clipboard_text = txt;
+                    }
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Text(self.clipboard_text.clone())
+            }
+            ("battery", "getInfo") => {
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    if let Some((pct, charging)) = win32::battery_status() {
+                        self.battery_level = pct;
+                        self.battery_charging = charging;
+                    }
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Text(format!(
+                    "{}% ({})",
+                    (self.battery_level * 100.0).round() as i64,
+                    if self.battery_charging {
+                        "charging"
+                    } else {
+                        "battery"
+                    }
+                ))
+            }
+            ("device" | "deviceInfo", "getInfo") => StateValue::Text(format!(
+                "{} {} ({})",
+                os.device_manufacturer, os.device_model, os.os_version
+            )),
+            ("network", "getStatus") => StateValue::Text(if self.network_connected {
+                format!("connected ({})", self.network_type)
+            } else {
+                "offline".into()
+            }),
+            ("haptics", "impact" | "notification" | "selectionChanged")
+            | ("vibration", "vibrate" | "pattern" | "cancel") => {
+                self.enqueue(module, method, arg, None);
+                self.last_status = format!("{module}.{method}");
+                StateValue::Bool(true)
+            }
+            ("filesystem", "writeFile") => {
+                let (rel, content) = arg.split_once('|').unwrap_or((arg, ""));
+                match self.fs_write(rel, content) {
+                    Ok(()) => {
+                        self.last_status = format!("filesystem.writeFile:{rel}");
+                        self.last_error = None;
+                        self.enqueue(module, method, arg, None);
+                        StateValue::Bool(true)
+                    }
+                    Err(e) => {
+                        self.last_status = "filesystem:error".into();
+                        self.last_error = Some(e);
+                        StateValue::Bool(false)
+                    }
+                }
+            }
+            ("filesystem", "readFile") => match self.fs_read(arg) {
+                Ok(text) => {
+                    self.last_result = text.clone();
+                    self.last_error = None;
+                    StateValue::Text(text)
+                }
+                Err(e) => {
+                    self.last_error = Some(e.clone());
+                    StateValue::Text(e)
+                }
+            },
+            ("filesystem", "deleteFile") => match self.fs_delete(arg) {
+                Ok(()) => {
+                    self.last_status = format!("filesystem.deleteFile:{arg}");
+                    self.last_error = None;
+                    StateValue::Bool(true)
+                }
+                Err(e) => {
+                    self.last_error = Some(e);
+                    StateValue::Bool(false)
+                }
+            },
+            ("filesystem", "exists") => StateValue::Bool(self.fs_exists(arg)),
+            ("filesystem", "listDir") => match self.fs_list_dir(arg) {
+                Ok(items) => {
+                    let joined = items.join(", ");
+                    self.last_result = joined.clone();
+                    self.last_error = None;
+                    StateValue::Text(joined)
+                }
+                Err(e) => {
+                    self.last_error = Some(e.clone());
+                    StateValue::Text(e)
+                }
+            },
+            ("toast", "show") => {
+                self.last_status = arg.to_string();
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(true)
+            }
+            ("dialog", "alert") => {
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows && !arg.is_empty() {
+                    win32::alert("PingNative", arg);
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(true)
+            }
+            _ => {
+                self.last_status = format!("{module}.{method}");
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+        }
+    }
+
+    fn resolve_fs_path(&self, rel: &str) -> Result<PathBuf, String> {
+        let root = self
+            .files_root
+            .as_ref()
+            .ok_or_else(|| "UNAVAILABLE: native.filesystem app directory is not set".to_string())?;
+        let trimmed = rel.trim();
+        let candidate = Path::new(trimmed);
+        let mut clean = PathBuf::new();
+        for comp in candidate.components() {
+            match comp {
+                Component::Normal(p) => clean.push(p),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(
+                        "INVALID_ARGUMENT: Path must stay inside app files directory".into(),
+                    )
+                }
+            }
+        }
+        Ok(root.join(clean))
+    }
+
+    pub fn fs_write(&self, rel: &str, content: &str) -> Result<(), String> {
+        let target = self.resolve_fs_path(rel)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("HARDWARE_ERROR: Failed creating directory: {e}"))?;
+        }
+        std::fs::write(&target, content)
+            .map_err(|e| format!("HARDWARE_ERROR: Failed writing file: {e}"))
+    }
+
+    pub fn fs_read(&self, rel: &str) -> Result<String, String> {
+        let target = self.resolve_fs_path(rel)?;
+        std::fs::read_to_string(&target)
+            .map_err(|e| format!("HARDWARE_ERROR: Failed reading file: {e}"))
+    }
+
+    pub fn fs_delete(&self, rel: &str) -> Result<(), String> {
+        let target = self.resolve_fs_path(rel)?;
+        if target.is_dir() {
+            std::fs::remove_dir_all(&target)
+        } else {
+            std::fs::remove_file(&target)
+        }
+        .map_err(|e| format!("HARDWARE_ERROR: Failed deleting file: {e}"))
+    }
+
+    pub fn fs_exists(&self, rel: &str) -> bool {
+        self.resolve_fs_path(rel)
+            .map(|p| p.exists())
+            .unwrap_or(false)
+    }
+
+    pub fn fs_list_dir(&self, rel: &str) -> Result<Vec<String>, String> {
+        let target = if rel.trim().is_empty() {
+            self.files_root.clone().ok_or_else(|| {
+                "UNAVAILABLE: native.filesystem app directory is not set".to_string()
+            })?
+        } else {
+            self.resolve_fs_path(rel)?
+        };
+        if !target.exists() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        let entries = std::fs::read_dir(&target)
+            .map_err(|e| format!("HARDWARE_ERROR: Failed reading directory: {e}"))?;
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+}
+
+/// Returns whether PingNative has a real runtime implementation for `module` on `target`
+/// (as opposed to a planned declaration or settings-only stub).
+pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
+    match target {
+        CompileTarget::Android => matches!(
+            module,
+            "device"
+                | "deviceInfo"
+                | "battery"
+                | "network"
+                | "clipboard"
+                | "toast"
+                | "dialog"
+                | "haptics"
+                | "vibration"
+                | "flashlight"
+                | "share"
+                | "phone"
+                | "sms"
+                | "email"
+                | "maps"
+                | "deepLinks"
+                | "app"
+                | "permissions"
+                | "filesystem"
+                | "localStorage"
+                | "preferences"
+                | "cache"
+                | "fetch"
+        ),
+        CompileTarget::Ios => matches!(
+            module,
+            "device"
+                | "deviceInfo"
+                | "battery"
+                | "network"
+                | "clipboard"
+                | "toast"
+                | "dialog"
+                | "haptics"
+                | "vibration"
+                | "flashlight"
+                | "share"
+                | "deepLinks"
+                | "phone"
+                | "app"
+                | "badge"
+                | "notifications"
+                | "localNotifications"
+                | "filesystem"
+                | "localStorage"
+                | "preferences"
+                | "cache"
+                | "fetch"
+        ),
+        // Desktop preview on Windows wires real clipboard, battery, device info, dialog.alert,
+        // sandboxed filesystem, and HTTP fetch; audio MessageBeep and status-bar toast are NOT full haptics/toast.
+        CompileTarget::Windows => matches!(
+            module,
+            "device"
+                | "deviceInfo"
+                | "battery"
+                | "clipboard"
+                | "dialog"
+                | "filesystem"
+                | "localStorage"
+                | "preferences"
+                | "cache"
+                | "fetch"
+        ),
+        CompileTarget::Web => matches!(
+            module,
+            "camera"
+                | "microphone"
+                | "photoLibrary"
+                | "videoRecorder"
+                | "audioRecorder"
+                | "audioPlayer"
+                | "mediaSession"
+                | "screenRecorder"
+                | "bluetooth"
+                | "bluetoothLE"
+                | "network"
+                | "nfc"
+                | "usb"
+                | "geolocation"
+                | "compass"
+                | "maps"
+                | "accelerometer"
+                | "gyroscope"
+                | "motion"
+                | "orientation"
+                | "filesystem"
+                | "localStorage"
+                | "preferences"
+                | "cache"
+                | "filePicker"
+                | "fileDownloader"
+                | "fileUploader"
+                | "device"
+                | "deviceInfo"
+                | "battery"
+                | "memory"
+                | "cpu"
+                | "gpu"
+                | "display"
+                | "phone"
+                | "sms"
+                | "email"
+                | "share"
+                | "clipboard"
+                | "deepLinks"
+                | "notifications"
+                | "localNotifications"
+                | "badge"
+                | "crypto"
+                | "permissions"
+                | "app"
+                | "appLifecycle"
+                | "statusBar"
+                | "keyboard"
+                | "haptics"
+                | "vibration"
+                | "screenOrientation"
+                | "fullscreen"
+                | "systemTheme"
+                | "window"
+                | "dialog"
+                | "toast"
+                | "printer"
+                | "gamepad"
+                | "speechRecognition"
+                | "textToSpeech"
+        ),
+        // macOS and Linux desktop hosts do not have runtime window/binding implementations yet.
+        CompileTarget::MacOS | CompileTarget::Linux => false,
+    }
+}
+
+/// Returns whether PingNative has a real runtime implementation for a specific `module.method`.
+pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) -> bool {
+    if matches!(
+        method,
+        "isAvailable"
+            | "getCapabilities"
+            | "checkPermission"
+            | "checkPermissions"
+            | "requestPermission"
+            | "requestPermissions"
+    ) {
+        return is_module_implemented(target, module);
+    }
+    if !is_module_implemented(target, module) {
+        return false;
+    }
+    match (target, module, method) {
+        (CompileTarget::Windows, "dialog", m) => m == "alert",
+        (CompileTarget::Android, "dialog", m) => m == "alert",
+        (CompileTarget::Ios, "dialog", m) => m == "alert",
+        (CompileTarget::Ios, "network", m) => m == "getStatus",
+        (CompileTarget::Android, "network", m) => m == "getStatus",
+        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows, "filesystem", m) => {
+            matches!(
+                m,
+                "readFile" | "writeFile" | "deleteFile" | "exists" | "listDir"
+            )
+        }
+        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows, "clipboard", m) => {
+            matches!(m, "read" | "write")
+        }
+        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows, "battery", m) => {
+            m == "getInfo"
+        }
+        (
+            CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows,
+            "device" | "deviceInfo",
+            m,
+        ) => m == "getInfo",
+        (CompileTarget::Android | CompileTarget::Ios, "flashlight", m) => {
+            matches!(m, "turnOn" | "turnOff" | "toggle" | "isOn")
+        }
+        (CompileTarget::Android | CompileTarget::Ios, "haptics", m) => {
+            matches!(m, "impact" | "notification" | "selectionChanged")
+        }
+        (CompileTarget::Android | CompileTarget::Ios, "vibration", m) => {
+            matches!(m, "vibrate" | "pattern" | "cancel")
+        }
+        (CompileTarget::Android | CompileTarget::Ios, "toast", m) => m == "show",
+        (CompileTarget::Android | CompileTarget::Ios | CompileTarget::Windows, "fetch", m) => {
+            matches!(m, "request" | "get" | "post" | "json" | "text")
+        }
+        _ => true,
+    }
+}
+
+/// Returns honest 6-platform support, implementation status, hardware default, and backend API.
+pub fn get_module_capabilities(target: CompileTarget, module: &str) -> NativeCapabilities {
+    use CompileTarget as T;
+    use NativeSupportLevel as S;
+
+    let platform = match target {
+        T::Android => "android",
+        T::Ios => "ios",
+        T::Windows => "windows",
+        T::MacOS => "macos",
+        T::Linux => "linux",
+        T::Web => "web",
+    };
+
+    let (support, backend_api) = match module {
+        "camera" | "videoRecorder" => match target {
+            T::Android => (S::Supported, "CameraX / Camera2"),
+            T::Ios => (S::Supported, "AVFoundation"),
+            T::Windows => (S::Supported, "Media Foundation"),
+            T::MacOS => (S::Supported, "AVFoundation"),
+            T::Linux => (S::Supported, "V4L2 / PipeWire"),
+            T::Web => (S::Limited, "MediaDevices"),
+        },
+        "microphone" | "audioRecorder" | "audioPlayer" | "videoPlayer" => match target {
+            T::Android => (S::Supported, "Android Media / AudioRecord"),
+            T::Ios | T::MacOS => (S::Supported, "AVFoundation"),
+            T::Windows => (S::Supported, "WASAPI / Media Foundation"),
+            T::Linux => (S::Supported, "PipeWire / ALSA"),
+            T::Web => (S::Limited, "Web Audio / MediaDevices"),
+        },
+        "bluetooth" => match target {
+            T::Android => (S::Supported, "Android BluetoothAdapter"),
+            T::Ios => (S::Limited, "ExternalAccessory / CoreBluetooth"),
+            T::Windows => (S::Supported, "WinRT Bluetooth"),
+            T::MacOS => (S::Supported, "IOBluetooth"),
+            T::Linux => (S::Supported, "BlueZ / D-Bus"),
+            T::Web => (S::Limited, "Web Bluetooth"),
+        },
+        "bluetoothLE" => match target {
+            T::Android => (S::Supported, "BluetoothLeScanner / GATT"),
+            T::Ios | T::MacOS => (S::Supported, "CoreBluetooth"),
+            T::Windows => (S::Supported, "WinRT BluetoothLE"),
+            T::Linux => (S::Supported, "BlueZ GATT / D-Bus"),
+            T::Web => (S::Limited, "Web Bluetooth"),
+        },
+        "wifi" => match target {
+            T::Android | T::Ios | T::MacOS => (S::Limited, "Platform Wi-Fi Manager"),
+            T::Windows => (S::Supported, "Win32 WlanAPI"),
+            T::Linux => (S::Supported, "NetworkManager / D-Bus"),
+            T::Web => (S::Unavailable, "Unavailable"),
+        },
+        "nfc" => match target {
+            T::Android => (S::Supported, "Android NfcAdapter"),
+            T::Ios => (S::Limited, "CoreNFC"),
+            T::Windows => (S::Limited, "WinRT Proximity"),
+            T::Linux => (S::Limited, "neard / D-Bus"),
+            T::MacOS => (S::Unavailable, "Unavailable"),
+            T::Web => (S::Limited, "Web NFC"),
+        },
+        "usb" => match target {
+            T::Android => (S::Supported, "Android UsbManager"),
+            T::Ios => (S::Limited, "DriverKit / ExternalAccessory"),
+            T::Windows => (S::Supported, "WinUSB / SetupAPI"),
+            T::MacOS => (S::Supported, "IOKit USB"),
+            T::Linux => (S::Supported, "libusb / udev"),
+            T::Web => (S::Limited, "WebUSB"),
+        },
+        "geolocation" | "geofencing" | "compass" | "maps" => match target {
+            T::Android => (S::Supported, "Android LocationManager / Fused"),
+            T::Ios => (S::Supported, "CoreLocation"),
+            T::Windows => (S::Limited, "WinRT Geolocator"),
+            T::MacOS => (S::Limited, "CoreLocation"),
+            T::Linux => (S::Limited, "GeoClue2 / D-Bus"),
+            T::Web => (S::Limited, "Navigator Geolocation"),
+        },
+        "biometrics" | "fingerprint" => match target {
+            T::Android => (S::Supported, "AndroidX BiometricPrompt"),
+            T::Ios | T::MacOS => (S::Supported, "LocalAuthentication"),
+            T::Windows => (S::Supported, "Windows Hello (WinRT)"),
+            T::Linux => (S::Limited, "fprintd / D-Bus"),
+            T::Web => (S::Limited, "WebAuthn"),
+        },
+        "secureStorage" | "keychain" | "keystore" => match target {
+            T::Android => (
+                S::Supported,
+                "Android Keystore / EncryptedSharedPreferences",
+            ),
+            T::Ios | T::MacOS => (S::Supported, "Apple Keychain"),
+            T::Windows => (S::Supported, "Windows DPAPI / PasswordVault"),
+            T::Linux => (S::Supported, "Secret Service / D-Bus"),
+            T::Web => (S::Unavailable, "Unavailable (Web lacks hardware keystore)"),
+        },
+        "faceID" | "touchID" | "applePay" | "carPlay" => match target {
+            T::Ios => (S::Supported, "Apple Frameworks"),
+            T::MacOS if matches!(module, "touchID" | "applePay") => {
+                (S::Limited, "LocalAuthentication / PassKit")
+            }
+            _ => (S::Unavailable, "Unavailable"),
+        },
+        "googlePay" | "androidAuto" | "foregroundService" | "wifiDirect" | "hotspot" | "nearby" => {
+            match target {
+                T::Android => (S::Supported, "Android SDK"),
+                _ => (S::Unavailable, "Unavailable"),
+            }
+        }
+        "flashlight" => match target {
+            T::Android => (S::Supported, "CameraManager Torch"),
+            T::Ios => (S::Supported, "AVCaptureDevice Torch"),
+            T::Windows | T::Linux => (S::Limited, "Hardware LampDevice / sysfs"),
+            T::MacOS | T::Web => (S::Unavailable, "Unavailable"),
+        },
+        "haptics" | "vibration" => match target {
+            T::Android => (S::Supported, "Vibrator / VibrationEffect"),
+            T::Ios => (S::Supported, "CoreHaptics / UIKit"),
+            T::Windows | T::MacOS | T::Linux => (S::Unavailable, "No hardware haptic actuator API"),
+            T::Web => (S::Limited, "Navigator Vibrate"),
+        },
+        "accelerometer" | "gyroscope" | "magnetometer" | "barometer" | "proximity"
+        | "ambientLight" | "motion" | "pedometer" | "orientation" => match target {
+            T::Android => (S::Supported, "Android SensorManager"),
+            T::Ios => (S::Supported, "CoreMotion"),
+            T::Windows => (S::Limited, "WinRT Sensors"),
+            T::MacOS => (S::Limited, "IOKit / CoreMotion"),
+            T::Linux => (S::Limited, "IIO / iio-sensor-proxy"),
+            T::Web => (S::Limited, "DeviceMotion / Orientation"),
+        },
+        "cpu" | "memory" | "gpu" | "display" | "battery" | "backgroundTask" | "screenRecorder"
+        | "screenshot" | "multiWindow" | "externalDisplay" => match target {
+            T::Windows => (S::Supported, "Win32 / WinRT / DXGI"),
+            T::MacOS => (S::Supported, "AppKit / IOKit / CoreGraphics"),
+            T::Linux => (S::Supported, "X11 / Wayland / sysfs / D-Bus"),
+            T::Android | T::Ios => (S::Limited, "Platform Sandbox API"),
+            T::Web => (S::Limited, "Browser API"),
+        },
+        "systemTray" | "mouse" => match target {
+            T::Windows => (S::Supported, "Win32 Shell_NotifyIcon"),
+            T::MacOS => (S::Supported, "AppKit NSStatusBar"),
+            T::Linux => (S::Supported, "StatusNotifierItem / D-Bus"),
+            T::Android | T::Ios | T::Web => (S::Unavailable, "Unavailable"),
+        },
+        "filesystem" | "localStorage" | "preferences" | "notifications" | "localNotifications"
+        | "clipboard" | "printer" | "filePicker" | "dragAndDrop" | "keyboard" | "gamepad"
+        | "device" | "deviceInfo" | "cache" | "crypto" | "permissions" | "app" | "appLifecycle"
+        | "dialog" | "toast" | "network" | "systemTheme" | "deepLinks" | "fileDownloader"
+        | "fileUploader" | "fullscreen" | "window" | "fetch" => match target {
+            T::Android => (S::Supported, "Android HttpURLConnection / SDK"),
+            T::Ios => (S::Supported, "Apple URLSession / Foundation"),
+            T::Windows => (S::Supported, "Win32 / HTTP TCP Client"),
+            T::MacOS => (S::Supported, "AppKit / Foundation"),
+            T::Linux => (S::Supported, "D-Bus / GTK / XDG"),
+            T::Web => (S::Limited, "Browser Web APIs"),
+        },
+        "photoLibrary" | "mediaSession" | "screenCapture" | "contacts" | "phone" | "sms"
+        | "email" | "pushNotifications" | "badge" | "share" | "statusBar" | "navigationBar"
+        | "splashScreen" | "screenOrientation" | "brightness" | "safeArea" | "appReview"
+        | "appUpdate" | "backgroundFetch" | "backgroundLocation" | "speechRecognition"
+        | "textToSpeech" | "accessibility" | "inAppPurchase" | "calendar" | "reminders"
+        | "alarms" | "widgets" | "shortcuts" | "thermalState" | "database" | "barcodeScanner"
+        | "qrScanner" => match target {
+            T::Android | T::Ios => (S::Supported, "Mobile Platform SDK"),
+            T::Windows | T::MacOS | T::Linux => (S::Limited, "Desktop Adapter"),
+            T::Web => (S::Limited, "Browser API"),
+        },
+        "ethernet" | "fileAssociation" => match target {
+            T::Windows | T::MacOS | T::Linux => (S::Supported, "Desktop OS Adapter"),
+            _ => (S::Unavailable, "Unavailable"),
+        },
+        _ => (S::Unavailable, "Unavailable"),
+    };
+
+    let supported = support != S::Unavailable;
+    let implemented = supported && is_module_implemented(target, module);
+    let hardware_available = supported;
+    let available = supported && implemented && hardware_available;
+    let permission_status = if available {
+        PermissionState::Prompt
+    } else {
+        PermissionState::Unavailable
+    };
+    let limitations: &'static [&'static str] = if !supported {
+        &["Not supported on this operating system target"]
+    } else if !implemented {
+        &["Native PingNative binding is not yet implemented on this target"]
+    } else if support == S::Limited {
+        &["Hardware or platform permissions may restrict execution"]
+    } else {
+        &[]
+    };
+
+    NativeCapabilities {
+        module: "",
+        method: None,
+        platform,
+        supported,
+        implemented,
+        hardware_available,
+        available,
+        support,
+        permission_status,
+        backend_api,
+        limitations,
+    }
+}
+
+/// Returns capability metadata scoped to a specific `module.method`.
+pub fn get_method_capabilities(
+    target: CompileTarget,
+    module: &str,
+    method: &str,
+) -> NativeCapabilities {
+    let mut caps = get_module_capabilities(target, module);
+    caps.method = Some(method.to_string());
+    caps.implemented = caps.supported && is_method_implemented(target, module, method);
+    caps.available = caps.supported && caps.implemented && caps.hardware_available;
+    if !caps.implemented && caps.supported {
+        caps.limitations = &["This specific native method is not yet implemented on this target"];
+    }
+    caps
+}
+
+/// Returns `true` only when `module` is both supported on `target` AND has a real implementation.
+pub fn is_module_available(target: CompileTarget, module: &str) -> bool {
+    get_module_capabilities(target, module).available
+}
+
+/// Returns `true` when `module` can never run on `target` (unsupported OS or unimplemented binding)
+/// so dead UI branches can be eliminated cleanly at compile time.
+pub fn is_compile_time_unavailable(target: CompileTarget, module: &str) -> bool {
+    let caps = get_module_capabilities(target, module);
+    !caps.supported || !caps.implemented
+}
+
+/// Executes an HTTP request specified as `"url"` or `"METHOD|url|body"` using std TCP HTTP/1.1.
+pub fn http_fetch_arg(arg: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let parts: Vec<&str> = arg.splitn(3, '|').collect();
+    let (method, url, req_body) = match parts.len() {
+        3 => (
+            parts[0].trim().to_ascii_uppercase(),
+            parts[1].trim(),
+            parts[2],
+        ),
+        2 => ("POST".to_string(), parts[0].trim(), parts[1]),
+        _ => ("GET".to_string(), arg.trim(), ""),
+    };
+
+    let Some(rest) = url.strip_prefix("http://") else {
+        if url.starts_with("https://") {
+            return Err("UNSUPPORTED: HTTPS fetch on Windows desktop requires native TLS client; use HTTP or mobile Android/iOS host".into());
+        }
+        return Err(format!("INVALID_ARGUMENT: Invalid HTTP URL `{url}`"));
+    };
+    let (host_port, path) = match rest.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}")),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>()
+                .map_err(|_| "INVALID_ARGUMENT: Invalid port".to_string())?,
+        ),
+        None => (host_port, 80u16),
+    };
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("HARDWARE_ERROR: DNS lookup failed for {host}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("HARDWARE_ERROR: No address found for {host}"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("TIMEOUT: Connect to {host_port} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let content_len = req_body.len();
+    let req = if content_len > 0 {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {content_len}\r\n\r\n{req_body}"
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+    };
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("HARDWARE_ERROR: Write failed: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("HARDWARE_ERROR: Read failed: {e}"))?;
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .or_else(|| raw.split_once("\n\n"))
+        .ok_or_else(|| "HARDWARE_ERROR: Malformed HTTP response".to_string())?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(500);
+    if status >= 400 {
+        return Err(format!("HTTP {status}: {}", body.trim()));
+    }
+    Ok(body.to_string())
+}
+
+/// Minimal dependency-free JSON field lookup for flat JSON objects (`"key":"val"` or numbers/bools).
+pub fn json_extract_field(json: &str, key: &str) -> String {
+    let needle = format!("\"{key}\"");
+    let Some(idx) = json.find(&needle) else {
+        return String::new();
+    };
+    let rest = &json[idx + needle.len()..];
+    let Some(colon) = rest.find(':') else {
+        return String::new();
+    };
+    let val = rest[colon + 1..].trim_start();
+    if let Some(after_q) = val.strip_prefix('"') {
+        let mut out = String::new();
+        let mut esc = false;
+        for ch in after_q.chars() {
+            if esc {
+                out.push(ch);
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        val.split([',', '}', ']'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32 {
+    use std::ptr::{copy_nonoverlapping, null_mut};
+
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd: *mut core::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut core::ffi::c_void;
+        fn SetClipboardData(format: u32, hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            utype: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut core::ffi::c_void;
+        fn GlobalLock(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn GlobalUnlock(hmem: *mut core::ffi::c_void) -> i32;
+        fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+    }
+
+    pub fn alert(title: &str, message: &str) {
+        let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let m: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = MessageBoxW(null_mut(), m.as_ptr(), t.as_ptr(), 0);
+        }
+    }
+
+    pub fn battery_status() -> Option<(f64, bool)> {
+        let mut st = SystemPowerStatus {
+            ac_line_status: 0,
+            battery_flag: 0,
+            battery_life_percent: 255,
+            system_status_flag: 0,
+            battery_life_time: 0,
+            battery_full_life_time: 0,
+        };
+        let ok = unsafe { GetSystemPowerStatus(&mut st) };
+        if ok == 0 {
+            return None;
+        }
+        let pct = if st.battery_life_percent <= 100 {
+            (st.battery_life_percent as f64) / 100.0
+        } else {
+            1.0
+        };
+        let charging = st.ac_line_status == 1;
+        Some((pct, charging))
+    }
+
+    pub fn clipboard_write(text: &str) -> bool {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        unsafe {
+            if OpenClipboard(null_mut()) == 0 {
+                return false;
+            }
+            let _ = EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return false;
+            }
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_UNICODETEXT, hmem);
+            }
+            let _ = CloseClipboard();
+            true
+        }
+    }
+
+    pub fn clipboard_read() -> Option<String> {
+        unsafe {
+            if OpenClipboard(null_mut()) == 0 {
+                return None;
+            }
+            let hmem = GetClipboardData(CF_UNICODETEXT);
+            if hmem.is_null() {
+                let _ = CloseClipboard();
+                return None;
+            }
+            let ptr = GlobalLock(hmem) as *const u16;
+            let result = if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 65_536 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let _ = GlobalUnlock(hmem);
+                Some(String::from_utf16_lossy(slice))
+            } else {
+                None
+            };
+            let _ = CloseClipboard();
+            result
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn honest_capability_flags_separate_support_from_implementation() {
+        // Camera intent on Android does not yet capture back to AOT state, so implemented=false.
+        let android_cam = get_module_capabilities(CompileTarget::Android, "camera");
+        assert!(android_cam.supported);
+        assert!(!android_cam.implemented);
+        assert!(!android_cam.available);
+
+        // Haptics on Android IS implemented.
+        let android_haptics = get_module_capabilities(CompileTarget::Android, "haptics");
+        assert!(android_haptics.supported);
+        assert!(android_haptics.implemented);
+        assert!(android_haptics.available);
+
+        // Web secureStorage is not Keychain/Keystore encrypted.
+        let web_sec = get_module_capabilities(CompileTarget::Web, "secureStorage");
+        assert!(!web_sec.supported);
+        assert!(!web_sec.available);
+
+        // macOS and Linux have no native runtime host yet.
+        assert!(!is_module_available(CompileTarget::MacOS, "clipboard"));
+        assert!(!is_module_available(CompileTarget::Linux, "clipboard"));
+    }
+
+    #[test]
+    fn async_request_queue_resolves_and_cancels_cleanly() {
+        let os = OsInfo::for_current_process();
+        let mut rt = NativeRuntime::default();
+        let req1 = rt.enqueue("clipboard", "read", "", Some(0));
+        assert_eq!(rt.in_flight_count(), 1);
+        let calls = rt.drain_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].request_id, req1);
+
+        let resolved = rt.resolve_async(req1, true, StateValue::Text("hello".into()), None);
+        assert_eq!(resolved, Some((Some(0), StateValue::Text("hello".into()))));
+        assert_eq!(rt.in_flight_count(), 0);
+        assert_eq!(rt.clipboard_text, "hello");
+
+        let req2 = rt.enqueue("dialog", "prompt", "Enter:", Some(1));
+        assert!(rt.cancel_async(req2));
+        assert_eq!(rt.in_flight_count(), 0);
+        let _ = os;
+    }
+
+    #[test]
+    fn windows_haptics_toast_and_method_capabilities_are_honest() {
+        // Windows MessageBeep is audio feedback, not haptics; toast sets last_status only.
+        assert!(!is_module_available(CompileTarget::Windows, "haptics"));
+        assert!(!is_module_available(CompileTarget::Windows, "toast"));
+        assert!(!is_module_available(CompileTarget::Windows, "network"));
+
+        // Method-level capability distinguishes dialog.alert from unimplemented dialog.confirm.
+        assert!(get_method_capabilities(CompileTarget::Windows, "dialog", "alert").available);
+        assert!(!get_method_capabilities(CompileTarget::Windows, "dialog", "confirm").available);
+        assert!(!get_method_capabilities(CompileTarget::Android, "camera", "capture").available);
+        assert!(get_method_capabilities(CompileTarget::Ios, "network", "getStatus").available);
+    }
+
+    #[test]
+    fn filesystem_uses_real_sandboxed_files_not_kv_stor() {
+        let tmp = std::env::temp_dir().join(format!("pingnative_fs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut rt = NativeRuntime::default();
+        let os = OsInfo::for_current_process();
+        // Fails honestly when files_root is uninitialized:
+        assert_eq!(
+            rt.call_module(&os, "filesystem", "writeFile", "a.txt|hi"),
+            StateValue::Bool(false)
+        );
+
+        rt.files_root = Some(tmp.clone());
+        assert_eq!(
+            rt.call_module(&os, "filesystem", "writeFile", "notes/hello.txt|world"),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "filesystem", "exists", "notes/hello.txt"),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "filesystem", "readFile", "notes/hello.txt"),
+            StateValue::Text("world".into())
+        );
+        assert_eq!(
+            rt.call_module(&os, "filesystem", "listDir", "notes"),
+            StateValue::Text("hello.txt".into())
+        );
+        // Reject directory traversal:
+        assert_eq!(
+            rt.call_module(&os, "filesystem", "writeFile", "../escape.txt|bad"),
+            StateValue::Bool(false)
+        );
+        assert_eq!(
+            rt.call_module(&os, "filesystem", "deleteFile", "notes/hello.txt"),
+            StateValue::Bool(true)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn http_fetch_extracts_json_and_reports_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2).flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let text = String::from_utf8_lossy(&buf);
+                let resp = if text.contains("/err") {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"name\":\"Acme\",\"count\":42}"
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let ok_body = http_fetch_arg(&format!("http://127.0.0.1:{port}/ok")).expect("200 OK");
+        assert_eq!(json_extract_field(&ok_body, "name"), "Acme");
+        assert_eq!(json_extract_field(&ok_body, "count"), "42");
+
+        let err = http_fetch_arg(&format!("http://127.0.0.1:{port}/err")).expect_err("500 error");
+        assert!(err.contains("HTTP 500"));
+    }
+}

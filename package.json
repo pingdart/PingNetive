@@ -1,0 +1,21 @@
+{
+  "name": "pingnative-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "PingNative Framework — Next.js DX + Flutter-style native GPU rendering + TypeScript AOT compilation",
+  "workspaces": [
+    "packages/*",
+    "examples/*"
+  ],
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "build:rust": "cargo build --workspace",
+    "test:rust": "cargo test --workspace",
+    "build:ts": "npm run build --workspaces --if-present",
+    "dev:example:web": "npm --workspace=my-app run dev",
+    "dev:example:desktop": "cargo run -p pingnative-cli -- dev desktop --app examples/my-app"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2"
+  }
+}

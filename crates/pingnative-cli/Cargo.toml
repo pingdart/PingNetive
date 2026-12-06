@@ -1,0 +1,15 @@
+[package]
+name = "pingnative-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pingnative"
+path = "src/main.rs"
+
+[dependencies]
+pingnative-compiler = { path = "../pingnative-compiler" }
+pingnative-renderer = { path = "../pingnative-renderer" }
+pingnative-router = { path = "../pingnative-router" }
+pingnative-runtime = { path = "../pingnative-runtime" }

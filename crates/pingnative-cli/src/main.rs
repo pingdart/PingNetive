@@ -1,0 +1,1729 @@
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+mod android_dev_server;
+mod config;
+mod desktop_shell;
+mod font_sync;
+mod icon_gen;
+mod term_log;
+
+use android_dev_server::{start_android_live_server, ANDROID_DEV_PORT};
+use config::{load_app_config, AppConfig};
+use desktop_shell::DesktopShellApp;
+use font_sync::{sync_android_fonts, sync_desktop_fonts, sync_ios_fonts};
+use icon_gen::{sync_android_icons, sync_ios_icons};
+use pingnative_compiler::{
+    compile_tsx_file_for_target, emit_full_app_crate, extract_safe_area_from_tsx, AppRouteCodegen,
+};
+use pingnative_router::scan_app_dir;
+use pingnative_runtime::CompileTarget;
+
+fn main() -> ExitCode {
+    term_log::init_console_colors();
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            term_log::log_error(&format!("pingnative error: {err}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Vec<String>) -> Result<(), String> {
+    let cmd = args[0].as_str();
+    let app_dir = find_flag(&args, "--app")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let out_dir = find_flag(&args, "--out")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_dir.join(".pingnative").join("aot"));
+
+    let device_flag = find_flag(&args, "--device")?.or(find_flag(&args, "-d")?);
+
+    match cmd {
+        "devices" => {
+            list_devices();
+            Ok(())
+        }
+        "routes" => {
+            let manifest = scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
+            println!("PingNative Routes ({}):", app_dir.display());
+            for entry in manifest.routes {
+                println!(
+                    "  {:<16} -> {} (layouts: {})",
+                    entry.route_path,
+                    entry.page_file.display(),
+                    entry.layout_files.len()
+                );
+            }
+            Ok(())
+        }
+        "compile" => {
+            let count = emit_app_from_dir(&app_dir, &out_dir, CompileTarget::current_host())?;
+            println!("Compiled {count} route(s) -> {}", out_dir.display());
+            Ok(())
+        }
+        "dev" => {
+            let target = args.get(1).map(String::as_str).unwrap_or("desktop");
+            match target {
+                "desktop" => {
+                    let cfg = load_app_config(&app_dir);
+                    term_log::set_terminal_title(&format!("{} • Desktop", cfg.app_name));
+                    if let Some(dir) = pingnative_runtime::default_app_storage_dir(&cfg.package_name) {
+                        env::set_var("PINGNATIVE_STORAGE_DIR", dir);
+                    }
+                    let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
+                    if let Some(fam) = loaded_fonts.family_name.as_deref() {
+                        println!(
+                            "Loaded custom native font `{fam}` ({} file(s))",
+                            loaded_fonts.files.len()
+                        );
+                    }
+                    let manifest = scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
+                    let shell = DesktopShellApp::from_app_dir(app_dir.clone(), &manifest)?;
+                    let title = format!("{} (Desktop)", cfg.app_name);
+                    #[cfg(target_os = "windows")]
+                    {
+                        println!(
+                            "Launching native Win32 preview ({} routes discovered)...",
+                            manifest.routes.len()
+                        );
+                        pingnative_renderer::win32_preview::run_window(&title, shell, 960, 680);
+                        Ok(())
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = (title, shell);
+                        Err("Desktop preview window is currently implemented on Windows".into())
+                    }
+                }
+                "android" => {
+                    let cfg = load_app_config(&app_dir);
+                    term_log::set_terminal_title(&format!("{} • Android", cfg.app_name));
+                    let apk = build_android_apk(&app_dir, &out_dir, &cfg)?;
+                    println!("Starting live UI server...");
+                    let _ = io::stdout().flush();
+                    let live_port = start_android_live_server(app_dir.clone())?;
+                    println!("Live UI server listening on 127.0.0.1:{live_port}");
+                    let _ = io::stdout().flush();
+                    install_and_launch_android_apk(
+                        &apk,
+                        device_flag.as_deref(),
+                        &cfg.app_name,
+                        &cfg.package_name,
+                        Some(live_port),
+                    )?;
+                    Ok(())
+                }
+                "ios" => {
+                    let cfg = load_app_config(&app_dir);
+                    term_log::set_terminal_title(&format!("{} • iOS", cfg.app_name));
+                    let _ = emit_app_from_dir(&app_dir, &out_dir, CompileTarget::Ios)?;
+                    sync_ios_config(&app_dir, &cfg)?;
+                    run_ios_dev_watcher(&app_dir, &out_dir)?;
+                    Ok(())
+                }
+                other => Err(format!(
+                    "Use `@pingnative/cli` for `{other}` or pass `desktop` / `android` / `ios` to the native Rust binary"
+                )),
+            }
+        }
+        "build" => {
+            let target = args.get(1).map(String::as_str).unwrap_or("desktop");
+            let cfg = load_app_config(&app_dir);
+            let target_label = match target {
+                "android" => "Android",
+                "ios" => "iOS",
+                "desktop" => "Desktop",
+                other => other,
+            };
+            term_log::set_terminal_title(&format!("{} • Build ({target_label})", cfg.app_name));
+            match target {
+                "android" => {
+                    let _ = build_android_apk(&app_dir, &out_dir, &cfg)?;
+                    Ok(())
+                }
+                "desktop" | "ios" => {
+                    let compile_target = if target == "ios" {
+                        CompileTarget::Ios
+                    } else {
+                        CompileTarget::current_host()
+                    };
+                    let _ = emit_app_from_dir(&app_dir, &out_dir, compile_target)?;
+
+                    if target == "ios" {
+                        sync_ios_config(&app_dir, &cfg)?;
+                    }
+
+                    let rust_target = if target == "ios" {
+                        Some("aarch64-apple-ios")
+                    } else {
+                        None
+                    };
+                    let mut cargo = Command::new("cargo");
+                    cargo.arg("build").arg("--release").current_dir(&out_dir);
+                    if let Some(triple) = rust_target {
+                        cargo.arg("--target").arg(triple);
+                    }
+                    println!(
+                        "Building native crate `{}` for `{target}`...",
+                        out_dir.display()
+                    );
+                    let status = cargo.status().map_err(|e| e.to_string())?;
+                    if !status.success() {
+                        return Err(format!(
+                            "cargo build exited with status {status} (ensure target toolchain is installed for `{target}`)"
+                        ));
+                    }
+                    Ok(())
+                }
+                other => Err(format!("Unknown native build target `{other}`")),
+            }
+        }
+        other => Err(format!("Unknown command `{other}`")),
+    }
+}
+
+fn build_android_apk(
+    app_dir: &Path,
+    out_dir: &Path,
+    cfg: &AppConfig,
+) -> Result<Option<PathBuf>, String> {
+    let _ = emit_app_from_dir(app_dir, out_dir, CompileTarget::Android)?;
+
+    let android_out = app_dir.join(".pingnative").join("android");
+    let template_dir = resolve_workspace_root()
+        .join("packages")
+        .join("android")
+        .join("template");
+    if template_dir.is_dir() {
+        copy_dir_recursive(&template_dir, &android_out).map_err(|e| e.to_string())?;
+        println!("Synced Android host project -> {}", android_out.display());
+    }
+    apply_android_config(app_dir, &android_out, cfg)?;
+
+    let mut cargo = Command::new("cargo");
+    cargo
+        .arg("build")
+        .arg("--release")
+        .arg("--target")
+        .arg("aarch64-linux-android")
+        .current_dir(out_dir);
+    if let Some(clang_linker) = find_android_ndk_clang() {
+        println!("Using Android NDK linker: {}", clang_linker.display());
+        cargo.env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &clang_linker);
+        cargo.env("CC_aarch64_linux_android", &clang_linker);
+    } else {
+        term_log::log_warn(
+            "Warning: Android NDK not detected (set ANDROID_NDK_HOME or install NDK via Android Studio).",
+        );
+    }
+    cargo.env(
+        "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
+        "-C link-arg=-Wl,-soname,libpingnative_app_aot.so",
+    );
+    println!(
+        "Building native crate `{}` for `android`...",
+        out_dir.display()
+    );
+    let status = cargo.status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "cargo build exited with status {status} (ensure `rustup target add aarch64-linux-android` and NDK are installed)"
+        ));
+    }
+
+    let so_src = out_dir
+        .join("target")
+        .join("aarch64-linux-android")
+        .join("release")
+        .join("libpingnative_app_aot.so");
+    let jni_dir = android_out
+        .join("app")
+        .join("src")
+        .join("main")
+        .join("jniLibs")
+        .join("arm64-v8a");
+    fs::create_dir_all(&jni_dir).map_err(|e| e.to_string())?;
+    let so_dst = jni_dir.join("libpingnative_app_aot.so");
+    fs::copy(&so_src, &so_dst).map_err(|e| e.to_string())?;
+    println!("Copied native library -> {}", so_dst.display());
+
+    if let Some(sdk_dir) = find_android_sdk() {
+        let escaped = sdk_dir
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace(':', "\\:");
+        let _ = fs::write(
+            android_out.join("local.properties"),
+            format!("sdk.dir={escaped}\n"),
+        );
+    }
+
+    if let Some(gradle_bin) = find_gradle_bin(&android_out) {
+        println!("Running Gradle via {}...", gradle_bin.display());
+        let _ = io::stdout().flush();
+        let mut cmd = Command::new(&gradle_bin);
+        cmd.args(["assembleDebug", "--console=plain"])
+            .stdin(Stdio::null())
+            .current_dir(&android_out);
+        if env::var_os("JAVA_HOME").is_none() {
+            if let Some(java_home) = find_java_home() {
+                println!("Using Android Studio JBR: {}", java_home.display());
+                cmd.env("JAVA_HOME", java_home);
+            }
+        }
+        if env::var_os("ANDROID_HOME").is_none() {
+            if let Some(sdk_dir) = find_android_sdk() {
+                cmd.env("ANDROID_HOME", sdk_dir);
+            }
+        }
+        let g_status = cmd.status().map_err(|e| e.to_string())?;
+        if !g_status.success() {
+            return Err(format!(
+                "gradle assembleDebug exited with status {g_status}"
+            ));
+        }
+        let apk = android_out
+            .join("app")
+            .join("build")
+            .join("outputs")
+            .join("apk")
+            .join("debug")
+            .join("app-debug.apk");
+        println!("Built Android APK -> {}", apk.display());
+        Ok(Some(apk))
+    } else {
+        println!(
+            "Android Gradle project is ready at `{}`.\nGradle CLI was not found on PATH or in `~/.gradle/wrapper/dists`.\nOpen `{}` in Android Studio (Build -> Build APK(s)) and click Run.",
+            android_out.display(),
+            android_out.display()
+        );
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AndroidDeviceInfo {
+    serial: String,
+    state: String,
+    model: String,
+    android_version: String,
+    abi: String,
+}
+
+fn adb_command(adb: &Path, adb_port: Option<u16>) -> Command {
+    let mut cmd = Command::new(adb);
+    if let Some(p) = adb_port {
+        cmd.arg("-P").arg(p.to_string());
+    }
+    cmd
+}
+
+struct AdbDaemonGuard(Option<std::process::Child>);
+
+impl Drop for AdbDaemonGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn run_cmd_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn run_cmd_output_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn adb_daemon_responds(adb: &Path, port: Option<u16>) -> bool {
+    let mut cmd = adb_command(adb, port);
+    cmd.arg("devices");
+    run_cmd_output_with_timeout(cmd, Duration::from_secs(3))
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn pick_free_port() -> Option<u16> {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+}
+
+fn ensure_adb_port(adb: &Path) -> Result<(Option<u16>, AdbDaemonGuard), String> {
+    let env_port = env::var("ANDROID_ADB_SERVER_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok());
+    if let Some(p) = env_port {
+        if let Ok(addr) = format!("127.0.0.1:{p}").parse() {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+                && adb_daemon_responds(adb, Some(p))
+            {
+                return Ok((Some(p), AdbDaemonGuard(None)));
+            }
+        }
+    }
+
+    if let Ok(addr_5037) = "127.0.0.1:5037".parse() {
+        if std::net::TcpStream::connect_timeout(&addr_5037, Duration::from_millis(300)).is_ok()
+            && adb_daemon_responds(adb, None)
+        {
+            return Ok((None, AdbDaemonGuard(None)));
+        }
+    }
+
+    let ok_5037 = run_cmd_with_timeout(
+        {
+            let mut c = adb_command(adb, None);
+            c.arg("start-server");
+            c
+        },
+        Duration::from_secs(7),
+    )
+    .map(|s| s.success())
+    .unwrap_or(false);
+    if ok_5037 && adb_daemon_responds(adb, None) {
+        return Ok((None, AdbDaemonGuard(None)));
+    }
+
+    // Port 5037 may be blocked by Hyper-V/WinNAT or a wedged adb daemon; try clean fallback ports.
+    for port in [5038u16, 5039u16].into_iter().chain(pick_free_port()) {
+        if let Ok(addr) = format!("127.0.0.1:{port}").parse() {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
+                && adb_daemon_responds(adb, Some(port))
+            {
+                return Ok((Some(port), AdbDaemonGuard(None)));
+            }
+        }
+
+        term_log::log_warn(&format!(
+            "Default ADB daemon (tcp:5037) unavailable via `{}`; trying ADB port {port}...",
+            adb.display()
+        ));
+        let _ = io::stderr().flush();
+        let ok_port = run_cmd_with_timeout(
+            {
+                let mut c = adb_command(adb, Some(port));
+                c.arg("start-server");
+                c
+            },
+            Duration::from_secs(6),
+        )
+        .map(|s| s.success())
+        .unwrap_or(false);
+        if ok_port && adb_daemon_responds(adb, Some(port)) {
+            return Ok((Some(port), AdbDaemonGuard(None)));
+        }
+
+        eprintln!("Trying direct `adb -P {port} nodaemon server`...");
+        let _ = io::stderr().flush();
+        if let Ok(child) = adb_command(adb, Some(port))
+            .args(["nodaemon", "server"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let mut guard = AdbDaemonGuard(Some(child));
+            for _ in 0..15 {
+                thread::sleep(Duration::from_millis(200));
+                if let Ok(addr) = format!("127.0.0.1:{port}").parse() {
+                    if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200))
+                        .is_ok()
+                        && adb_daemon_responds(adb, Some(port))
+                    {
+                        return Ok((Some(port), guard));
+                    }
+                }
+                if let Some(ch) = guard.0.as_mut() {
+                    if ch.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "ADB daemon could not start via `{}`. Run `taskkill /F /IM adb.exe` and restart your Android emulator, then try again.",
+        adb.display()
+    ))
+}
+
+fn query_adb_devices(adb: &Path, adb_port: Option<u16>) -> Vec<AndroidDeviceInfo> {
+    let mut cmd = adb_command(adb, adb_port);
+    cmd.args(["devices", "-l"]);
+    let Some(out) = run_cmd_output_with_timeout(cmd, Duration::from_secs(5)) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut devices = Vec::new();
+    for line in text.lines().skip(1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(serial) = parts.next() else {
+            continue;
+        };
+        let Some(state) = parts.next() else {
+            continue;
+        };
+        let mut model = String::new();
+        for tok in parts {
+            if let Some(m) = tok.strip_prefix("model:") {
+                model = m.replace('_', " ");
+            }
+        }
+        let (android_version, abi) = if state == "device" {
+            let ver = adb_prop(adb, adb_port, serial, "ro.build.version.release");
+            let abi = adb_prop(adb, adb_port, serial, "ro.product.cpu.abi");
+            if model.is_empty() {
+                model = adb_prop(adb, adb_port, serial, "ro.product.model");
+            }
+            (ver, abi)
+        } else {
+            (String::new(), String::new())
+        };
+        devices.push(AndroidDeviceInfo {
+            serial: serial.to_string(),
+            state: state.to_string(),
+            model: if model.is_empty() {
+                "Android Device".to_string()
+            } else {
+                model
+            },
+            android_version,
+            abi,
+        });
+    }
+    devices
+}
+
+fn adb_prop(adb: &Path, adb_port: Option<u16>, serial: &str, prop: &str) -> String {
+    adb_command(adb, adb_port)
+        .args(["-s", serial, "shell", "getprop", prop])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn list_avds() -> Vec<String> {
+    let Some(sdk) = find_android_sdk() else {
+        return Vec::new();
+    };
+    let emu = sdk.join("emulator").join(if cfg!(target_os = "windows") {
+        "emulator.exe"
+    } else {
+        "emulator"
+    });
+    if !emu.is_file() {
+        return Vec::new();
+    }
+    Command::new(emu)
+        .arg("-list-avds")
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn list_devices() {
+    let android_devices = find_adb_bin()
+        .map(|adb| query_adb_devices(&adb, None))
+        .unwrap_or_default();
+    let avds = list_avds();
+
+    let total = 2 + android_devices.len();
+    println!("Found {total} connected devices:");
+    println!(
+        "  {:<28} • {:<18} • x86_64-pc-windows-msvc • Win32 PingEngine",
+        "Windows (desktop)", "desktop"
+    );
+    println!(
+        "  {:<28} • {:<18} • Next.js SSR • React DOM",
+        "Web Browser (web)", "web"
+    );
+    for dev in &android_devices {
+        if dev.state == "device" {
+            let os = if dev.android_version.is_empty() {
+                "Android".to_string()
+            } else {
+                format!("Android {}", dev.android_version)
+            };
+            let abi = if dev.abi.is_empty() {
+                "arm64-v8a".to_string()
+            } else {
+                dev.abi.clone()
+            };
+            println!(
+                "  {:<28} • {:<18} • {} • {}",
+                dev.model, dev.serial, os, abi
+            );
+        } else {
+            println!(
+                "  {:<28} • {:<18} • status: {}",
+                dev.model, dev.serial, dev.state
+            );
+        }
+    }
+
+    if !avds.is_empty() {
+        println!("\nAvailable Android Emulators (AVDs):");
+        for avd in avds {
+            println!("  {avd}");
+        }
+    }
+}
+
+fn install_and_launch_android_apk(
+    apk: &Option<PathBuf>,
+    requested_serial: Option<&str>,
+    app_name: &str,
+    package_name: &str,
+    live_dev_port: Option<u16>,
+) -> Result<(), String> {
+    let Some(apk_path) = apk else {
+        return Ok(());
+    };
+    let Some(adb) = find_adb_bin() else {
+        println!(
+            "APK ready at `{}` (adb not found to auto-install).",
+            apk_path.display()
+        );
+        return Ok(());
+    };
+
+    println!("Connecting to ADB ({})...", adb.display());
+    let _ = io::stdout().flush();
+    let (adb_port, _adb_guard) = ensure_adb_port(&adb)?;
+
+    println!(
+        "Checking connected Android devices via {}...",
+        adb.display()
+    );
+    let _ = io::stdout().flush();
+    let mut all_devices = query_adb_devices(&adb, adb_port);
+    if all_devices.is_empty() {
+        // Freshly started ADB daemons may take ~1-2s to finish enumerating USB/emulator ports.
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(300));
+            all_devices = query_adb_devices(&adb, adb_port);
+            if !all_devices.is_empty() {
+                break;
+            }
+        }
+    }
+    if all_devices.is_empty() {
+        // Probe active local Android Studio emulator ADB ports (emulator-5554 -> 5555, etc.).
+        let mut connected_any = false;
+        for emu_port in [5555u16, 5557, 5559, 5561] {
+            if let Ok(addr) = format!("127.0.0.1:{emu_port}").parse() {
+                if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
+                    let mut cmd = adb_command(&adb, adb_port);
+                    cmd.args(["connect", &format!("127.0.0.1:{emu_port}")]);
+                    let _ = run_cmd_output_with_timeout(cmd, Duration::from_secs(3));
+                    connected_any = true;
+                }
+            }
+        }
+        if connected_any {
+            for _ in 0..5 {
+                thread::sleep(Duration::from_millis(300));
+                all_devices = query_adb_devices(&adb, adb_port);
+                if !all_devices.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    if all_devices.iter().all(|d| d.state != "device")
+        && all_devices
+            .iter()
+            .any(|d| matches!(d.state.as_str(), "authorizing" | "connecting" | "offline"))
+    {
+        println!("Waiting for Android device/emulator authorization...");
+        let _ = io::stdout().flush();
+        let mut tried_reconnect = false;
+        for step in 0..50 {
+            if !tried_reconnect && step == 4 && all_devices.iter().any(|d| d.state == "offline") {
+                tried_reconnect = true;
+                let _ = adb_command(&adb, adb_port)
+                    .args(["reconnect", "offline"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            thread::sleep(Duration::from_millis(400));
+            all_devices = query_adb_devices(&adb, adb_port);
+            if all_devices.iter().any(|d| d.state == "device")
+                || all_devices.iter().all(|d| d.state == "unauthorized")
+            {
+                break;
+            }
+        }
+    }
+    let online: Vec<&AndroidDeviceInfo> =
+        all_devices.iter().filter(|d| d.state == "device").collect();
+
+    if online.is_empty() {
+        let details = if all_devices.is_empty() {
+            "No devices or emulators reported by adb (start an Android emulator or enable USB debugging).".to_string()
+        } else {
+            let list: Vec<String> = all_devices
+                .iter()
+                .map(|d| format!("{} ({})", d.serial, d.state))
+                .collect();
+            format!("Detected devices not ready: {}", list.join(", "))
+        };
+        return Err(format!(
+            "APK built at `{}`, but could not install: {details}",
+            apk_path.display()
+        ));
+    }
+
+    let selected = if let Some(req) = requested_serial {
+        online
+            .iter()
+            .copied()
+            .find(|d| d.serial == req)
+            .ok_or_else(|| format!("Requested device `{req}` not found among online devices"))?
+    } else if online.len() == 1 {
+        online[0]
+    } else {
+        prompt_device_choice(&online)?
+    };
+    let serial = selected.serial.clone();
+
+    println!(
+        "Target device: {} ({}) • Android {} • {}",
+        selected.model, serial, selected.android_version, selected.abi
+    );
+
+    // Stop any existing running instance cleanly before reinstalling the updated APK.
+    let _ = run_cmd_output_with_timeout(
+        {
+            let mut c = adb_command(&adb, adb_port);
+            c.args(["-s", &serial, "shell", "am", "force-stop", package_name]);
+            c
+        },
+        Duration::from_secs(3),
+    );
+
+    println!("Reinstalling APK via {}...", adb.display());
+    let _ = io::stdout().flush();
+    let install_out = adb_command(&adb, adb_port)
+        .args(["-s", &serial, "install", "-r", "-d", "-t"])
+        .arg(apk_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let install_stdout = String::from_utf8_lossy(&install_out.stdout);
+    let install_stderr = String::from_utf8_lossy(&install_out.stderr);
+    if !install_stdout.trim().is_empty() {
+        println!("{}", install_stdout.trim());
+    }
+    if !install_out.status.success() {
+        if install_stderr.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+            || install_stdout.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+        {
+            println!(
+                "Signature mismatch detected; uninstalling `{package_name}` and reinstalling..."
+            );
+            let _ = io::stdout().flush();
+            let _ = adb_command(&adb, adb_port)
+                .args(["-s", &serial, "uninstall", package_name])
+                .stdin(Stdio::null())
+                .status();
+            let retry_status = adb_command(&adb, adb_port)
+                .args(["-s", &serial, "install", "-r", "-d", "-t"])
+                .arg(apk_path)
+                .stdin(Stdio::null())
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !retry_status.success() {
+                return Err(format!("adb install exited with status {retry_status}"));
+            }
+        } else {
+            if !install_stderr.trim().is_empty() {
+                term_log::log_error(install_stderr.trim());
+            }
+            return Err(format!(
+                "adb install exited with status {}",
+                install_out.status
+            ));
+        }
+    }
+
+    if let Some(host_port) = live_dev_port {
+        let rev_status = adb_command(&adb, adb_port)
+            .args([
+                "-s",
+                &serial,
+                "reverse",
+                &format!("tcp:{ANDROID_DEV_PORT}"),
+                &format!("tcp:{host_port}"),
+            ])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if rev_status.success() {
+            term_log::log_success(&format!(
+                "Live UI Fast Refresh ready (device tcp:{ANDROID_DEV_PORT} -> host tcp:{host_port})"
+            ));
+        } else {
+            term_log::log_warn(&format!(
+                "Warning: `adb reverse` exited with {rev_status}; live UI updates unavailable."
+            ));
+        }
+    }
+
+    let _ = adb_command(&adb, adb_port)
+        .args(["-s", &serial, "logcat", "-c"])
+        .status();
+
+    println!("Launching PingNative on Android ({package_name})...");
+    let component = format!("{package_name}/dev.pingnative.MainActivity");
+    let launch_status = adb_command(&adb, adb_port)
+        .args([
+            "-s", &serial, "shell", "am", "start", "-S", "-n", &component,
+        ])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if !launch_status.success() {
+        return Err(format!("adb am start exited with status {launch_status}"));
+    }
+
+    println!(
+        "{}",
+        term_log::info_text(
+            "Watching `app/`, `components/`, and `pingnative.config.ts` for in-place UI updates + streaming logs (Ctrl+C to stop)..."
+        )
+    );
+    term_log::set_terminal_title(&format!("{app_name} • Android"));
+    stream_android_logcat(&adb, adb_port, &serial);
+    Ok(())
+}
+
+fn stream_android_logcat(adb: &Path, adb_port: Option<u16>, serial: &str) {
+    let mut cmd = adb_command(adb, adb_port);
+    cmd.args([
+        "-s",
+        serial,
+        "logcat",
+        "-v",
+        "time",
+        "PingNative:V",
+        "AndroidRuntime:E",
+        "System.err:W",
+        "*:S",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let Ok(mut child) = cmd.spawn() else {
+        term_log::log_warn("Warning: failed to start `adb logcat` stream.");
+        return;
+    };
+
+    let stderr_thread = child.stderr.take().map(|err_pipe| {
+        thread::spawn(move || {
+            let reader = BufReader::new(err_pipe);
+            for line in reader.lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    term_log::log_warn(&line);
+                }
+            }
+        })
+    });
+
+    if let Some(out_pipe) = child.stdout.take() {
+        let reader = BufReader::new(out_pipe);
+        for line in reader.lines().map_while(Result::ok) {
+            println!("{}", term_log::format_logcat_line(&line));
+        }
+    }
+
+    let _ = child.wait();
+    if let Some(handle) = stderr_thread {
+        let _ = handle.join();
+    }
+}
+
+fn run_ios_dev_watcher(app_dir: &Path, out_dir: &Path) -> Result<(), String> {
+    let try_ios_build_and_launch = |cfg: &AppConfig| {
+        #[cfg(target_os = "macos")]
+        {
+            let target_triple = if cfg!(target_arch = "aarch64") {
+                "aarch64-apple-ios-sim"
+            } else {
+                "x86_64-apple-ios"
+            };
+            let cargo_status = Command::new("cargo")
+                .args(["build", "--release", "--target", target_triple])
+                .current_dir(out_dir)
+                .status();
+            match cargo_status {
+                Ok(s) if s.success() => {
+                    term_log::log_success(&format!(
+                        "[PingNative] Built iOS static library for `{target_triple}`."
+                    ));
+                }
+                Ok(s) => {
+                    term_log::log_warn(&format!(
+                        "[PingNative] cargo iOS build exited with {s} (continuing watch)."
+                    ));
+                }
+                Err(e) => {
+                    term_log::log_error(&format!(
+                        "[PingNative] Failed to invoke cargo for iOS: {e}"
+                    ));
+                }
+            }
+            let _ = Command::new("xcrun")
+                .args(["simctl", "launch", "booted", &cfg.package_name])
+                .status();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cfg;
+        }
+    };
+
+    let initial_cfg = load_app_config(app_dir);
+    try_ios_build_and_launch(&initial_cfg);
+
+    if cfg!(target_os = "macos") {
+        println!("Watching `app/`, `components/`, and `pingnative.config.ts` for iOS live reload (Ctrl+C to stop)...");
+    } else {
+        println!(
+            "Note: iOS Simulator/Xcode compilation requires macOS. Watching `app/`, `components/`, and `pingnative.config.ts` to live-sync `.pingnative/app_crate` & `.pingnative/ios` (Ctrl+C to stop)..."
+        );
+    }
+
+    let mut last_stamp = latest_app_source_mtime(app_dir);
+    loop {
+        thread::sleep(Duration::from_millis(500));
+        let now_stamp = latest_app_source_mtime(app_dir);
+        if now_stamp <= last_stamp {
+            continue;
+        }
+        last_stamp = now_stamp;
+        println!("\n[PingNative] Detected file change — updating iOS AOT crate & config...");
+        let cfg = load_app_config(app_dir);
+        term_log::set_terminal_title(&format!("{} • iOS", cfg.app_name));
+        if let Err(err) = emit_app_from_dir(app_dir, out_dir, CompileTarget::Ios) {
+            term_log::log_error(&format!(
+                "[PingNative] iOS AOT compile error (waiting for next edit): {err}"
+            ));
+            continue;
+        }
+        if let Err(err) = sync_ios_config(app_dir, &cfg) {
+            term_log::log_error(&format!("[PingNative] iOS config sync error: {err}"));
+            continue;
+        }
+        try_ios_build_and_launch(&cfg);
+    }
+}
+
+fn latest_app_source_mtime(app_dir: &Path) -> SystemTime {
+    let mut latest = SystemTime::UNIX_EPOCH;
+    let mut stack = vec![
+        app_dir.join("app"),
+        app_dir.join("components"),
+        app_dir.join("pingnative.config.ts"),
+    ];
+    while let Some(path) = stack.pop() {
+        if let Ok(meta) = fs::metadata(&path) {
+            if let Ok(modified) = meta.modified() {
+                if modified > latest {
+                    latest = modified;
+                }
+            }
+            if meta.is_dir() {
+                if let Ok(entries) = fs::read_dir(&path) {
+                    for entry in entries.flatten() {
+                        stack.push(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    latest
+}
+
+fn apply_android_config(app_dir: &Path, android_out: &Path, cfg: &AppConfig) -> Result<(), String> {
+    let font_assets = sync_android_fonts(app_dir, android_out, cfg)?;
+    let kt_config = format!(
+        r#"package dev.pingnative
+
+object PingNativeAppConfig {{
+    const val APP_NAME: String = {:?}
+    const val PACKAGE_NAME: String = {:?}
+    const val SAFE_AREA_TOP: Boolean = {}
+    const val SAFE_AREA_BOTTOM: Boolean = {}
+    const val SAFE_AREA_BG_COLOR: String = {:?}
+    const val SAFE_AREA_BOTTOM_BG_COLOR: String = {:?}
+    const val SAFE_AREA_ICON_STYLE: String = {:?}
+    const val FONT_FAMILY: String = {:?}
+    const val FONT_REGULAR_ASSET: String = {:?}
+    const val FONT_BOLD_ASSET: String = {:?}
+}}
+"#,
+        cfg.app_name,
+        cfg.package_name,
+        cfg.safe_area_top,
+        cfg.safe_area_bottom,
+        cfg.safe_area_bg_color,
+        cfg.safe_area_bottom_bg_color,
+        cfg.safe_area_icon_style,
+        font_assets.family,
+        font_assets.regular_asset,
+        font_assets.bold_asset
+    );
+    let kt_path = android_out
+        .join("app")
+        .join("src")
+        .join("main")
+        .join("kotlin")
+        .join("dev")
+        .join("pingnative")
+        .join("PingNativeAppConfig.kt");
+    fs::write(kt_path, kt_config).map_err(|e| e.to_string())?;
+
+    let escaped_label = cfg
+        .app_name
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('"', "&quot;");
+    let mut android_perms = vec![
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.VIBRATE",
+    ];
+    for p in &cfg.native_permissions {
+        match p.as_str() {
+            "camera" => android_perms.push("android.permission.CAMERA"),
+            "microphone" => android_perms.push("android.permission.RECORD_AUDIO"),
+            "bluetooth" => {
+                android_perms.push("android.permission.BLUETOOTH");
+                android_perms.push("android.permission.BLUETOOTH_ADMIN");
+                android_perms.push("android.permission.BLUETOOTH_SCAN");
+                android_perms.push("android.permission.BLUETOOTH_CONNECT");
+            }
+            "location" => {
+                android_perms.push("android.permission.ACCESS_FINE_LOCATION");
+                android_perms.push("android.permission.ACCESS_COARSE_LOCATION");
+            }
+            "backgroundLocation" => {
+                android_perms.push("android.permission.ACCESS_FINE_LOCATION");
+                android_perms.push("android.permission.ACCESS_BACKGROUND_LOCATION");
+            }
+            "notifications" => android_perms.push("android.permission.POST_NOTIFICATIONS"),
+            "biometrics" => android_perms.push("android.permission.USE_BIOMETRIC"),
+            "nfc" => android_perms.push("android.permission.NFC"),
+            "contacts" => android_perms.push("android.permission.READ_CONTACTS"),
+            "calendar" => {
+                android_perms.push("android.permission.READ_CALENDAR");
+                android_perms.push("android.permission.WRITE_CALENDAR");
+            }
+            "photos" | "storage" => {
+                android_perms.push("android.permission.READ_MEDIA_IMAGES");
+                android_perms.push("android.permission.READ_MEDIA_VIDEO");
+            }
+            "phone" => android_perms.push("android.permission.CALL_PHONE"),
+            "sms" => android_perms.push("android.permission.SEND_SMS"),
+            _ => {}
+        }
+    }
+    android_perms.sort_unstable();
+    android_perms.dedup();
+    let perm_lines: String = android_perms
+        .iter()
+        .map(|perm| format!("    <uses-permission android:name=\"{perm}\" />\n"))
+        .collect();
+    let manifest_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+{perm_lines}
+    <application
+        android:allowBackup="true"
+        android:hardwareAccelerated="true"
+        android:usesCleartextTraffic="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="{escaped_label}"
+        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+        <activity
+            android:name="dev.pingnative.MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>
+"#
+    );
+    fs::write(
+        android_out
+            .join("app")
+            .join("src")
+            .join("main")
+            .join("AndroidManifest.xml"),
+        manifest_xml,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let root_gms = if cfg.firebase_enabled {
+        "\n    id(\"com.google.gms.google-services\") version \"4.4.2\" apply false"
+    } else {
+        ""
+    };
+    let root_gradle = format!(
+        r#"plugins {{
+    id("com.android.application") version "8.7.3" apply false
+    id("org.jetbrains.kotlin.android") version "2.0.21" apply false{root_gms}
+}}
+"#
+    );
+    fs::write(android_out.join("build.gradle.kts"), root_gradle).map_err(|e| e.to_string())?;
+
+    let app_gms_plugin = if cfg.firebase_enabled {
+        "\n    id(\"com.google.gms.google-services\")"
+    } else {
+        ""
+    };
+    let app_firebase_deps = if cfg.firebase_enabled {
+        "\n    implementation(platform(\"com.google.firebase:firebase-bom:33.7.0\"))\n    implementation(\"com.google.firebase:firebase-analytics\")"
+    } else {
+        ""
+    };
+    let app_gradle = format!(
+        r#"plugins {{
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android"){app_gms_plugin}
+}}
+
+android {{
+    namespace = "dev.pingnative"
+    compileSdk = {compile_sdk}
+
+    defaultConfig {{
+        applicationId = {pkg:?}
+        minSdk = {min_sdk}
+        targetSdk = {target_sdk}
+        versionCode = {ver_code}
+        versionName = {ver_name:?}
+
+        ndk {{
+            abiFilters += listOf("arm64-v8a")
+        }}
+    }}
+
+    buildTypes {{
+        release {{
+            isMinifyEnabled = false
+        }}
+    }}
+
+    compileOptions {{
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }}
+
+    kotlinOptions {{
+        jvmTarget = "17"
+    }}
+
+    externalNativeBuild {{
+        cmake {{
+            path = file("src/main/cpp/CMakeLists.txt")
+        }}
+    }}
+}}
+
+dependencies {{
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.appcompat:appcompat:1.7.0"){app_firebase_deps}
+}}
+"#,
+        compile_sdk = cfg.android_compile_sdk,
+        pkg = cfg.package_name,
+        min_sdk = cfg.android_min_sdk,
+        target_sdk = cfg.android_target_sdk,
+        ver_code = cfg.version_code,
+        ver_name = cfg.version,
+    );
+    fs::write(android_out.join("app").join("build.gradle.kts"), app_gradle)
+        .map_err(|e| e.to_string())?;
+
+    sync_android_icons(app_dir, android_out, cfg)?;
+
+    if !font_assets.regular_asset.is_empty() || !font_assets.bold_asset.is_empty() {
+        println!(
+            "Bundled Android fonts: family={:?}, regular={:?}, bold={:?}",
+            font_assets.family, font_assets.regular_asset, font_assets.bold_asset
+        );
+    }
+
+    if cfg.firebase_enabled {
+        let gs_src = app_dir.join(&cfg.google_services_json);
+        if !gs_src.is_file() {
+            return Err(format!(
+                "firebase.enabled is true in pingnative.config.ts, but `{}` was not found",
+                gs_src.display()
+            ));
+        }
+        let gs_dst = android_out.join("app").join("google-services.json");
+        fs::copy(&gs_src, &gs_dst).map_err(|e| e.to_string())?;
+        println!("Applied Firebase config -> {}", gs_dst.display());
+    }
+
+    println!(
+        "Applied config: appName={:?}, packageName={:?}, safeArea=(top:{}, bottom:{}), firebase={}",
+        cfg.app_name,
+        cfg.package_name,
+        cfg.safe_area_top,
+        cfg.safe_area_bottom,
+        cfg.firebase_enabled
+    );
+    Ok(())
+}
+
+fn sync_ios_config(app_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
+    let ios_out = app_dir.join(".pingnative").join("ios");
+    let template_dir = resolve_workspace_root()
+        .join("packages")
+        .join("ios")
+        .join("template");
+    if template_dir.is_dir() {
+        copy_dir_recursive(&template_dir, &ios_out).map_err(|e| e.to_string())?;
+    }
+    let ios_fonts = sync_ios_fonts(app_dir, &ios_out, cfg)?;
+    let font_list_literal = ios_fonts
+        .files
+        .iter()
+        .map(|f| format!("{f:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let swift_cfg = format!(
+        r#"public enum PingNativeAppConfig {{
+    public static let appName = {:?}
+    public static let bundleId = {:?}
+    public static let safeAreaTop = {}
+    public static let safeAreaBottom = {}
+    public static let safeAreaBackgroundColor = {:?}
+    public static let safeAreaBottomBackgroundColor = {:?}
+    public static let safeAreaIconStyle = {:?}
+    public static let customFontFiles: [String] = [{}]
+    public static let fontRegularName = {:?}
+    public static let fontBoldName = {:?}
+}}
+"#,
+        cfg.app_name,
+        cfg.bundle_id,
+        cfg.safe_area_top,
+        cfg.safe_area_bottom,
+        cfg.safe_area_bg_color,
+        cfg.safe_area_bottom_bg_color,
+        cfg.safe_area_icon_style,
+        font_list_literal,
+        ios_fonts.regular_name,
+        ios_fonts.bold_name
+    );
+    let swift_path = ios_out
+        .join("Sources")
+        .join("PingNativeKit")
+        .join("PingNativeAppConfig.swift");
+    if let Some(parent) = swift_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(swift_path, swift_cfg).map_err(|e| e.to_string())?;
+
+    sync_ios_icons(app_dir, &ios_out, cfg)?;
+
+    let mut plist_entries = String::new();
+    for p in &cfg.native_permissions {
+        let (key, desc) = match p.as_str() {
+            "camera" => ("NSCameraUsageDescription", "Allow camera access"),
+            "microphone" => ("NSMicrophoneUsageDescription", "Allow microphone access"),
+            "photos" => (
+                "NSPhotoLibraryUsageDescription",
+                "Allow photo library access",
+            ),
+            "bluetooth" => (
+                "NSBluetoothAlwaysUsageDescription",
+                "Allow Bluetooth device connections",
+            ),
+            "location" | "backgroundLocation" => (
+                "NSLocationWhenInUseUsageDescription",
+                "Allow location access",
+            ),
+            "biometrics" => ("NSFaceIDUsageDescription", "Allow Face ID authentication"),
+            "contacts" => ("NSContactsUsageDescription", "Allow contacts access"),
+            "calendar" => ("NSCalendarsUsageDescription", "Allow calendar access"),
+            "nfc" => ("NFCReaderUsageDescription", "Allow NFC scanning"),
+            _ => continue,
+        };
+        plist_entries.push_str(&format!(
+            "    <key>{key}</key>\n    <string>{desc}</string>\n"
+        ));
+    }
+    let escaped_ios_name = cfg
+        .app_name
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('"', "&quot;");
+    let escaped_ios_bundle = cfg
+        .bundle_id
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('"', "&quot;");
+    let escaped_ios_ver = cfg
+        .version
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('"', "&quot;");
+    let info_plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>{}</string>
+    <key>CFBundleIdentifier</key>
+    <string>{}</string>
+    <key>CFBundleShortVersionString</key>
+    <string>{}</string>
+{}
+</dict>
+</plist>
+"#,
+        escaped_ios_name, escaped_ios_bundle, escaped_ios_ver, plist_entries
+    );
+    fs::write(ios_out.join("Info.plist"), info_plist).map_err(|e| e.to_string())?;
+
+    if cfg.firebase_enabled {
+        let plist_src = app_dir.join(&cfg.google_service_info_plist);
+        if plist_src.is_file() {
+            let plist_dst = ios_out.join("GoogleService-Info.plist");
+            fs::copy(&plist_src, &plist_dst).map_err(|e| e.to_string())?;
+        }
+    }
+    println!("Synced iOS host project & config -> {}", ios_out.display());
+    Ok(())
+}
+
+fn prompt_device_choice<'a>(
+    online: &[&'a AndroidDeviceInfo],
+) -> Result<&'a AndroidDeviceInfo, String> {
+    println!("More than one Android device connected:");
+    for (idx, d) in online.iter().enumerate() {
+        println!(
+            "[{}]: {} ({}) • Android {} • {}",
+            idx + 1,
+            d.model,
+            d.serial,
+            d.android_version,
+            d.abi
+        );
+    }
+    loop {
+        print!("Please choose one (1-{}, or 'q' to quit): ", online.len());
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut input = String::new();
+        io::stdin()
+            .read_line(&mut input)
+            .map_err(|e| e.to_string())?;
+        let trimmed = input.trim();
+        if trimmed.eq_ignore_ascii_case("q") {
+            return Err("Cancelled by user".into());
+        }
+        if let Ok(choice) = trimmed.parse::<usize>() {
+            if (1..=online.len()).contains(&choice) {
+                return Ok(online[choice - 1]);
+            }
+        }
+        println!("Invalid choice `{trimmed}`.");
+    }
+}
+
+fn emit_app_from_dir(
+    app_dir: &Path,
+    out_dir: &Path,
+    target: CompileTarget,
+) -> Result<usize, String> {
+    let manifest = scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
+    if manifest.routes.is_empty() {
+        let hint = if app_dir == Path::new(".") && Path::new("examples/my-app/app").is_dir() {
+            "\nHint: run with `--app examples/my-app` from the monorepo root."
+        } else {
+            ""
+        };
+        return Err(format!(
+            "No `app/**/page.tsx` found under `{}`.{hint}",
+            app_dir.display()
+        ));
+    }
+
+    let mut routes = Vec::new();
+    for entry in &manifest.routes {
+        let src = fs::read_to_string(&entry.page_file).map_err(|e| e.to_string())?;
+        let aot_ir = compile_tsx_file_for_target(&entry.page_file, target).ok();
+        if let Err(err) = compile_tsx_file_for_target(&entry.page_file, target) {
+            term_log::log_warn(&format!(
+                "[PingNative] Warning compiling `{}`: {err}",
+                entry.page_file.display()
+            ));
+        }
+        let system_bar = aot_ir
+            .as_ref()
+            .and_then(|ir| ir.root.system_bar.clone())
+            .or_else(|| extract_safe_area_from_tsx(&src));
+        let label = match entry.route_path.as_str() {
+            "/" => "Home".to_string(),
+            other => {
+                let trimmed = other.trim_start_matches('/');
+                let mut chars = trimmed.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => "Page".to_string(),
+                }
+            }
+        };
+        routes.push(AppRouteCodegen {
+            route_path: entry.route_path.clone(),
+            label,
+            aot_ir,
+            system_bar,
+        });
+    }
+
+    routes.sort_by_key(|r| match r.route_path.as_str() {
+        "/" => 0,
+        "/dashboard" => 1,
+        "/login" => 2,
+        _ => 3,
+    });
+
+    let layout_file = app_dir.join("app").join("layout.tsx");
+    let body_classes = fs::read_to_string(layout_file)
+        .ok()
+        .and_then(|src| {
+            let body_idx = src.find("<body")?;
+            let rest = &src[body_idx..];
+            let tag_end = rest.find('>')?;
+            let opening = &rest[..tag_end];
+            let cls_idx = opening.find("className=\"")?;
+            let after = &opening[cls_idx + "className=\"".len()..];
+            let end_quote = after.find('"')?;
+            Some(after[..end_quote].to_string())
+        })
+        .unwrap_or_else(|| "bg-slate-100 text-slate-900".to_string());
+
+    let navbar_file = app_dir.join("components").join("Navbar.tsx");
+    let navbar_ir = if navbar_file.is_file() {
+        compile_tsx_file_for_target(&navbar_file, target).ok()
+    } else {
+        None
+    };
+
+    let crates_root = resolve_crates_root();
+    emit_full_app_crate(
+        &routes,
+        &body_classes,
+        navbar_ir.as_ref(),
+        out_dir,
+        &crates_root,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(routes.len())
+}
+
+fn find_adb_bin() -> Option<PathBuf> {
+    let bin = if cfg!(target_os = "windows") {
+        "adb.exe"
+    } else {
+        "adb"
+    };
+    let on_path_ok = Command::new(bin)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if on_path_ok {
+        return Some(PathBuf::from(bin));
+    }
+    find_android_sdk()
+        .map(|sdk| sdk.join("platform-tools").join(bin))
+        .filter(|p| p.is_file())
+}
+
+fn resolve_crates_root() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or(manifest_dir)
+}
+
+fn resolve_workspace_root() -> PathBuf {
+    let crates_root = resolve_crates_root();
+    crates_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or(crates_root)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else {
+            fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_android_ndk_clang() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for var in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"] {
+        if let Ok(val) = env::var(var) {
+            candidates.push(PathBuf::from(val));
+        }
+    }
+    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        let ndk_parent = PathBuf::from(local_app_data)
+            .join("Android")
+            .join("Sdk")
+            .join("ndk");
+        if let Ok(entries) = fs::read_dir(&ndk_parent) {
+            let mut versions: Vec<PathBuf> =
+                entries.filter_map(|e| e.ok().map(|v| v.path())).collect();
+            versions.sort();
+            versions.reverse();
+            candidates.extend(versions);
+        }
+    }
+
+    let host_tag = if cfg!(target_os = "windows") {
+        "windows-x86_64"
+    } else if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+    let clang_name = if cfg!(target_os = "windows") {
+        "aarch64-linux-android24-clang.cmd"
+    } else {
+        "aarch64-linux-android24-clang"
+    };
+
+    for ndk in candidates {
+        let bin = ndk
+            .join("toolchains")
+            .join("llvm")
+            .join("prebuilt")
+            .join(host_tag)
+            .join("bin")
+            .join(clang_name);
+        if bin.is_file() {
+            return Some(bin);
+        }
+    }
+    None
+}
+
+fn find_android_sdk() -> Option<PathBuf> {
+    for var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Ok(val) = env::var(var) {
+            let p = PathBuf::from(val);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local_app_data).join("Android").join("Sdk");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_java_home() -> Option<PathBuf> {
+    for candidate in [
+        r"C:\Program Files\Android\Android Studio\jbr",
+        r"C:\Program Files\Android\Android Studio\jre",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.join("bin").join("java.exe").is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_gradle_bin(android_dir: &Path) -> Option<PathBuf> {
+    let wrapper = android_dir.join(if cfg!(target_os = "windows") {
+        "gradlew.bat"
+    } else {
+        "gradlew"
+    });
+    if wrapper.is_file() {
+        return Some(wrapper);
+    }
+
+    let bin_name = if cfg!(target_os = "windows") {
+        "gradle.bat"
+    } else {
+        "gradle"
+    };
+    if Command::new(bin_name).arg("--version").output().is_ok() {
+        return Some(PathBuf::from(bin_name));
+    }
+
+    // Search cached Gradle distributions downloaded by Android Studio (`~/.gradle/wrapper/dists`).
+    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        let dists = PathBuf::from(home)
+            .join(".gradle")
+            .join("wrapper")
+            .join("dists");
+        if let Ok(entries) = fs::read_dir(dists) {
+            let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|v| v.path())).collect();
+            dirs.sort();
+            dirs.reverse();
+            for ver_dir in dirs {
+                if let Some(found) = find_file_named(&ver_dir, bin_name, 4) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_file_named(dir: &Path, target_name: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(target_name) {
+            return Some(p);
+        }
+        if p.is_dir() {
+            if let Some(found) = find_file_named(&p, target_name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_flag(args: &[String], name: &str) -> Result<Option<String>, String> {
+    if let Some(pos) = args.iter().position(|a| a == name) {
+        let val = args
+            .get(pos + 1)
+            .filter(|s| !s.starts_with("--"))
+            .ok_or_else(|| {
+                format!("Missing path after `{name}` (example: `{name} examples/my-app`)")
+            })?;
+        return Ok(Some(val.clone()));
+    }
+    Ok(None)
+}
+
+fn print_help() {
+    println!(
+        "PingNative Compiler & Engine CLI (Rust)
+Usage:
+  pingnative devices
+  pingnative routes --app <path>
+  pingnative compile --app <path> [--out <dir>]
+  pingnative dev <desktop|android> --app <path> [-d <device-id>]
+  pingnative build <desktop|android|ios> --app <path> [--out <dir>]"
+    );
+}

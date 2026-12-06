@@ -1,0 +1,14 @@
+{
+  "name": "@pingnative/router",
+  "version": "0.1.0",
+  "description": "Next.js app/ directory scanner for Web and Native route manifests",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0"
+  }
+}

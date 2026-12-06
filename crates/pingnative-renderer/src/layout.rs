@@ -1,0 +1,1163 @@
+use pingnative_css::{AlignItems, Dimension, FlexDirection, JustifyContent, Style};
+use pingnative_runtime::{EventId, RenderNode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LayoutRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl LayoutRect {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LayoutNode {
+    pub id: u32,
+    pub tag: String,
+    pub rect: LayoutRect,
+    pub style: Style,
+    pub text: Option<String>,
+    pub on_click: Option<EventId>,
+    pub input_slot: Option<usize>,
+    pub on_change: Option<EventId>,
+    pub on_submit: Option<EventId>,
+    pub is_password: bool,
+    pub placeholder: Option<String>,
+    pub children: Vec<LayoutNode>,
+}
+
+pub fn estimate_text_size(text: &str, font_size: f32, bold: bool) -> (f32, f32) {
+    estimate_text_size_for_font(text, font_size, bold, None)
+}
+
+pub fn estimate_text_size_for_font(
+    text: &str,
+    font_size: f32,
+    bold: bool,
+    font_family: Option<&str>,
+) -> (f32, f32) {
+    #[cfg(target_os = "windows")]
+    if let Some(size) =
+        crate::win32_font::measure_text_gdi_with_font(text, font_size, bold, font_family)
+    {
+        return size;
+    }
+    let count = text.chars().count();
+    let char_count = count.max(1) as f32;
+    let factor = if font_family == Some("mono") {
+        0.60
+    } else if bold {
+        0.66
+    } else {
+        0.54
+    };
+    let extra = if count <= 6 { 4.0 } else { 0.0 };
+    let width = char_count * font_size * factor + extra;
+    let height = font_size * 1.35;
+    (width, height)
+}
+
+pub fn effective_line_height(style: &Style) -> f32 {
+    if let Some(px) = style.line_height_px {
+        return px.max(style.font_size);
+    }
+    if let Some(mult) = style.line_height_mult {
+        return (style.font_size * mult).max(style.font_size);
+    }
+    let ff = style.font_family.as_draw_family();
+    estimate_text_size_for_font("Ag", style.font_size, style.font_bold, ff.as_deref()).1
+}
+
+pub fn truncate_text_to_width(text: &str, max_width: f32, font_size: f32, bold: bool) -> String {
+    truncate_text_to_width_for_font(text, max_width, font_size, bold, None)
+}
+
+pub fn truncate_text_to_width_for_font(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+    bold: bool,
+    font_family: Option<&str>,
+) -> String {
+    if max_width <= 0.0
+        || estimate_text_size_for_font(text, font_size, bold, font_family).0 <= max_width
+    {
+        return text.to_string();
+    }
+    let ellipsis = "...";
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate: String = chars.iter().collect::<String>() + ellipsis;
+        if estimate_text_size_for_font(&candidate, font_size, bold, font_family).0 <= max_width {
+            return candidate;
+        }
+    }
+    ellipsis.to_string()
+}
+
+pub fn wrap_text(text: &str, max_width: f32, font_size: f32, bold: bool) -> Vec<String> {
+    wrap_text_for_font(text, max_width, font_size, bold, None)
+}
+
+pub fn wrap_text_for_font(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+    bold: bool,
+    font_family: Option<&str>,
+) -> Vec<String> {
+    if text.is_empty() || max_width <= 0.0 {
+        return vec![text.to_string()];
+    }
+    if estimate_text_size_for_font(text, font_size, bold, font_family).0 <= max_width {
+        return vec![text.to_string()];
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() <= 1 {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in words {
+        if current.is_empty() {
+            current.push_str(word);
+        } else {
+            let candidate = format!("{current} {word}");
+            if estimate_text_size_for_font(&candidate, font_size, bold, font_family).0 <= max_width
+            {
+                current = candidate;
+            } else {
+                lines.push(current);
+                current = word.to_string();
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+pub fn compute_layout(root: &RenderNode, viewport_w: f32, viewport_h: f32) -> LayoutNode {
+    let styled_root = resolve_inherited_styles(root, None, viewport_w);
+    layout_node(
+        &styled_root,
+        0.0,
+        0.0,
+        Some(viewport_w),
+        Some(viewport_h),
+        None,
+        None,
+        true,
+        viewport_w,
+        viewport_h,
+    )
+}
+
+fn resolve_inherited_styles(
+    node: &RenderNode,
+    parent: Option<&Style>,
+    viewport_w: f32,
+) -> RenderNode {
+    let resolved = node.style.resolve_for_viewport(viewport_w);
+    let style = match parent {
+        Some(p) => resolved.inherit_from(p),
+        None => resolved,
+    };
+    let children = node
+        .children
+        .iter()
+        .map(|c| resolve_inherited_styles(c, Some(&style), viewport_w))
+        .collect();
+    RenderNode {
+        id: node.id,
+        tag: node.tag.clone(),
+        style,
+        text: node.text.clone(),
+        on_click: node.on_click,
+        input_slot: node.input_slot,
+        on_change: node.on_change,
+        on_submit: node.on_submit,
+        is_password: node.is_password,
+        placeholder: node.placeholder.clone(),
+        system_bar: node.system_bar.clone(),
+        children,
+    }
+}
+
+fn resolve_dim(dim: Dimension, parent: Option<f32>) -> Option<f32> {
+    match dim {
+        Dimension::Auto => None,
+        Dimension::Px(px) => Some(px),
+        Dimension::Percent(pct) => parent.map(|p| p * (pct / 100.0)),
+    }
+}
+
+fn eff_gap_x(style: &Style) -> f32 {
+    if style.gap_x > 0.0 {
+        style.gap_x
+    } else {
+        style.gap
+    }
+}
+
+fn eff_gap_y(style: &Style) -> f32 {
+    if style.gap_y > 0.0 {
+        style.gap_y
+    } else {
+        style.gap
+    }
+}
+
+fn resolve_constrained_width(node: &RenderNode, avail_w: Option<f32>) -> Option<f32> {
+    let mut w = resolve_dim(node.style.width, avail_w)?;
+    if let Some(min_w) = resolve_dim(node.style.min_width, avail_w) {
+        w = w.max(min_w);
+    }
+    if let Some(mw) = node.style.max_width {
+        w = w.min(mw);
+    }
+    if !node.style.position_fixed && !node.style.position_absolute {
+        if let Some(aw) = avail_w {
+            w = w.min(aw);
+        }
+    }
+    Some(w)
+}
+
+fn apply_height_constraints(style: &Style, h: f32, width: f32, avail_h: Option<f32>) -> f32 {
+    let mut out = h;
+    if matches!(style.height, Dimension::Auto) {
+        if let Some(ratio) = style.aspect_ratio {
+            if ratio > 0.0 && width > 0.0 {
+                out = out.max(width / ratio);
+            }
+        }
+    }
+    if let Some(min_h) = resolve_dim(style.min_height, avail_h) {
+        out = out.max(min_h);
+    }
+    if let Some(max_h) = style.max_height {
+        out = out.min(max_h);
+    }
+    out
+}
+
+fn is_flow_child(c: &RenderNode) -> bool {
+    !c.style.display_none && !c.style.position_fixed && !c.style.position_absolute
+}
+
+fn measure_intrinsic(node: &RenderNode, avail_w: Option<f32>, avail_h: Option<f32>) -> (f32, f32) {
+    if node.style.display_none {
+        return (0.0, 0.0);
+    }
+
+    let pad_w = node.style.padding.horizontal();
+    let pad_h = node.style.padding.vertical();
+
+    let explicit_w = resolve_constrained_width(node, avail_w);
+    let explicit_h = resolve_dim(node.style.height, avail_h);
+
+    let max_outer_w = explicit_w.or_else(|| {
+        avail_w.map(|aw| match node.style.max_width {
+            Some(mw) => aw.min(mw),
+            None => aw,
+        })
+    });
+    let max_inner_w = max_outer_w.map(|w| (w - pad_w).max(0.0));
+
+    let font_fam = node.style.font_family.as_draw_family();
+    let ff = font_fam.as_deref();
+    let (text_w, text_h) = node
+        .text
+        .as_deref()
+        .map(|raw| {
+            let transformed = node.style.text_transform.apply(raw);
+            let line_h = effective_line_height(&node.style);
+            if node.style.whitespace_nowrap || node.style.truncate {
+                let (w, _) = estimate_text_size_for_font(
+                    &transformed,
+                    node.style.font_size,
+                    node.style.font_bold,
+                    ff,
+                );
+                let clamped_w = match max_inner_w {
+                    Some(mw) if node.style.truncate => w.min(mw),
+                    _ => w,
+                };
+                (clamped_w, line_h)
+            } else if let Some(mw) = max_inner_w {
+                let mut lines = wrap_text_for_font(
+                    &transformed,
+                    mw,
+                    node.style.font_size,
+                    node.style.font_bold,
+                    ff,
+                );
+                if let Some(clamp) = node.style.line_clamp {
+                    lines.truncate(clamp as usize);
+                }
+                let max_lw = lines
+                    .iter()
+                    .map(|l| {
+                        estimate_text_size_for_font(
+                            l,
+                            node.style.font_size,
+                            node.style.font_bold,
+                            ff,
+                        )
+                        .0
+                    })
+                    .fold(0.0, f32::max);
+                (max_lw, line_h * lines.len().max(1) as f32)
+            } else {
+                let (w, _) = estimate_text_size_for_font(
+                    &transformed,
+                    node.style.font_size,
+                    node.style.font_bold,
+                    ff,
+                );
+                (w, line_h)
+            }
+        })
+        .unwrap_or_else(|| {
+            if node.tag == "input" {
+                (160.0, effective_line_height(&node.style))
+            } else {
+                (0.0, 0.0)
+            }
+        });
+
+    let flow_children: Vec<&RenderNode> =
+        node.children.iter().filter(|c| is_flow_child(c)).collect();
+    if flow_children.is_empty() {
+        let mut w = explicit_w.unwrap_or_else(|| {
+            let nat = text_w + pad_w;
+            match max_outer_w {
+                Some(mw) if !node.style.position_fixed && !node.style.position_absolute => {
+                    nat.min(mw)
+                }
+                _ => nat,
+            }
+        });
+        if let Some(min_w) = resolve_dim(node.style.min_width, avail_w) {
+            w = w.max(min_w);
+        }
+        let h = apply_height_constraints(
+            &node.style,
+            explicit_h.unwrap_or(text_h + pad_h),
+            w,
+            avail_h,
+        );
+        return (w, h);
+    }
+
+    if node.style.display_grid {
+        let cols = node.style.grid_cols.max(1) as usize;
+        let gx = eff_gap_x(&node.style);
+        let gy = eff_gap_y(&node.style);
+        let grid_w = max_inner_w.unwrap_or(400.0);
+        let col_w = ((grid_w - gx * (cols.saturating_sub(1) as f32)) / cols as f32).max(0.0);
+
+        let mut col_idx = 0usize;
+        let mut cur_row_h = 0.0f32;
+        let mut total_h = 0.0f32;
+        let mut row_count = 0usize;
+        for c in &flow_children {
+            let span = (c.style.col_span.max(1) as usize).min(cols);
+            if col_idx > 0 && col_idx + span > cols {
+                if row_count > 0 {
+                    total_h += gy;
+                }
+                total_h += cur_row_h;
+                row_count += 1;
+                col_idx = 0;
+                cur_row_h = 0.0;
+            }
+            let span_w = col_w * span as f32 + gx * (span.saturating_sub(1) as f32);
+            let (_, ch) = measure_intrinsic(
+                c,
+                Some((span_w - c.style.margin.horizontal()).max(0.0)),
+                avail_h,
+            );
+            cur_row_h = cur_row_h.max(ch + c.style.margin.vertical());
+            col_idx += span;
+            if col_idx >= cols {
+                if row_count > 0 {
+                    total_h += gy;
+                }
+                total_h += cur_row_h;
+                row_count += 1;
+                col_idx = 0;
+                cur_row_h = 0.0;
+            }
+        }
+        if col_idx > 0 {
+            if row_count > 0 {
+                total_h += gy;
+            }
+            total_h += cur_row_h;
+        }
+        let mut w = explicit_w.or(max_outer_w).unwrap_or(grid_w + pad_w);
+        if let Some(min_w) = resolve_dim(node.style.min_width, avail_w) {
+            w = w.max(min_w);
+        }
+        let h = apply_height_constraints(
+            &node.style,
+            explicit_h.unwrap_or(total_h + pad_h),
+            w,
+            avail_h,
+        );
+        return (w, h);
+    }
+
+    let child_sizes: Vec<(f32, f32)> = flow_children
+        .iter()
+        .map(|c| {
+            let child_aw = max_inner_w.map(|iw| (iw - c.style.margin.horizontal()).max(0.0));
+            let (cw, ch) = measure_intrinsic(c, child_aw, avail_h);
+            (
+                cw + c.style.margin.horizontal(),
+                ch + c.style.margin.vertical(),
+            )
+        })
+        .collect();
+
+    let gx = eff_gap_x(&node.style);
+    let gy = eff_gap_y(&node.style);
+
+    let (content_w, content_h) = match node.style.flex_direction {
+        FlexDirection::Row if node.style.flex_wrap => {
+            if let Some(row_limit) = max_inner_w {
+                let mut total_h = 0.0f32;
+                let mut max_row_w = 0.0f32;
+                let mut cur_w = 0.0f32;
+                let mut cur_h = 0.0f32;
+                for (i, (cw, ch)) in child_sizes.iter().enumerate() {
+                    let needed = if i == 0 || cur_w == 0.0 {
+                        *cw
+                    } else {
+                        cur_w + gx + *cw
+                    };
+                    if cur_w > 0.0 && needed > row_limit {
+                        max_row_w = max_row_w.max(cur_w);
+                        if total_h > 0.0 {
+                            total_h += gy;
+                        }
+                        total_h += cur_h;
+                        cur_w = *cw;
+                        cur_h = *ch;
+                    } else {
+                        cur_w = needed;
+                        cur_h = cur_h.max(*ch);
+                    }
+                }
+                if cur_w > 0.0 {
+                    max_row_w = max_row_w.max(cur_w);
+                    if total_h > 0.0 {
+                        total_h += gy;
+                    }
+                    total_h += cur_h;
+                }
+                (max_row_w, total_h)
+            } else {
+                let gaps = if flow_children.len() > 1 {
+                    gx * (flow_children.len() as f32 - 1.0)
+                } else {
+                    0.0
+                };
+                let sum_w: f32 = child_sizes.iter().map(|(w, _)| *w).sum();
+                let max_h: f32 = child_sizes.iter().map(|(_, h)| *h).fold(0.0, f32::max);
+                (sum_w + gaps, max_h)
+            }
+        }
+        FlexDirection::Row => {
+            let gaps = if flow_children.len() > 1 {
+                gx * (flow_children.len() as f32 - 1.0)
+            } else {
+                0.0
+            };
+            let sum_w: f32 = child_sizes.iter().map(|(w, _)| *w).sum();
+            let max_h: f32 = child_sizes.iter().map(|(_, h)| *h).fold(0.0, f32::max);
+            (sum_w + gaps, max_h)
+        }
+        FlexDirection::Column => {
+            let gaps = if flow_children.len() > 1 {
+                gy * (flow_children.len() as f32 - 1.0)
+            } else {
+                0.0
+            };
+            let max_w: f32 = child_sizes.iter().map(|(w, _)| *w).fold(0.0, f32::max);
+            let sum_h: f32 = child_sizes.iter().map(|(_, h)| *h).sum();
+            (max_w, sum_h + gaps)
+        }
+    };
+
+    let mut w = explicit_w.unwrap_or_else(|| {
+        let nat = content_w.max(text_w) + pad_w;
+        match max_outer_w {
+            Some(mw) if !node.style.position_fixed && !node.style.position_absolute => nat.min(mw),
+            _ => nat,
+        }
+    });
+    if let Some(min_w) = resolve_dim(node.style.min_width, avail_w) {
+        w = w.max(min_w);
+    }
+    let h = apply_height_constraints(
+        &node.style,
+        explicit_h.unwrap_or(content_h.max(text_h) + pad_h),
+        w,
+        avail_h,
+    );
+    (w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_node(
+    node: &RenderNode,
+    origin_x: f32,
+    origin_y: f32,
+    avail_w: Option<f32>,
+    avail_h: Option<f32>,
+    forced_w: Option<f32>,
+    forced_h: Option<f32>,
+    is_root: bool,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> LayoutNode {
+    if node.style.display_none {
+        return LayoutNode {
+            id: node.id,
+            tag: node.tag.clone(),
+            rect: LayoutRect::default(),
+            style: node.style.clone(),
+            text: None,
+            on_click: None,
+            input_slot: None,
+            on_change: None,
+            on_submit: None,
+            is_password: false,
+            placeholder: None,
+            children: Vec::new(),
+        };
+    }
+
+    let x = origin_x + node.style.margin.left;
+    let y = origin_y + node.style.margin.top;
+
+    let (intrinsic_w, intrinsic_h) = measure_intrinsic(node, avail_w, avail_h);
+    let mut width = if is_root {
+        avail_w.unwrap_or(intrinsic_w)
+    } else {
+        forced_w
+            .or_else(|| resolve_constrained_width(node, avail_w))
+            .unwrap_or_else(|| match avail_w {
+                Some(aw) if !node.style.position_fixed && !node.style.position_absolute => {
+                    intrinsic_w.min(aw)
+                }
+                _ => intrinsic_w,
+            })
+    };
+    if let Some(min_w) = resolve_dim(node.style.min_width, avail_w) {
+        width = width.max(min_w);
+    }
+
+    let raw_height = forced_h
+        .or_else(|| resolve_dim(node.style.height, avail_h))
+        .unwrap_or(intrinsic_h);
+    let mut height = apply_height_constraints(&node.style, raw_height, width, avail_h);
+    if is_root {
+        if let Some(vh) = avail_h {
+            height = height.max(vh);
+        }
+    }
+
+    let inner_x = x + node.style.padding.left;
+    let inner_y = y + node.style.padding.top;
+    let inner_w = (width - node.style.padding.horizontal()).max(0.0);
+    let inner_h = (height - node.style.padding.vertical()).max(0.0);
+
+    let children = layout_children(
+        node, x, y, width, height, inner_x, inner_y, inner_w, inner_h, viewport_w, viewport_h,
+    );
+
+    LayoutNode {
+        id: node.id,
+        tag: node.tag.clone(),
+        rect: LayoutRect {
+            x,
+            y,
+            width,
+            height,
+        },
+        style: node.style.clone(),
+        text: node.text.clone(),
+        on_click: node.on_click,
+        input_slot: node.input_slot,
+        on_change: node.on_change,
+        on_submit: node.on_submit,
+        is_password: node.is_password,
+        placeholder: node.placeholder.clone(),
+        children,
+    }
+}
+
+fn layout_positioned_node(
+    child: &RenderNode,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> LayoutNode {
+    let left_px = child.style.left.and_then(|d| resolve_dim(d, Some(box_w)));
+    let right_px = child.style.right.and_then(|d| resolve_dim(d, Some(box_w)));
+    let top_px = child.style.top.and_then(|d| resolve_dim(d, Some(box_h)));
+    let bottom_px = child.style.bottom.and_then(|d| resolve_dim(d, Some(box_h)));
+
+    let forced_w = if matches!(child.style.width, Dimension::Auto) {
+        match (left_px, right_px) {
+            (Some(l), Some(r)) => Some((box_w - l - r).max(0.0)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let forced_h = if matches!(child.style.height, Dimension::Auto) {
+        match (top_px, bottom_px) {
+            (Some(t), Some(b)) => Some((box_h - t - b).max(0.0)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut laid_out = layout_node(
+        child,
+        box_x,
+        box_y,
+        Some(box_w),
+        Some(box_h),
+        forced_w,
+        forced_h,
+        false,
+        viewport_w,
+        viewport_h,
+    );
+
+    let final_x = match (left_px, right_px) {
+        (Some(l), _) => box_x + l + child.style.margin.left,
+        (None, Some(r)) => box_x + box_w - r - laid_out.rect.width - child.style.margin.right,
+        (None, None) => laid_out.rect.x,
+    };
+    let final_y = match (top_px, bottom_px) {
+        (Some(t), _) => box_y + t + child.style.margin.top,
+        (None, Some(b)) => box_y + box_h - b - laid_out.rect.height - child.style.margin.bottom,
+        (None, None) => laid_out.rect.y,
+    };
+
+    let dx = final_x - laid_out.rect.x;
+    let dy = final_y - laid_out.rect.y;
+    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+        shift_layout_node(&mut laid_out, dx, dy);
+    }
+    laid_out
+}
+
+fn shift_layout_node(node: &mut LayoutNode, dx: f32, dy: f32) {
+    node.rect.x += dx;
+    node.rect.y += dy;
+    for c in &mut node.children {
+        shift_layout_node(c, dx, dy);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_children(
+    parent: &RenderNode,
+    parent_x: f32,
+    parent_y: f32,
+    parent_w: f32,
+    parent_h: f32,
+    inner_x: f32,
+    inner_y: f32,
+    inner_w: f32,
+    inner_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Vec<LayoutNode> {
+    if parent.children.is_empty() {
+        return Vec::new();
+    }
+
+    if parent.style.display_grid {
+        return layout_grid_children(
+            parent, parent_x, parent_y, parent_w, parent_h, inner_x, inner_y, inner_w, inner_h,
+            viewport_w, viewport_h,
+        );
+    }
+
+    if parent.style.flex_direction == FlexDirection::Row && parent.style.flex_wrap {
+        return layout_wrapped_row_children(
+            parent, parent_x, parent_y, parent_w, parent_h, inner_x, inner_y, inner_w, inner_h,
+            viewport_w, viewport_h,
+        );
+    }
+
+    let mut flow_indices: Vec<usize> = parent
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| is_flow_child(c))
+        .map(|(idx, _)| idx)
+        .collect();
+    if parent.style.flex_reverse {
+        flow_indices.reverse();
+    }
+
+    let is_row = parent.style.flex_direction == FlexDirection::Row;
+    let main_gap = if is_row {
+        eff_gap_x(&parent.style)
+    } else {
+        eff_gap_y(&parent.style)
+    };
+    let count = flow_indices.len();
+    let total_gap = if count > 1 {
+        main_gap * (count as f32 - 1.0)
+    } else {
+        0.0
+    };
+
+    let measured: Vec<(f32, f32)> = flow_indices
+        .iter()
+        .map(|&idx| measure_intrinsic(&parent.children[idx], Some(inner_w), Some(inner_h)))
+        .collect();
+
+    let total_main: f32 = flow_indices
+        .iter()
+        .zip(measured.iter())
+        .map(|(&idx, (cw, ch))| {
+            let c = &parent.children[idx];
+            if is_row {
+                cw + c.style.margin.horizontal()
+            } else {
+                ch + c.style.margin.vertical()
+            }
+        })
+        .sum::<f32>()
+        + total_gap;
+
+    let main_space = if is_row { inner_w } else { inner_h };
+    let free_main = (main_space - total_main).max(0.0);
+    let total_grow: f32 = flow_indices
+        .iter()
+        .map(|&idx| parent.children[idx].style.flex_grow)
+        .sum();
+    let max_row_cross = if is_row && parent.style.align_items == AlignItems::Stretch {
+        measured.iter().map(|(_, ch)| *ch).fold(0.0, f32::max)
+    } else {
+        0.0
+    };
+
+    let (mut cursor_main, extra_between) = if total_grow > 0.0 {
+        (0.0, 0.0)
+    } else {
+        match parent.style.justify_content {
+            JustifyContent::FlexStart => (0.0, 0.0),
+            JustifyContent::Center => (free_main / 2.0, 0.0),
+            JustifyContent::FlexEnd => (free_main, 0.0),
+            JustifyContent::SpaceBetween => {
+                if count > 1 {
+                    (0.0, free_main / (count as f32 - 1.0))
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            JustifyContent::SpaceAround => {
+                let step = free_main / count.max(1) as f32;
+                (step / 2.0, step)
+            }
+            JustifyContent::SpaceEvenly => {
+                let step = free_main / (count as f32 + 1.0);
+                (step, step)
+            }
+        }
+    };
+
+    let mut out = Vec::with_capacity(parent.children.len());
+    for (flow_pos, &idx) in flow_indices.iter().enumerate() {
+        let child = &parent.children[idx];
+        let (cw, ch) = measured[flow_pos];
+        let grows = total_grow > 0.0 && child.style.flex_grow > 0.0;
+        let grow_extra = if grows {
+            free_main * (child.style.flex_grow / total_grow)
+        } else {
+            0.0
+        };
+
+        let child_main_size = if is_row { cw } else { ch } + grow_extra;
+        let child_cross_size = if is_row { ch } else { cw };
+        let cross_space = if is_row { inner_h } else { inner_w };
+        let eff_align = child.style.align_self.unwrap_or(parent.style.align_items);
+
+        let (mut cross_offset, resolved_cross, stretched_cross) = match eff_align {
+            AlignItems::FlexStart => (0.0, child_cross_size, false),
+            AlignItems::Center => (
+                (cross_space - child_cross_size).max(0.0) / 2.0,
+                child_cross_size,
+                false,
+            ),
+            AlignItems::FlexEnd => (
+                (cross_space - child_cross_size).max(0.0),
+                child_cross_size,
+                false,
+            ),
+            AlignItems::Stretch => {
+                if is_row {
+                    let target_h = resolve_dim(child.style.height, Some(inner_h))
+                        .unwrap_or_else(|| max_row_cross.max(ch));
+                    (0.0, target_h, true)
+                } else {
+                    let target_w =
+                        resolve_constrained_width(child, Some(inner_w)).unwrap_or_else(|| {
+                            if child.style.display_inline
+                                || child.style.margin_auto[1]
+                                || child.style.margin_auto[3]
+                            {
+                                cw.min(cross_space)
+                            } else {
+                                cross_space
+                            }
+                        });
+                    (0.0, target_w, true)
+                }
+            }
+        };
+
+        if !is_row {
+            match (child.style.margin_auto[3], child.style.margin_auto[1]) {
+                (true, true) => {
+                    cross_offset = (cross_space - resolved_cross).max(0.0) / 2.0;
+                }
+                (true, false) => {
+                    cross_offset = (cross_space - resolved_cross).max(0.0);
+                }
+                (false, true) => {
+                    cross_offset = 0.0;
+                }
+                (false, false) => {}
+            }
+        }
+
+        if is_row && child.style.margin_auto[3] && total_grow == 0.0 {
+            cursor_main += free_main;
+        }
+
+        let (cx, cy, c_avail_w, c_avail_h, forced_w, forced_h) = if is_row {
+            (
+                inner_x + cursor_main,
+                inner_y + cross_offset,
+                Some(child_main_size),
+                Some(resolved_cross),
+                if grows { Some(child_main_size) } else { None },
+                if stretched_cross {
+                    Some(resolved_cross)
+                } else {
+                    None
+                },
+            )
+        } else {
+            (
+                inner_x + cross_offset,
+                inner_y + cursor_main,
+                Some(resolved_cross),
+                Some(child_main_size),
+                if stretched_cross {
+                    Some(resolved_cross)
+                } else {
+                    None
+                },
+                if grows { Some(child_main_size) } else { None },
+            )
+        };
+
+        let laid_out = layout_node(
+            child, cx, cy, c_avail_w, c_avail_h, forced_w, forced_h, false, viewport_w, viewport_h,
+        );
+        let advance = if is_row {
+            laid_out.rect.width + child.style.margin.horizontal()
+        } else {
+            laid_out.rect.height + child.style.margin.vertical()
+        };
+        out.push(laid_out);
+
+        cursor_main += advance;
+        if flow_pos + 1 < count {
+            cursor_main += main_gap + extra_between;
+        }
+    }
+
+    for child in &parent.children {
+        if child.style.display_none {
+            continue;
+        }
+        if child.style.position_fixed {
+            out.push(layout_positioned_node(
+                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h,
+            ));
+        } else if child.style.position_absolute {
+            out.push(layout_positioned_node(
+                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h,
+            ));
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_grid_children(
+    parent: &RenderNode,
+    parent_x: f32,
+    parent_y: f32,
+    parent_w: f32,
+    parent_h: f32,
+    inner_x: f32,
+    inner_y: f32,
+    inner_w: f32,
+    inner_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Vec<LayoutNode> {
+    let cols = parent.style.grid_cols.max(1) as usize;
+    let gx = eff_gap_x(&parent.style);
+    let gy = eff_gap_y(&parent.style);
+    let col_w = ((inner_w - gx * (cols.saturating_sub(1) as f32)) / cols as f32).max(0.0);
+
+    let flow_indices: Vec<usize> = parent
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| is_flow_child(c))
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let mut rows: Vec<Vec<(usize, usize, usize, f32)>> = Vec::new();
+    let mut cur_row: Vec<(usize, usize, usize, f32)> = Vec::new();
+    let mut col_idx = 0usize;
+    for &idx in &flow_indices {
+        let child = &parent.children[idx];
+        let span = (child.style.col_span.max(1) as usize).min(cols);
+        if col_idx > 0 && col_idx + span > cols {
+            rows.push(std::mem::take(&mut cur_row));
+            col_idx = 0;
+        }
+        let span_w = col_w * span as f32 + gx * (span.saturating_sub(1) as f32);
+        let (_, ch) = measure_intrinsic(
+            child,
+            Some((span_w - child.style.margin.horizontal()).max(0.0)),
+            Some(inner_h),
+        );
+        cur_row.push((idx, col_idx, span, ch + child.style.margin.vertical()));
+        col_idx += span;
+        if col_idx >= cols {
+            rows.push(std::mem::take(&mut cur_row));
+            col_idx = 0;
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+
+    let mut out = Vec::with_capacity(parent.children.len());
+    let mut cursor_y = inner_y;
+    for row in rows {
+        let row_h = row.iter().map(|(_, _, _, h)| *h).fold(0.0, f32::max);
+        for (idx, start_col, span, _) in row {
+            let child = &parent.children[idx];
+            let span_w = col_w * span as f32 + gx * (span.saturating_sub(1) as f32);
+            let cell_x = inner_x + start_col as f32 * (col_w + gx);
+            let target_w = (span_w - child.style.margin.horizontal()).max(0.0);
+            let target_h = resolve_dim(child.style.height, Some(row_h))
+                .unwrap_or_else(|| (row_h - child.style.margin.vertical()).max(0.0));
+            out.push(layout_node(
+                child,
+                cell_x,
+                cursor_y,
+                Some(target_w),
+                Some(row_h),
+                Some(target_w),
+                Some(target_h),
+                false,
+                viewport_w,
+                viewport_h,
+            ));
+        }
+        cursor_y += row_h + gy;
+    }
+
+    for child in &parent.children {
+        if child.style.display_none {
+            continue;
+        }
+        if child.style.position_fixed {
+            out.push(layout_positioned_node(
+                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h,
+            ));
+        } else if child.style.position_absolute {
+            out.push(layout_positioned_node(
+                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h,
+            ));
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_wrapped_row_children(
+    parent: &RenderNode,
+    parent_x: f32,
+    parent_y: f32,
+    parent_w: f32,
+    parent_h: f32,
+    inner_x: f32,
+    inner_y: f32,
+    inner_w: f32,
+    inner_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Vec<LayoutNode> {
+    let gx = eff_gap_x(&parent.style);
+    let gy = eff_gap_y(&parent.style);
+    let mut out = Vec::with_capacity(parent.children.len());
+    let mut flow_indices: Vec<usize> = parent
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| is_flow_child(c))
+        .map(|(idx, _)| idx)
+        .collect();
+    if parent.style.flex_reverse {
+        flow_indices.reverse();
+    }
+
+    let measured: Vec<(f32, f32)> = flow_indices
+        .iter()
+        .map(|&idx| measure_intrinsic(&parent.children[idx], Some(inner_w), Some(inner_h)))
+        .collect();
+
+    let mut rows: Vec<Vec<(usize, f32, f32)>> = Vec::new();
+    let mut cur_row: Vec<(usize, f32, f32)> = Vec::new();
+    let mut cur_w = 0.0f32;
+    for (pos, &idx) in flow_indices.iter().enumerate() {
+        let c = &parent.children[idx];
+        let (cw, ch) = measured[pos];
+        let full_w = cw + c.style.margin.horizontal();
+        let full_h = ch + c.style.margin.vertical();
+        let needed = if cur_row.is_empty() {
+            full_w
+        } else {
+            cur_w + gx + full_w
+        };
+        if !cur_row.is_empty() && needed > inner_w {
+            rows.push(std::mem::take(&mut cur_row));
+            cur_w = full_w;
+        } else {
+            cur_w = needed;
+        }
+        cur_row.push((idx, cw.min(inner_w), full_h));
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+
+    let mut cursor_y = inner_y;
+    for row in rows {
+        let row_count = row.len();
+        let row_gap = if row_count > 1 {
+            gx * (row_count as f32 - 1.0)
+        } else {
+            0.0
+        };
+        let row_sum_w: f32 = row
+            .iter()
+            .map(|(idx, cw, _)| *cw + parent.children[*idx].style.margin.horizontal())
+            .sum::<f32>()
+            + row_gap;
+        let row_h: f32 = row.iter().map(|(_, _, h)| *h).fold(0.0, f32::max);
+        let free_w = (inner_w - row_sum_w).max(0.0);
+        let (mut cursor_x, extra_between) = match parent.style.justify_content {
+            JustifyContent::FlexStart => (0.0, 0.0),
+            JustifyContent::Center => (free_w / 2.0, 0.0),
+            JustifyContent::FlexEnd => (free_w, 0.0),
+            JustifyContent::SpaceBetween => {
+                if row_count > 1 {
+                    (0.0, free_w / (row_count as f32 - 1.0))
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            JustifyContent::SpaceAround => {
+                let step = free_w / row_count.max(1) as f32;
+                (step / 2.0, step)
+            }
+            JustifyContent::SpaceEvenly => {
+                let step = free_w / (row_count as f32 + 1.0);
+                (step, step)
+            }
+        };
+
+        for (pos, (idx, cw, ch)) in row.into_iter().enumerate() {
+            let child = &parent.children[idx];
+            let eff_align = child.style.align_self.unwrap_or(parent.style.align_items);
+            let cross_off = match eff_align {
+                AlignItems::Center => (row_h - ch).max(0.0) / 2.0,
+                AlignItems::FlexEnd => (row_h - ch).max(0.0),
+                _ => 0.0,
+            };
+            let laid_out = layout_node(
+                child,
+                inner_x + cursor_x,
+                cursor_y + cross_off,
+                Some(cw),
+                Some(row_h),
+                None,
+                None,
+                false,
+                viewport_w,
+                viewport_h,
+            );
+            cursor_x += laid_out.rect.width + child.style.margin.horizontal();
+            if pos + 1 < row_count {
+                cursor_x += gx + extra_between;
+            }
+            out.push(laid_out);
+        }
+        cursor_y += row_h + gy;
+    }
+
+    for child in &parent.children {
+        if child.style.display_none {
+            continue;
+        }
+        if child.style.position_fixed {
+            out.push(layout_positioned_node(
+                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h,
+            ));
+        } else if child.style.position_absolute {
+            out.push(layout_positioned_node(
+                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h,
+            ));
+        }
+    }
+    out
+}

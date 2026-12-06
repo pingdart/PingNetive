@@ -1,0 +1,688 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use pingnative_compiler::{compile_tsx_file_for_target, extract_safe_area_from_tsx, IrNativeApp};
+use pingnative_router::{scan_app_dir, RouteManifest};
+use pingnative_runtime::{
+    CompileTarget, EventId, NativeApp, RenderNode, StateStore, StateValue, SystemBarStyle,
+};
+
+const EVENT_NAV_BASE: u32 = 9000;
+const NAV_COMP_EVENT_OFFSET: u32 = 20_000;
+const SHELL_REV_SLOT: usize = 256;
+
+struct RoutePage {
+    route_path: String,
+    label: String,
+    page_file: PathBuf,
+    slot_offset: usize,
+    aot: Option<IrNativeApp>,
+    compile_error: Option<String>,
+    system_bar: Option<SystemBarStyle>,
+}
+
+pub struct DesktopShellApp {
+    app_dir: Option<PathBuf>,
+    target: CompileTarget,
+    routes: Vec<RoutePage>,
+    mtimes: HashMap<PathBuf, SystemTime>,
+    dep_mtimes: HashMap<PathBuf, SystemTime>,
+    body_classes: String,
+    navbar_slot_offset: usize,
+    navbar_aot: Option<IrNativeApp>,
+    active_route_idx: usize,
+}
+
+impl DesktopShellApp {
+    pub fn from_app_dir(app_dir: PathBuf, manifest: &RouteManifest) -> Result<Self, String> {
+        Self::build(Some(app_dir), manifest, CompileTarget::current_host())
+    }
+
+    pub fn from_app_dir_for_target(
+        app_dir: PathBuf,
+        manifest: &RouteManifest,
+        target: CompileTarget,
+    ) -> Result<Self, String> {
+        Self::build(Some(app_dir), manifest, target)
+    }
+
+    fn build(
+        app_dir: Option<PathBuf>,
+        manifest: &RouteManifest,
+        target: CompileTarget,
+    ) -> Result<Self, String> {
+        let mut routes = Vec::new();
+        let mut mtimes = HashMap::new();
+        for entry in &manifest.routes {
+            if let Ok(meta) = fs::metadata(&entry.page_file) {
+                if let Ok(mtime) = meta.modified() {
+                    mtimes.insert(entry.page_file.clone(), mtime);
+                }
+            }
+            let src = fs::read_to_string(&entry.page_file).map_err(|e| e.to_string())?;
+            let mut compile_error = None;
+            let aot_ir = match compile_tsx_file_for_target(&entry.page_file, target) {
+                Ok(ir) => Some(ir),
+                Err(err) => {
+                    compile_error = Some(format!("{}: {err}", entry.page_file.display()));
+                    crate::term_log::log_error(&format!(
+                        "[PingNative] Page `{}` compile error: {err}",
+                        entry.route_path
+                    ));
+                    None
+                }
+            };
+            let system_bar = aot_ir
+                .as_ref()
+                .and_then(|ir| ir.root.system_bar.clone())
+                .or_else(|| extract_safe_area_from_tsx(&src));
+            let label = match entry.route_path.as_str() {
+                "/" => "Home".to_string(),
+                other => {
+                    let trimmed = other.trim_start_matches('/');
+                    let mut chars = trimmed.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                        None => "Page".to_string(),
+                    }
+                }
+            };
+            routes.push(RoutePage {
+                route_path: entry.route_path.clone(),
+                label,
+                page_file: entry.page_file.clone(),
+                slot_offset: 0,
+                aot: aot_ir.map(IrNativeApp::new),
+                compile_error,
+                system_bar,
+            });
+        }
+
+        // Put "/" first so Home appears first in the Navbar like Web.
+        routes.sort_by_key(|r| match r.route_path.as_str() {
+            "/" => 0,
+            "/dashboard" => 1,
+            "/login" => 2,
+            _ => 3,
+        });
+
+        let mut next_slot_offset = 0usize;
+        for route in &mut routes {
+            route.slot_offset = next_slot_offset;
+            if let Some(app) = &mut route.aot {
+                let shifted = app.ir.with_slot_offset(next_slot_offset);
+                next_slot_offset += shifted.states.len().max(1);
+                *app = IrNativeApp::new(shifted);
+            } else {
+                next_slot_offset += 1;
+            }
+        }
+
+        if routes.is_empty() {
+            return Err("No routes found to launch desktop preview".into());
+        }
+
+        let mut body_classes = String::from("bg-slate-100 text-slate-900");
+        let navbar_slot_offset = next_slot_offset;
+        let mut navbar_aot = None;
+        let mut dep_mtimes = HashMap::new();
+        if let Some(dir) = app_dir.as_ref() {
+            let layout_file = dir.join("app").join("layout.tsx");
+            if let Ok(meta) = fs::metadata(&layout_file) {
+                if let Ok(mtime) = meta.modified() {
+                    mtimes.insert(layout_file.clone(), mtime);
+                }
+            }
+            if let Some(parsed) = extract_body_classes(&layout_file) {
+                body_classes = parsed;
+            }
+
+            let navbar_file = dir.join("components").join("Navbar.tsx");
+            if let Ok(meta) = fs::metadata(&navbar_file) {
+                if let Ok(mtime) = meta.modified() {
+                    mtimes.insert(navbar_file.clone(), mtime);
+                }
+            }
+            if navbar_file.is_file() {
+                match compile_tsx_file_for_target(&navbar_file, target) {
+                    Ok(ir) => {
+                        let shifted = ir
+                            .with_slot_offset(navbar_slot_offset)
+                            .with_event_offset(NAV_COMP_EVENT_OFFSET);
+                        navbar_aot = Some(IrNativeApp::new(shifted));
+                    }
+                    Err(err) => crate::term_log::log_error(&format!(
+                        "[PingNative] `components/Navbar.tsx` compile error: {err}"
+                    )),
+                }
+            }
+            dep_mtimes = collect_source_mtimes(dir);
+        }
+
+        Ok(Self {
+            app_dir,
+            target,
+            routes,
+            mtimes,
+            dep_mtimes,
+            body_classes,
+            navbar_slot_offset,
+            navbar_aot,
+            active_route_idx: 0,
+        })
+    }
+
+    fn bump_shell_revision(state: &mut StateStore) {
+        let next = state.get_i64(SHELL_REV_SLOT) + 1;
+        state.set(SHELL_REV_SLOT, StateValue::Int(next));
+    }
+
+    fn is_mobile(&self) -> bool {
+        matches!(self.target, CompileTarget::Android | CompileTarget::Ios)
+    }
+
+    fn route_paths(&self) -> Vec<String> {
+        self.routes.iter().map(|r| r.route_path.clone()).collect()
+    }
+
+    fn render_navbar(&self, state: &StateStore) -> RenderNode {
+        if let Some(nav_aot) = &self.navbar_aot {
+            let route_paths = self.route_paths();
+            let active_path = self.routes[self.active_route_idx].route_path.as_str();
+            return nav_aot.render_with_navigation(state, &route_paths, Some(active_path));
+        }
+        let mobile = self.is_mobile();
+        let nav_buttons: Vec<RenderNode> = self
+            .routes
+            .iter()
+            .enumerate()
+            .map(|(idx, route)| {
+                let active = idx == self.active_route_idx;
+                let cls = match (mobile, active) {
+                    (true, true) => {
+                        "bg-blue-600 text-white px-2 py-2 rounded-lg text-xs font-semibold"
+                    }
+                    (true, false) => "bg-white text-slate-600 px-2 py-2 rounded-lg text-xs",
+                    (false, true) => {
+                        "bg-blue-600 text-white px-3 py-2 rounded-lg text-sm font-semibold"
+                    }
+                    (false, false) => "bg-white text-slate-600 px-3 py-2 rounded-lg text-sm",
+                };
+                RenderNode::element(8100 + idx as u32, "button", cls)
+                    .with_text(route.label.clone())
+                    .with_on_click(EventId(EVENT_NAV_BASE + idx as u32))
+            })
+            .collect();
+
+        let header_pad = if mobile {
+            "px-3 py-3 gap-1"
+        } else {
+            "px-6 py-4 gap-2"
+        };
+        let header_classes = format!(
+            "w-full flex flex-row items-center justify-end bg-white border-b border-slate-200 {header_pad}"
+        );
+        RenderNode::element(8000, "header", &header_classes).with_children(nav_buttons)
+    }
+}
+
+impl NativeApp for DesktopShellApp {
+    fn init_state(&self, state: &mut StateStore) {
+        for route in &self.routes {
+            if let Some(app) = &route.aot {
+                app.init_state(state);
+            }
+        }
+        if let Some(nav) = &self.navbar_aot {
+            nav.init_state(state);
+        }
+        state.init_slot(SHELL_REV_SLOT, StateValue::Int(0));
+    }
+
+    fn render(&self, state: &StateStore) -> RenderNode {
+        let route_paths = self.route_paths();
+        let navbar = self.render_navbar(state);
+        let active = &self.routes[self.active_route_idx];
+
+        let mut page_node = if let Some(app) = active.aot.as_ref() {
+            app.render_with_navigation(state, &route_paths, None)
+        } else {
+            let msg = active
+                .compile_error
+                .clone()
+                .unwrap_or_else(|| format!("Failed to compile route `{}`", active.route_path));
+            RenderNode::element(
+                8500,
+                "div",
+                "w-full bg-red-50 border border-red-200 rounded-xl p-4",
+            )
+            .with_children(vec![RenderNode::element(
+                8501,
+                "p",
+                "text-sm font-semibold text-red-700",
+            )
+            .with_text(msg)])
+        };
+        if let Some(bar) = &active.system_bar {
+            page_node = page_node.with_system_bar(bar.clone());
+        }
+
+        let content_pad = if self.is_mobile() {
+            "w-full flex flex-col items-center px-3 py-4"
+        } else {
+            "w-full flex flex-col items-center px-6 py-8"
+        };
+        let content_area =
+            RenderNode::element(8050, "main", content_pad).with_children(vec![page_node]);
+
+        let root_classes = format!("w-full min-h-screen flex flex-col {}", self.body_classes);
+        RenderNode::element(7999, "div", &root_classes).with_children(vec![navbar, content_area])
+    }
+
+    fn dispatch(&mut self, event: EventId, state: &mut StateStore) {
+        if event.0 >= EVENT_NAV_BASE && event.0 < EVENT_NAV_BASE + self.routes.len() as u32 {
+            self.active_route_idx = (event.0 - EVENT_NAV_BASE) as usize;
+            if let Some(nav) = &self.navbar_aot {
+                nav.init_state(state);
+            }
+            Self::bump_shell_revision(state);
+            return;
+        }
+        if event.0 >= NAV_COMP_EVENT_OFFSET {
+            if let Some(nav) = self.navbar_aot.as_mut() {
+                nav.dispatch(event, state);
+                Self::bump_shell_revision(state);
+            }
+            return;
+        }
+        if let Some(app) = self.routes[self.active_route_idx].aot.as_mut() {
+            app.dispatch(event, state);
+        }
+    }
+
+    fn poll_reload(&mut self, state: &mut StateStore) -> bool {
+        let mut any_changed = false;
+
+        if let Some(dir) = self.app_dir.as_ref() {
+            let current_deps = collect_source_mtimes(dir);
+            if current_deps != self.dep_mtimes {
+                self.dep_mtimes = current_deps;
+                if let Ok(manifest) = scan_app_dir(&dir.join("app")) {
+                    if let Ok(rebuilt) = Self::build(Some(dir.clone()), &manifest, self.target) {
+                        self.routes = rebuilt.routes;
+                        self.mtimes = rebuilt.mtimes;
+                        self.body_classes = rebuilt.body_classes;
+                        self.navbar_slot_offset = rebuilt.navbar_slot_offset;
+                        self.navbar_aot = rebuilt.navbar_aot;
+                        self.active_route_idx = self.active_route_idx.min(self.routes.len() - 1);
+                        self.init_state(state);
+                        Self::bump_shell_revision(state);
+                        crate::term_log::log_success("[PingNative] Hot reloaded app sources");
+                        return true;
+                    }
+                }
+            }
+
+            let layout_file = dir.join("app").join("layout.tsx");
+            if let Ok(meta) = fs::metadata(&layout_file) {
+                if let Ok(mtime) = meta.modified() {
+                    if self.mtimes.get(&layout_file).copied() != Some(mtime) {
+                        self.mtimes.insert(layout_file.clone(), mtime);
+                        if let Some(parsed) = extract_body_classes(&layout_file) {
+                            self.body_classes = parsed;
+                            any_changed = true;
+                            crate::term_log::log_success(
+                                "[PingNative] Hot reloaded `app/layout.tsx`",
+                            );
+                        }
+                    }
+                }
+            }
+
+            let navbar_file = dir.join("components").join("Navbar.tsx");
+            if let Ok(meta) = fs::metadata(&navbar_file) {
+                if let Ok(mtime) = meta.modified() {
+                    if self.mtimes.get(&navbar_file).copied() != Some(mtime) {
+                        self.mtimes.insert(navbar_file.clone(), mtime);
+                        match compile_tsx_file_for_target(&navbar_file, self.target) {
+                            Ok(ir) => {
+                                let shifted = ir
+                                    .with_slot_offset(self.navbar_slot_offset)
+                                    .with_event_offset(NAV_COMP_EVENT_OFFSET);
+                                let app = IrNativeApp::new(shifted);
+                                app.init_state(state);
+                                self.navbar_aot = Some(app);
+                                any_changed = true;
+                                crate::term_log::log_success(
+                                    "[PingNative] Hot reloaded `components/Navbar.tsx`",
+                                );
+                            }
+                            Err(err) => {
+                                self.navbar_aot = None;
+                                crate::term_log::log_error(&format!(
+                                    "[PingNative] `components/Navbar.tsx` compile error: {err}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok(manifest) = scan_app_dir(&dir.join("app")) {
+                if manifest.routes.len() != self.routes.len() {
+                    if let Ok(rebuilt) = Self::build(Some(dir.clone()), &manifest, self.target) {
+                        self.routes = rebuilt.routes;
+                        self.mtimes = rebuilt.mtimes;
+                        self.active_route_idx = self.active_route_idx.min(self.routes.len() - 1);
+                        self.init_state(state);
+                        Self::bump_shell_revision(state);
+                        crate::term_log::log_success(&format!(
+                            "[PingNative] Routes reloaded ({} routes)",
+                            self.routes.len()
+                        ));
+                        return true;
+                    }
+                }
+            }
+        }
+
+        for route in &mut self.routes {
+            let Ok(meta) = fs::metadata(&route.page_file) else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let prev = self.mtimes.get(&route.page_file).copied();
+            if prev == Some(mtime) {
+                continue;
+            }
+            self.mtimes.insert(route.page_file.clone(), mtime);
+            if let Ok(src) = fs::read_to_string(&route.page_file) {
+                let fallback_bar = extract_safe_area_from_tsx(&src);
+                match compile_tsx_file_for_target(&route.page_file, self.target) {
+                    Ok(ir) => {
+                        let shifted = ir.with_slot_offset(route.slot_offset);
+                        route.system_bar = shifted.root.system_bar.clone().or(fallback_bar);
+                        let app = IrNativeApp::new(shifted);
+                        app.init_state(state);
+                        route.aot = Some(app);
+                        route.compile_error = None;
+                        any_changed = true;
+                        crate::term_log::log_success(&format!(
+                            "[PingNative] Hot reloaded `{}` ({})",
+                            route.route_path,
+                            route.page_file.display()
+                        ));
+                    }
+                    Err(err) => {
+                        route.aot = None;
+                        route.compile_error = Some(format!("{}: {err}", route.page_file.display()));
+                        if fallback_bar.is_some() {
+                            route.system_bar = fallback_bar;
+                        }
+                        any_changed = true;
+                        crate::term_log::log_error(&format!(
+                            "[PingNative] Hot reload skipped `{}`: {err}",
+                            route.page_file.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if any_changed {
+            Self::bump_shell_revision(state);
+        }
+        any_changed
+    }
+}
+
+fn collect_source_mtimes(dir: &Path) -> HashMap<PathBuf, SystemTime> {
+    let mut map = HashMap::new();
+    collect_source_mtimes_inner(dir, &mut map);
+    map
+}
+
+fn collect_source_mtimes_inner(dir: &Path, out: &mut HashMap<PathBuf, SystemTime>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            if matches!(
+                name,
+                ".pingnative" | ".next" | "node_modules" | "target" | ".git"
+            ) {
+                continue;
+            }
+        }
+        if path.is_dir() {
+            collect_source_mtimes_inner(&path, out);
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("ts" | "tsx")
+        ) {
+            if let Ok(meta) = fs::metadata(&path) {
+                if let Ok(mtime) = meta.modified() {
+                    out.insert(path, mtime);
+                }
+            }
+        }
+    }
+}
+
+fn extract_body_classes(layout_file: &PathBuf) -> Option<String> {
+    let src = fs::read_to_string(layout_file).ok()?;
+    let body_idx = src.find("<body")?;
+    let rest = &src[body_idx..];
+    let tag_end = rest.find('>')?;
+    let opening = &rest[..tag_end];
+    let cls_idx = opening.find("className=\"")?;
+    let after = &opening[cls_idx + "className=\"".len()..];
+    let end_quote = after.find('"')?;
+    Some(after[..end_quote].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pingnative_renderer::{DrawCommand, PingEngine};
+    use pingnative_router::scan_app_dir;
+    use std::path::PathBuf;
+
+    #[test]
+    fn desktop_shell_renders_navbar_and_switches_all_routes() {
+        let my_app_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app");
+        let manifest = scan_app_dir(&my_app_dir.join("app")).unwrap();
+        let shell = DesktopShellApp::from_app_dir(my_app_dir, &manifest).unwrap();
+        let mut engine = PingEngine::new(shell, 960.0, 680.0);
+
+        let has_text = |eng: &PingEngine<DesktopShellApp>, needle: &str| {
+            eng.commands().iter().any(|c| match c {
+                DrawCommand::DrawText { text, .. } => text.contains(needle),
+                _ => false,
+            })
+        };
+        let button_center = |eng: &PingEngine<DesktopShellApp>, label: &str| {
+            eng.commands()
+                .iter()
+                .find_map(|c| match c {
+                    DrawCommand::DrawText { text, box_rect, .. } if text == label => Some((
+                        box_rect.x + box_rect.width / 2.0,
+                        box_rect.y + box_rect.height / 2.0,
+                    )),
+                    _ => None,
+                })
+                .expect(label)
+        };
+
+        assert!(has_text(&engine, "Home"));
+        assert!(has_text(&engine, "Dashboard"));
+        assert!(has_text(&engine, "Login"));
+        assert!(has_text(&engine, "Counter: 0"));
+
+        let (dx, dy) = button_center(&engine, "Dashboard");
+        assert!(engine.touch_down(dx, dy));
+        assert!(has_text(&engine, "PingNative Dashboard"));
+        // Verify imported components (`MetricCard` and `TargetMatrix`) & models rendered dynamically:
+        assert!(has_text(&engine, "App Router Pages"));
+        assert!(has_text(&engine, "Compilation & Rendering Targets"));
+
+        let (lx, ly) = button_center(&engine, "Login");
+        assert!(engine.touch_down(lx, ly));
+        assert!(has_text(&engine, "Sign in to PingNative"));
+        assert!(has_text(&engine, "dev@pingnative.dev"));
+
+        // Clicking Sign in dynamically invokes `useAuth().login` and flips UI to signed-in view:
+        let (sx, sy) = button_center(&engine, "Sign in");
+        assert!(engine.touch_down(sx, sy));
+        assert!(has_text(&engine, "Signed in as Ravindra"));
+    }
+
+    #[test]
+    fn home_page_change_font_button_cycles_font_family_dynamically() {
+        let stor_dir =
+            std::env::temp_dir().join(format!("pingnative_home_stor_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stor_dir);
+
+        let my_app_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app");
+        let manifest = scan_app_dir(&my_app_dir.join("app")).unwrap();
+        let shell = DesktopShellApp::from_app_dir(my_app_dir.clone(), &manifest).unwrap();
+        let mut engine = PingEngine::new(shell, 960.0, 680.0);
+        engine.set_storage_dir(stor_dir.clone());
+
+        let counter_font = |eng: &PingEngine<DesktopShellApp>| {
+            eng.commands()
+                .iter()
+                .find_map(|c| match c {
+                    DrawCommand::DrawText {
+                        text, font_family, ..
+                    } if text.starts_with("Counter:") => Some(font_family.clone()),
+                    _ => None,
+                })
+                .expect("Counter text")
+        };
+        let navbar_font = |eng: &PingEngine<DesktopShellApp>| {
+            eng.commands()
+                .iter()
+                .find_map(|c| match c {
+                    DrawCommand::DrawText {
+                        text, font_family, ..
+                    } if text == "PingNative" => Some(font_family.clone()),
+                    _ => None,
+                })
+                .expect("Navbar brand text")
+        };
+        let btn_center = |eng: &PingEngine<DesktopShellApp>| {
+            eng.commands()
+                .iter()
+                .find_map(|c| match c {
+                    DrawCommand::DrawText { text, box_rect, .. } if text == "Change Font" => {
+                        Some((
+                            box_rect.x + box_rect.width / 2.0,
+                            box_rect.y + box_rect.height / 2.0,
+                        ))
+                    }
+                    _ => None,
+                })
+                .expect("Change Font button")
+        };
+
+        assert_eq!(counter_font(&engine), None);
+        assert_eq!(navbar_font(&engine), Some("magettas".to_string()));
+
+        let (fx, fy) = btn_center(&engine);
+        assert!(engine.touch_down(fx, fy));
+        assert_eq!(counter_font(&engine), Some("sans".to_string()));
+        assert_eq!(navbar_font(&engine), Some("sans".to_string()));
+
+        let (fx, fy) = btn_center(&engine);
+        assert!(engine.touch_down(fx, fy));
+        assert_eq!(counter_font(&engine), Some("serif".to_string()));
+        assert_eq!(navbar_font(&engine), Some("serif".to_string()));
+
+        // Recreate a fresh engine pointing to the same native storage dir to verify persistence.
+        let shell2 = DesktopShellApp::from_app_dir(my_app_dir, &manifest).unwrap();
+        let mut engine2 = PingEngine::new(shell2, 960.0, 680.0);
+        engine2.set_storage_dir(stor_dir.clone());
+        assert_eq!(counter_font(&engine2), Some("serif".to_string()));
+
+        let (fx, fy) = btn_center(&engine2);
+        assert!(engine2.touch_down(fx, fy));
+        assert_eq!(counter_font(&engine2), Some("mono".to_string()));
+
+        let (fx, fy) = btn_center(&engine2);
+        assert!(engine2.touch_down(fx, fy));
+        assert_eq!(counter_font(&engine2), None);
+
+        let _ = std::fs::remove_dir_all(&stor_dir);
+    }
+
+    #[test]
+    fn android_target_renders_side_menu_drawer_and_closes_on_navigation() {
+        let my_app_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app");
+        let manifest = scan_app_dir(&my_app_dir.join("app")).unwrap();
+        let shell =
+            DesktopShellApp::from_app_dir_for_target(my_app_dir, &manifest, CompileTarget::Android)
+                .unwrap();
+        let mut engine = PingEngine::new(shell, 411.0, 860.0);
+
+        let has_text = |eng: &PingEngine<DesktopShellApp>, needle: &str| {
+            eng.commands().iter().any(|c| match c {
+                DrawCommand::DrawText { text, .. } => text == needle,
+                _ => false,
+            })
+        };
+        let button_center = |eng: &PingEngine<DesktopShellApp>, label: &str| {
+            eng.commands()
+                .iter()
+                .find_map(|c| match c {
+                    DrawCommand::DrawText { text, box_rect, .. } if text == label => Some((
+                        box_rect.x + box_rect.width / 2.0,
+                        box_rect.y + box_rect.height / 2.0,
+                    )),
+                    _ => None,
+                })
+                .expect(label)
+        };
+
+        assert!(has_text(&engine, "Menu"));
+        assert!(!has_text(&engine, "Dashboard"));
+
+        let (mx, my) = button_center(&engine, "Menu");
+        assert!(engine.touch_down(mx, my));
+        assert!(has_text(&engine, "Home"));
+        assert!(engine.commands().iter().any(|c| matches!(
+            c,
+            DrawCommand::DrawText {
+                text,
+                font_family: Some(f),
+                ..
+            } if text == "Home" && f == "magettas"
+        )));
+        assert!(has_text(&engine, "Dashboard"));
+        assert!(has_text(&engine, "Login"));
+
+        let (dx, dy) = button_center(&engine, "Dashboard");
+        assert!(engine.touch_down(dx, dy));
+        assert!(has_text(&engine, "PingNative Dashboard"));
+        // Navigating from the side menu closes the drawer automatically:
+        assert!(!has_text(&engine, "Login"));
+    }
+}

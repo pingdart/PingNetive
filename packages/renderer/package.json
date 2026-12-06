@@ -1,0 +1,11 @@
+{
+  "name": "@pingnative/renderer",
+  "version": "0.1.0",
+  "description": "Display-command renderer interfaces for Skia, Metal, Win32, and Web",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  }
+}

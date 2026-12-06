@@ -1,0 +1,14 @@
+{
+  "name": "@pingnative/compiler",
+  "version": "0.1.0",
+  "description": "TypeScript bridge to the Rust PingCompiler AOT binary",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0"
+  }
+}
