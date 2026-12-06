@@ -1489,10 +1489,11 @@ fn emit_int_or_bool_expr(expr: &ExprIr, ir: &ComponentIr) -> String {
         ExprIr::PropAccess { .. } | ExprIr::IndexAccess { .. } | ExprIr::ArrayMethod { .. } => {
             format!("({}).as_i64()", emit_expr_value(expr, ir))
         }
-        ExprIr::StrLen(inner) => format!(
-            "(({}).to_string().chars().count() as i64)",
-            emit_expr_display(inner, ir)
-        ),
+        ExprIr::StrLen(inner) => match inner.as_ref() {
+            ExprIr::Literal(StateValue::Text(s)) => format!("{}i64", s.chars().count()),
+            ExprIr::Literal(StateValue::Array(items)) => format!("{}i64", items.len()),
+            _ => format!("(({}).len() as i64)", emit_expr_value(inner, ir)),
+        },
         ExprIr::UnaryNeg(inner) => format!("-({})", emit_int_or_bool_expr(inner, ir)),
         ExprIr::Binary {
             op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod),
@@ -1613,9 +1614,8 @@ fn expr_uses_state_value(expr: &ExprIr) -> bool {
         | ExprIr::LocalVar(_)
         | ExprIr::RefGet(_)
         | ExprIr::EventValue => true,
-        ExprIr::UnaryNot(inner) | ExprIr::UnaryNeg(inner) | ExprIr::StrLen(inner) => {
-            expr_uses_state_value(inner)
-        }
+        ExprIr::UnaryNot(inner) | ExprIr::UnaryNeg(inner) => expr_uses_state_value(inner),
+        ExprIr::StrLen(inner) => !matches!(inner.as_ref(), ExprIr::Literal(_)),
         ExprIr::Binary { left, right, .. } | ExprIr::Nullish { left, right } => {
             expr_uses_state_value(left) || expr_uses_state_value(right)
         }

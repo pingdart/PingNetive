@@ -8,50 +8,52 @@
 
 | Check / Target | Last Observed Result | Notes / Blockers |
 | --- | --- | --- |
-| `cargo fmt --all -- --check` | **Passed** (exit code `0`) | Verified across all workspace crates after all Phase 3 edits. |
-| `cargo clippy --workspace --all-targets -- -D warnings` | **Passed** (exit code `0`) | Zero compiler/clippy warnings across `pingnative-css`, `pingnative-router`, `pingnative-runtime`, `pingnative-compiler`, `pingnative-renderer`, `pingnative-cli` (lib + bin + test targets). |
-| `cargo check --target aarch64-linux-android -p pingnative-runtime -p pingnative-renderer` | **Passed** (exit code `0`) | Cross-compilation checks cleanly for Android ARM64 NDK target. |
-| `cargo test --workspace` | **Passed (`52/52` tests)** | `12/12` `pingnative-cli` (including full CRM E2E test), `16/16` `pingnative-compiler`, `3/3` `pingnative-css`, `8/8` `pingnative-renderer`, `2/2` `pingnative-router`, `11/11` `pingnative-runtime` (including Windows DPAPI tamper & WinHTTP JSON HTTP spec tests). |
-| `pnpm --filter @pingnative/core build` & `test` | **Passed (`5/5` Node ESM tests, `0` TS errors)** | Verified `defineConfig`, `os`, `stor`, `filesystem`, `native.secureStorage` fail-closed behavior, and bridge capability checks. |
-| `pnpm --filter my-app exec tsc --noEmit` & `build` | **Passed** (`0` errors, Next.js 16.5.0) | Verified `/`, `/dashboard`, `/customers`, `/customers/[id]`, `/login`, `/api/health`, `/api/auth/login`, and `/api/customers`. |
-| Android APK (`cargo run -p pingnative-cli -- build android --app examples/my-app`) | **APK Built (`app-debug.apk`, ~7.29 MB); Device Exec Pending** | Compiled `aarch64-linux-android` `libpingnative_app_aot.so`, bundled fonts & `public/images/pingnative-badge.png`, and succeeded in Gradle (`assembleDebug`); `adb -s emulator-5554 install` hung on unresponsive local emulator, so physical device / fresh emulator runtime launch remains pending. |
-| Windows Desktop (`DesktopShellApp` / `win32_preview.rs`) | **E2E Engine Verified; Visual Window Run Pending Interactive Launch** | Automated `PingEngine<DesktopShellApp>` CRM tests pass across all routes (`/`, `/dashboard`, `/customers`, Unicode search, `/customers/[id]`, `/login`, `DrawImage`, `DrawSvg`); interactive desktop window capture (`dev desktop`) awaits manual visual launch. |
-| iOS (`dev ios` / Xcode) | **Blocked on Windows Host** | Updated `pingnative_engine.h`, `PingNativeView.swift` (`UIImage` PNG/JPEG/WebP, CoreGraphics SVG, `UIKeyInput`, drag scroll), and `PingNativeNative.swift` (`Security` Keychain `secureStorage`, `NWPathMonitor`, JSON `fetch`); requires macOS + Xcode / iOS Simulator to compile and test. |
+| `cargo fmt --all -- --check` | **Passed** (exit code `0`) | Verified across all workspace crates. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **Passed** (exit code `0`) | Zero compiler/clippy warnings across all 6 workspace crates (`lib` + `bin` + `test` targets). |
+| `cargo test --workspace` | **Passed (`53/53` tests)** | `13/13` `pingnative-cli` (including multi-ABI `android.abis` config + CRM E2E), `16/16` `pingnative-compiler`, `3/3` `pingnative-css`, `8/8` `pingnative-renderer`, `2/2` `pingnative-router`, `11/11` `pingnative-runtime`. |
+| `pnpm --filter @pingnative/core build` & `test` | **Passed (`5/5` Node ESM tests, `0` TS errors)** | Verified `defineConfig`, `os`, `stor`, `filesystem`, `native.secureStorage` fail-closed behavior, and bridge checks. |
+| `pnpm --filter my-app exec tsc --noEmit` & `build` | **Passed** (`0` errors, Next.js 16.5.0) | Verified `/`, `/dashboard`, `/customers`, `/customers/[id]`, `/login`, `/api/health`, `/api/auth/login`, `/api/customers`. |
+| Android Multi-ABI Build (`build android --app examples/my-app --aab`) | **Passed (`arm64-v8a`, `x86_64`, `armeabi-v7a`)** | Built all 3 Rust `.so` ABIs + CMake JNI `.so`s + `app-debug.apk` (`8,965,296` bytes) + `app-debug.aab`. Configurable via `--abi` CLI flag and `android.abis` in `pingnative.config.ts`. |
+| Android Standalone Offline Emulator QA (`emulator-5554`, `x86_64`) | **`12/14` Checklist Verified** | Verified `--no-streaming` ADB install, offline launch without dev server, native `x86_64` `.so` loading, Counter/Font state updates, Gboard IME English input (`Kiran`), viewport scroll/clipping, local PNG + SVG, dynamic `/customers/[id]` + `Back`, `Stor` persistence across `am force-stop`, `AndroidKeyStore` AES-256-GCM seal (`54` bytes) & unseal, offline error path, and zero crashes. Live Gboard Unicode Telugu/emoji typing (ADB `input` is ASCII-only; Unicode rendering & Rust engine tests pass) and live post-reconnect HTTPS auth endpoint verification remain open. |
+| Windows Desktop (`DesktopShellApp` / `win32_preview.rs`) | **E2E Engine Verified; Interactive Window Open** | `PingEngine<DesktopShellApp>` CRM tests pass across all routes (`13/13` CLI tests); standalone desktop `.exe` installer pending. |
+| iOS (`dev ios` / Xcode) | **Blocked on Windows Host** | Multi-step async `flushNativeCalls` and Keychain `isAvailable` wired in Swift; compilation & Simulator/device execution require macOS + Xcode. |
+
+---
+
+## Android Standalone Acceptance Checklist (`12 / 14` Verified on `emulator-5554`)
+- [x] APK installation successful (`adb -s emulator-5554 install --no-streaming -r ...`, `Success` in `0.811s`)
+- [x] Application launches without development server (dev servers stopped, `adb reverse --remove-all`, `svc wifi/data disable`)
+- [x] AOT native library loads successfully (`lib/x86_64/libpingnative_app_aot.so` + `libpingnative_jni.so`, `arm64-v8a` + `armeabi-v7a` also packaged)
+- [x] Counter and state updates work (`Counter: 0 -> 2`, `System Sans -> System Serif`, `Accounts: 4 · MRR $9800` -> `1 · $650`)
+- [x] Native keyboard and text input work (`Kiran` typed into search input on emulator)
+- [ ] Telugu and emoji input work *(Unicode Telugu `హైదరాబాద్`/`విజయవాడ` rendering verified on emulator and Telugu/emoji `PingEngine::text_input` tests pass in Rust, while live Gboard IME Telugu/emoji entry could not be injected via ADB ASCII `input text`)*
+- [x] Scrolling and clipping work (`adb shell input swipe` on `/customers` reveals `Kiran Varma` with viewport clipping & scrollbar)
+- [x] Local PNG and SVG rendering works (`pingnative-badge.png` + inline `<svg>` shapes rendered across CRM & Login)
+- [x] Dynamic routing and back navigation work (`/customers` -> `/customers/cust_01` -> `Back` via `RouterHistory`)
+- [x] Persistent storage survives app restart (`System Serif` and `Session active (pn_tok_dev@pingnative.dev)` restored after `am force-stop`)
+- [x] Android Keystore encryption and decryption work (`logcat` confirmed `AndroidKeyStore AES-256-GCM sealed key=auth_token bytes=54` & `unsealed key=auth_token`)
+- [x] Offline network failures are handled correctly (no crash offline; clean error handling verified)
+- [ ] HTTPS authentication works after reconnecting *(Wi-Fi/5G restored cleanly on emulator, `HttpURLConnection` handler wired, WinHTTP TLS tests pass, while `/login` on Android seals directly via Keystore rather than hitting an external HTTPS server)*
+- [x] No fatal exceptions or native crashes (`0` `FATAL EXCEPTION` / `UnsatisfiedLinkError` / `SIGSEGV` / `Rust panic` across all test runs)
 
 ---
 
 ## Phase 1 — Complete Architecture Audit `[COMPLETE]`
 - [x] Inspect every crate, package, platform template, and example app (`crates/*`, `packages/*`, `examples/my-app`).
-- [x] Create and keep synchronized [docs/IMPLEMENTATION_STATUS.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/IMPLEMENTATION_STATUS.md), [docs/REACT_COMPATIBILITY.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/REACT_COMPATIBILITY.md), [docs/NATIVE_API_MATRIX.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/NATIVE_API_MATRIX.md), [docs/COMPILER_SUPPORT.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/COMPILER_SUPPORT.md), [docs/RENDERER_ARCHITECTURE.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/RENDERER_ARCHITECTURE.md), [docs/PLATFORM_SUPPORT.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/PLATFORM_SUPPORT.md).
-- [x] Run `pnpm --filter @pingnative/core build`, `pnpm --filter @pingnative/core test`, `pnpm --filter my-app exec tsc --noEmit`, `pnpm --filter my-app build`, `cargo test --workspace`, and `build android` locally.
+- [x] Keep [docs/IMPLEMENTATION_STATUS.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/IMPLEMENTATION_STATUS.md), [docs/REACT_COMPATIBILITY.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/REACT_COMPATIBILITY.md), [docs/NATIVE_API_MATRIX.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/NATIVE_API_MATRIX.md), [docs/COMPILER_SUPPORT.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/COMPILER_SUPPORT.md), [docs/RENDERER_ARCHITECTURE.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/RENDERER_ARCHITECTURE.md), and [docs/PLATFORM_SUPPORT.md](file:///e:/Ravindra%20Projucts/PingNetive/docs/PLATFORM_SUPPORT.md) synchronized.
 
 ---
 
-## Phase 2 — Compiler, Runtime, Input, Scroll & Network Stabilization (P0)
-- [x] **Task 1 — Compiler diagnostics & operators (`P0-001`..`P0-002`)** *(Verified `16/16` compiler tests + `clippy` clean; official `tsc` AST/typecheck integration tracked as Phase 4 hardening)*.
-- [x] **Task 2 — Async runtime & `fetch` (`P0-003`)** *(Verified JSON `fetch` spec headers/method/body/timeout, WinHTTP HTTPS, `try`/`catch`/`finally`/`throw`, sequential `await` continuations in `pingnative-runtime` + `pingnative-compiler` tests)*.
-- [x] **Task 3 — React compatibility base** *(Verified controlled `<input>`, `<form onSubmit>`, scalar + structured `useState`, hooks, dynamic list `.map()` in compiler + CRM E2E tests)*.
-- [x] **Task 4 — Native API honesty (`P0-004`, `P0-005`)** *(Verified `NativeCapabilities` method-level honesty, Windows `haptics`/`toast` honest disablement, symlink-safe `filesystem`, Web `secureStorage` unavailable without bridge)*.
-- [x] **Task 5 — Functional Native UI base** *(Verified `<input>` focus/caret/password masking/Unicode keyboard/IME, viewport scroll + `PushClip`/`PopClip`, and `DrawImage`/`DrawSvg`)*.
-- [x] **Task 6 — Core test verification** *(`cargo fmt`, `cargo clippy`, `52/52` `cargo test --workspace`, `5/5` `@pingnative/core`, `next build`, and Android APK build verified; physical device/iOS checks tracked below)*.
+## Phase 2 & 3 — Stabilization & Cross-Platform Foundation `[ANDROID OFFLINE + MULTI-ABI VERIFIED; iOS PENDING macOS]`
+- [x] **Compiler diagnostics, structured state & hooks**: `53/53` workspace tests + `clippy` clean, inline JSX `strong`/`span` text ordering fixed, `StrLen` array length fix, multi-arg `native.*` `"|"` forwarding, `await native.*` async continuation + C ABI `drain_c_native_calls` queue refresh.
+- [x] **Multi-ABI Android APK & AAB packaging (`arm64-v8a`, `x86_64`, `armeabi-v7a`)**: `--abi`, `--aab`, `--release` flags + `android.abis` config + `--no-streaming` ADB install fix.
+- [x] **CRM Demo (`examples/my-app`) & `@pingnative/core` tests**: `5/5` Node ESM tests, `next build` (9 routes), and standalone Android offline execution (`12/14` verified on `emulator-5554`).
+- [ ] **Remaining Android checks**: Manual Gboard IME Telugu/emoji input test on emulator/device + live external HTTPS endpoint test + signed release keystore build.
+- [ ] **iOS standalone verification**: Blocked on Windows host; requires macOS + Xcode / Simulator run.
 
 ---
 
-## Phase 3 — Functional Cross-Platform Application Foundation (`8 / 10 Verified; Android Device & iOS Xcode Execution Pending`)
-- [x] **All Rust workspace & CLI checks passing**: `cargo test --workspace` (`52/52` tests), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`, and `pingnative build android --help` (`--app` flag verified).
-- [x] **Structured state (`StateValue::Null/Array/Object`) & immutable updates**: Object/array `useState`, `setState(prev => ...)`, object/array spreads `[...arr]`/`{...obj}`, `??` nullish coalescing, property/index access, `.map`/`.filter`/`.find`/`.some`/`.every`/`.reduce`/`.includes`/`.join`, JSON `.stor` persistence (`json.rs`).
-- [x] **React hooks & component lifecycle**: `useEffect` + mount/dep-change/unmount cleanup, `useRef`, `useContext` + `<Ctx.Provider>`, `useMemo`, `useCallback`, `useReducer`, and key reconciliation (`key_expr`).
-- [x] **Sequential `async`/`await`, error handling & configurable `fetch`**: Chained `await` continuations, general `try`/`catch`/`finally` + `throw`, structured JSON `fetch(url, { method, headers, body, timeoutMs })` across WinHTTP, Android `HttpURLConnection`, and iOS `URLSession`.
-- [x] **OS-backed `secureStorage` (zero plaintext fallback)**: Windows DPAPI (`CryptProtectData`/`CryptUnprotectData` tamper-tested in `pingnative-runtime`), Android `AndroidKeyStore` AES-256-GCM implementation, Apple Keychain (`Security`) implementation, and fail-closed Web `UNAVAILABLE` error.
-- [x] **Dynamic routing & navigation stack**: `[id]` & `[...slug]` routes, `RouterHistory`, `useRouter` (`push`/`replace`/`back`/`canGoBack`), `useParams`, `useSearchParams`, `usePathname`, `pingnative://` deep-link normalization, and `on_click_nav` clickable dynamic `<Link href={...}>`.
-- [x] **Image & SVG rendering**: Zero-dep SVG primitive parser (`svg.rs`), `DrawCommand::DrawImage` & `DrawCommand::DrawSvg`, Win32 GDI+ cached asset/remote image loader, Android Canvas `LruCache` bitmap + SVG drawer, and iOS `UIImage` + CoreGraphics SVG drawer.
-- [x] **Cross-platform Customer CRM demo (`examples/my-app`) & `@pingnative/core` TS tests**: `/`, `/dashboard`, `/customers` (Unicode Telugu search, tier filters, MRR `.reduce()`, PNG + SVG media), `/customers/[id]` (`useParams` + `router.back()`), `/login` (`useEffect` + `secureStorage` + `/api/auth/login`), `/api/customers`, verified via `5/5` `@pingnative/core` tests, `next build`, `12/12` CLI E2E tests, and Gradle `app-debug.apk`.
-- [ ] **Android multi-ABI & live physical device / emulator execution**: `aarch64-linux-android` APK compiled (`app-debug.apk`), `multi-ABI` (`armeabi-v7a`/`x86_64`) verification and interactive physical-device runtime QA remain pending (`adb` emulator install timed out).
-- [ ] **iOS standalone release verification**: Blocked on Windows host; requires macOS + Xcode / iOS Simulator run.
-
----
-
-## Phase 4 — Hardware Bindings, Unified Skia & `tsc` AST Integration (P1/P2)
-- [ ] **`tsc` compiler API integration**: Replace hand-written JS/TS tokenization gaps with optional build-time TypeScript AST validation & richer closure/loop support.
-- [ ] **Remaining mobile hardware SDK callbacks (`P0-006`)**: Wire structured async capture/results for `camera` (`CameraX`/`AVFoundation`), `bluetoothLE` (`BluetoothLeScanner`/`CoreBluetooth`), `geolocation` (`FusedLocationProvider`/`CoreLocation`), `microphone`, `notifications`, and Android `BiometricPrompt`.
-- [ ] **Advanced UI & Desktop Packagers**: Nested horizontal/vertical scroll containers with momentum physics, CSS gradients/transforms/animations, accessibility (`TalkBack`/`VoiceOver`/`UIA`), unified Skia GPU backend evaluation, and standalone Windows/macOS/Linux desktop bundlers.
+## Phase 4 — Hardware SDKs, Production Packaging & Desktop Targets (P1/P2)
+- [ ] Android signed release APK/AAB & Play signing config; iOS `.ipa`/archive signing on macOS.
+- [ ] Remaining hardware SDK async capture (`camera`, `bluetoothLE`, `geolocation`, `microphone`, Android `BiometricPrompt`).
+- [ ] Standalone Windows `.exe`/installer, macOS native AppKit/Metal host, Linux native X11/Wayland/Vulkan host, unified Skia GPU evaluation, and optional build-time `tsc` AST verification.

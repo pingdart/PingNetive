@@ -16,6 +16,8 @@ pub struct AppConfig {
     pub android_min_sdk: u32,
     pub android_target_sdk: u32,
     pub android_compile_sdk: u32,
+    pub android_abis: Vec<String>,
+    pub android_abis_configured: bool,
     pub firebase_enabled: bool,
     pub google_services_json: String,
     pub google_service_info_plist: String,
@@ -47,6 +49,8 @@ impl Default for AppConfig {
             android_min_sdk: 24,
             android_target_sdk: 35,
             android_compile_sdk: 35,
+            android_abis: vec!["arm64-v8a".into(), "x86_64".into(), "armeabi-v7a".into()],
+            android_abis_configured: false,
             firebase_enabled: false,
             google_services_json: "./google-services.json".into(),
             google_service_info_plist: "./GoogleService-Info.plist".into(),
@@ -124,6 +128,12 @@ pub fn load_app_config(app_dir: &Path) -> AppConfig {
         }
         if let Some(v) = extract_int_prop(&android, "compileSdk") {
             cfg.android_compile_sdk = v;
+        }
+        if let Some(abis) = extract_string_array(&android, "abis") {
+            if !abis.is_empty() {
+                cfg.android_abis = abis;
+                cfg.android_abis_configured = true;
+            }
         }
     }
 
@@ -392,6 +402,31 @@ export default defineConfig({
             cfg.native_permissions,
             vec!["camera", "bluetooth", "location", "biometrics"]
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_android_abis_array() {
+        let tmp =
+            std::env::temp_dir().join(format!("pingnative_cfg_abis_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("pingnative.config.ts"),
+            r#"
+export default defineConfig({
+  appName: "AbiApp",
+  targets: ["android"],
+  android: {
+    abis: ["arm64-v8a", "x86_64"],
+  },
+});
+"#,
+        )
+        .unwrap();
+        let cfg = load_app_config(&tmp);
+        assert!(cfg.android_abis_configured);
+        assert_eq!(cfg.android_abis, vec!["arm64-v8a", "x86_64"]);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

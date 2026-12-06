@@ -1076,8 +1076,10 @@ impl<A: NativeApp> PingEngine<A> {
         if let Some(ev) = reject_ev {
             any |= self.host.trigger(ev);
         }
-        if any {
+        self.host.pump_deferred();
+        if any || self.host.state.is_dirty() {
             self.relayout();
+            any = true;
         }
         any
     }

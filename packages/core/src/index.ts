@@ -33,6 +33,8 @@ export type NativePermissionName =
 
 export type PingTarget = "web" | "desktop" | "android" | "ios";
 
+export type AndroidAbi = "arm64-v8a" | "armeabi-v7a" | "x86_64";
+
 export type SafeAreaIconStyle = "dark" | "light" | "auto";
 
 export interface AppIconConfig {
@@ -118,6 +120,7 @@ export interface PingNativeConfig {
     minSdk?: number;
     targetSdk?: number;
     compileSdk?: number;
+    abis?: AndroidAbi[];
   };
   ios?: {
     deploymentTarget?: string;

@@ -51,6 +51,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
         .unwrap_or_else(|| app_dir.join(".pingnative").join("aot"));
 
     let device_flag = find_flag(&args, "--device")?.or(find_flag(&args, "-d")?);
+    let abi_flag = find_flag(&args, "--abi")?;
+    let aab_flag = args.iter().any(|a| a == "--aab");
+    let release_flag = args.iter().any(|a| a == "--release");
 
     match cmd {
         "devices" => {
@@ -113,7 +116,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 "android" => {
                     let cfg = load_app_config(&app_dir);
                     term_log::set_terminal_title(&format!("{} • Android", cfg.app_name));
-                    let apk = build_android_apk(&app_dir, &out_dir, &cfg)?;
+                    let apk = build_android_apk(
+                        &app_dir,
+                        &out_dir,
+                        &cfg,
+                        abi_flag.as_deref(),
+                        false,
+                        false,
+                    )?;
                     println!("Starting live UI server...");
                     let _ = io::stdout().flush();
                     let live_port = start_android_live_server(app_dir.clone())?;
@@ -153,7 +163,14 @@ fn run(args: Vec<String>) -> Result<(), String> {
             term_log::set_terminal_title(&format!("{} • Build ({target_label})", cfg.app_name));
             match target {
                 "android" => {
-                    let _ = build_android_apk(&app_dir, &out_dir, &cfg)?;
+                    let _ = build_android_apk(
+                        &app_dir,
+                        &out_dir,
+                        &cfg,
+                        abi_flag.as_deref(),
+                        aab_flag,
+                        release_flag,
+                    )?;
                     Ok(())
                 }
                 "desktop" | "ios" => {
@@ -197,10 +214,36 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
 }
 
+fn android_target_spec(abi: &str) -> Result<(&'static str, &'static str, &'static str), String> {
+    match abi {
+        "arm64-v8a" => Ok((
+            "aarch64-linux-android",
+            "arm64-v8a",
+            "aarch64-linux-android24-clang",
+        )),
+        "x86_64" => Ok((
+            "x86_64-linux-android",
+            "x86_64",
+            "x86_64-linux-android24-clang",
+        )),
+        "armeabi-v7a" => Ok((
+            "armv7-linux-androideabi",
+            "armeabi-v7a",
+            "armv7a-linux-androideabi24-clang",
+        )),
+        other => Err(format!(
+            "Unsupported Android ABI `{other}` (supported: arm64-v8a, x86_64, armeabi-v7a)"
+        )),
+    }
+}
+
 fn build_android_apk(
     app_dir: &Path,
     out_dir: &Path,
     cfg: &AppConfig,
+    abi_override: Option<&str>,
+    build_aab: bool,
+    release: bool,
 ) -> Result<Option<PathBuf>, String> {
     let _ = emit_app_from_dir(app_dir, out_dir, CompileTarget::Android)?;
 
@@ -213,7 +256,53 @@ fn build_android_apk(
         copy_dir_recursive(&template_dir, &android_out).map_err(|e| e.to_string())?;
         println!("Synced Android host project -> {}", android_out.display());
     }
-    apply_android_config(app_dir, &android_out, cfg)?;
+
+    let installed_targets = Command::new("rustup")
+        .args(["target", "list", "--installed"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let is_target_installed = |triple: &str| installed_targets.lines().any(|l| l.trim() == triple);
+
+    let explicit_abis = abi_override.is_some() || cfg.android_abis_configured;
+    let requested_abis: Vec<String> = if let Some(raw) = abi_override {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    } else {
+        cfg.android_abis.clone()
+    };
+    if requested_abis.is_empty() {
+        return Err("No Android ABIs specified (pass `--abi arm64-v8a,x86_64`).".into());
+    }
+
+    let mut targets_to_build = Vec::new();
+    for abi in &requested_abis {
+        let spec = android_target_spec(abi)?;
+        if is_target_installed(spec.0) {
+            targets_to_build.push(spec);
+        } else if explicit_abis {
+            return Err(format!(
+                "Android Rust target `{}` for ABI `{abi}` is not installed (run `rustup target add {}`).",
+                spec.0, spec.0
+            ));
+        }
+    }
+    if targets_to_build.is_empty() {
+        return Err(
+            "No installed Android Rust targets found (run `rustup target add aarch64-linux-android x86_64-linux-android`)."
+                .into(),
+        );
+    }
+
+    let selected_abis: Vec<String> = targets_to_build
+        .iter()
+        .map(|(_, abi, _)| (*abi).to_string())
+        .collect();
+    apply_android_config(app_dir, &android_out, cfg, &selected_abis)?;
     let public_src = app_dir.join("public");
     if public_src.is_dir() {
         let assets_public = android_out
@@ -225,35 +314,17 @@ fn build_android_apk(
         copy_dir_recursive(&public_src, &assets_public).map_err(|e| e.to_string())?;
     }
 
-    let mut targets_to_build = vec![(
-        "aarch64-linux-android",
-        "arm64-v8a",
-        "aarch64-linux-android24-clang",
-    )];
-    if let Ok(out) = Command::new("rustup")
-        .args(["target", "list", "--installed"])
-        .output()
-    {
-        let installed = String::from_utf8_lossy(&out.stdout);
-        if installed
-            .lines()
-            .any(|l| l.trim() == "armv7-linux-androideabi")
-        {
-            targets_to_build.push((
-                "armv7-linux-androideabi",
-                "armeabi-v7a",
-                "armv7a-linux-androideabi24-clang",
-            ));
-        }
-        if installed
-            .lines()
-            .any(|l| l.trim() == "x86_64-linux-android")
-        {
-            targets_to_build.push((
-                "x86_64-linux-android",
-                "x86_64",
-                "x86_64-linux-android24-clang",
-            ));
+    let jni_root = android_out
+        .join("app")
+        .join("src")
+        .join("main")
+        .join("jniLibs");
+    for known_abi in ["arm64-v8a", "x86_64", "armeabi-v7a"] {
+        if !selected_abis.iter().any(|a| a == known_abi) {
+            let stale_dir = jni_root.join(known_abi);
+            if stale_dir.is_dir() {
+                let _ = fs::remove_dir_all(stale_dir);
+            }
         }
     }
 
@@ -328,8 +399,17 @@ fn build_android_apk(
     if let Some(gradle_bin) = find_gradle_bin(&android_out) {
         println!("Running Gradle via {}...", gradle_bin.display());
         let _ = io::stdout().flush();
+        let variant = if release { "Release" } else { "Debug" };
+        let apk_task = format!("assemble{variant}");
+        let mut gradle_args = vec![apk_task.as_str()];
+        let bundle_task = format!("bundle{variant}");
+        if build_aab {
+            gradle_args.push(bundle_task.as_str());
+        }
+        gradle_args.push("--console=plain");
+
         let mut cmd = Command::new(&gradle_bin);
-        cmd.args(["assembleDebug", "--console=plain"])
+        cmd.args(&gradle_args)
             .stdin(Stdio::null())
             .current_dir(&android_out);
         if env::var_os("JAVA_HOME").is_none() {
@@ -346,17 +426,42 @@ fn build_android_apk(
         let g_status = cmd.status().map_err(|e| e.to_string())?;
         if !g_status.success() {
             return Err(format!(
-                "gradle assembleDebug exited with status {g_status}"
+                "gradle {} exited with status {g_status}",
+                gradle_args.join(" ")
             ));
         }
-        let apk = android_out
+        let variant_dir = if release { "release" } else { "debug" };
+        let apk_name = if release {
+            "app-release-unsigned.apk"
+        } else {
+            "app-debug.apk"
+        };
+        let apk_dir = android_out
             .join("app")
             .join("build")
             .join("outputs")
             .join("apk")
-            .join("debug")
-            .join("app-debug.apk");
-        println!("Built Android APK -> {}", apk.display());
+            .join(variant_dir);
+        let apk = if release && apk_dir.join("app-release.apk").is_file() {
+            apk_dir.join("app-release.apk")
+        } else {
+            apk_dir.join(apk_name)
+        };
+        println!(
+            "Built Android APK ({}) -> {}",
+            selected_abis.join(", "),
+            apk.display()
+        );
+        if build_aab {
+            let aab = android_out
+                .join("app")
+                .join("build")
+                .join("outputs")
+                .join("bundle")
+                .join(variant_dir)
+                .join(format!("app-{variant_dir}.aab"));
+            println!("Built Android AAB -> {}", aab.display());
+        }
         Ok(Some(apk))
     } else {
         println!(
@@ -834,7 +939,7 @@ fn install_and_launch_android_apk(
     println!("Reinstalling APK via {}...", adb.display());
     let _ = io::stdout().flush();
     let install_out = adb_command(&adb, adb_port)
-        .args(["-s", &serial, "install", "-r", "-d", "-t"])
+        .args(["-s", &serial, "install", "--no-streaming", "-r", "-d", "-t"])
         .arg(apk_path)
         .stdin(Stdio::null())
         .output()
@@ -857,7 +962,7 @@ fn install_and_launch_android_apk(
                 .stdin(Stdio::null())
                 .status();
             let retry_status = adb_command(&adb, adb_port)
-                .args(["-s", &serial, "install", "-r", "-d", "-t"])
+                .args(["-s", &serial, "install", "--no-streaming", "-r", "-d", "-t"])
                 .arg(apk_path)
                 .stdin(Stdio::null())
                 .status()
@@ -1072,7 +1177,12 @@ fn latest_app_source_mtime(app_dir: &Path) -> SystemTime {
     latest
 }
 
-fn apply_android_config(app_dir: &Path, android_out: &Path, cfg: &AppConfig) -> Result<(), String> {
+fn apply_android_config(
+    app_dir: &Path,
+    android_out: &Path,
+    cfg: &AppConfig,
+    selected_abis: &[String],
+) -> Result<(), String> {
     let font_assets = sync_android_fonts(app_dir, android_out, cfg)?;
     let kt_config = format!(
         r#"package dev.pingnative
@@ -1223,6 +1333,11 @@ object PingNativeAppConfig {{
     } else {
         ""
     };
+    let abi_filters = selected_abis
+        .iter()
+        .map(|a| format!("{a:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let app_gradle = format!(
         r#"plugins {{
     id("com.android.application")
@@ -1241,7 +1356,7 @@ android {{
         versionName = {ver_name:?}
 
         ndk {{
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf({abi_filters})
         }}
     }}
 
@@ -1776,7 +1891,7 @@ Usage:
   pingnative devices
   pingnative routes --app <path>
   pingnative compile --app <path> [--out <dir>]
-  pingnative dev <desktop|android> --app <path> [-d <device-id>]
-  pingnative build <desktop|android|ios> --app <path> [--out <dir>]"
+  pingnative dev <desktop|android> --app <path> [-d <device-id>] [--abi arm64-v8a,x86_64]
+  pingnative build <desktop|android|ios> --app <path> [--out <dir>] [--abi arm64-v8a,x86_64,armeabi-v7a] [--aab] [--release]"
     );
 }

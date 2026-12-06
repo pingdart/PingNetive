@@ -171,33 +171,7 @@ public final class PingNativeView: UIView, UIKeyInput {
         let logicalX = Float(pt.x - insets.left)
         let logicalY = Float(pt.y - insets.top)
         if pingnative_engine_touch_down(handle, logicalX, logicalY) {
-            let count = pingnative_engine_native_call_count(handle)
-            for idx in 0..<count {
-                let reqId = pingnative_engine_native_call_id(handle, idx)
-                if let mPtr = pingnative_engine_native_call_module(handle, idx),
-                   let fnPtr = pingnative_engine_native_call_method(handle, idx) {
-                    let modName = String(cString: mPtr)
-                    let fnName = String(cString: fnPtr)
-                    let arg = pingnative_engine_native_call_arg(handle, idx).map { String(cString: $0) } ?? ""
-                    PingNativeNative.dispatch(from: self, module: modName, method: fnName, arg: arg) { ok, valueText, errorText in
-                        if reqId > 0 {
-                            DispatchQueue.main.async { [weak self] in
-                                guard let self = self, let h = self.engineHandle else { return }
-                                let changed: Bool
-                                if let err = errorText {
-                                    changed = pingnative_engine_resolve_native_call(h, reqId, ok, valueText, err)
-                                } else {
-                                    changed = pingnative_engine_resolve_native_call(h, reqId, ok, valueText, nil)
-                                }
-                                if changed {
-                                    self.syncSystemBarFromEngine()
-                                    self.setNeedsDisplay()
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            flushNativeCalls(handle)
             syncSystemBarFromEngine()
             if pingnative_engine_has_focused_input(handle) {
                 becomeFirstResponder()
@@ -205,6 +179,37 @@ public final class PingNativeView: UIView, UIKeyInput {
                 resignFirstResponder()
             }
             setNeedsDisplay()
+        }
+    }
+
+    private func flushNativeCalls(_ handle: OpaquePointer) {
+        let count = pingnative_engine_native_call_count(handle)
+        for idx in 0..<count {
+            let reqId = pingnative_engine_native_call_id(handle, idx)
+            if let mPtr = pingnative_engine_native_call_module(handle, idx),
+               let fnPtr = pingnative_engine_native_call_method(handle, idx) {
+                let modName = String(cString: mPtr)
+                let fnName = String(cString: fnPtr)
+                let arg = pingnative_engine_native_call_arg(handle, idx).map { String(cString: $0) } ?? ""
+                PingNativeNative.dispatch(from: self, module: modName, method: fnName, arg: arg) { ok, valueText, errorText in
+                    if reqId > 0 {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self = self, let h = self.engineHandle else { return }
+                            let changed: Bool
+                            if let err = errorText {
+                                changed = pingnative_engine_resolve_native_call(h, reqId, ok, valueText, err)
+                            } else {
+                                changed = pingnative_engine_resolve_native_call(h, reqId, ok, valueText, nil)
+                            }
+                            if changed {
+                                self.syncSystemBarFromEngine()
+                                self.flushNativeCalls(h)
+                                self.setNeedsDisplay()
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

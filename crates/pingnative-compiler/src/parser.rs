@@ -1501,6 +1501,7 @@ impl<'a> Parser<'a> {
         let mut text_cursor = gt_tok.end;
         let mut text_segments = Vec::new();
         let mut children = Vec::new();
+        let mut inline_candidates: Vec<(usize, usize, JsxNodeIr)> = Vec::new();
 
         loop {
             if self.peek().kind == TokenKind::Eof {
@@ -1538,26 +1539,20 @@ impl<'a> Parser<'a> {
             if self.peek().kind == TokenKind::LAngle {
                 self.push_jsx_text(text_cursor, self.peek().start, &mut text_segments);
                 let child = self.parse_jsx_element()?;
-                let has_inline_text = text_segments.iter().any(|seg| match seg {
-                    TextSegmentIr::Literal(s) => !s.trim().is_empty(),
-                    TextSegmentIr::Expr(_) => true,
-                });
                 if child.tag == "__fragment__"
                     && child.condition.is_none()
                     && child.repeat.is_none()
                 {
                     children.extend(child.children);
-                } else if has_inline_text
-                    && matches!(
-                        child.tag.as_str(),
-                        "strong" | "b" | "em" | "i" | "code" | "small" | "span"
-                    )
-                    && child.on_click.is_none()
+                } else if matches!(
+                    child.tag.as_str(),
+                    "strong" | "b" | "em" | "i" | "code" | "small" | "span"
+                ) && child.on_click.is_none()
                     && child.navigate_to.is_none()
                     && child.condition.is_none()
                     && child.children.is_empty()
                 {
-                    text_segments.extend(child.text_segments);
+                    inline_candidates.push((children.len(), text_segments.len(), child));
                 } else {
                     children.push(child);
                 }
@@ -1638,6 +1633,39 @@ impl<'a> Parser<'a> {
                 None => {
                     self.contexts.remove(&cname);
                 }
+            }
+        }
+
+        if !inline_candidates.is_empty() {
+            let has_inline_text = text_segments.iter().any(|seg| match seg {
+                TextSegmentIr::Literal(s) => !s.trim().is_empty(),
+                TextSegmentIr::Expr(_) => true,
+            });
+            if has_inline_text {
+                let mut offset = 0usize;
+                for (_, seg_idx, node) in inline_candidates {
+                    let pos = (seg_idx + offset).min(text_segments.len());
+                    let count = node.text_segments.len();
+                    text_segments.splice(pos..pos, node.text_segments);
+                    offset += count;
+                }
+            } else {
+                let mut merged = Vec::with_capacity(children.len() + inline_candidates.len());
+                let mut cand_iter = inline_candidates.into_iter().peekable();
+                for (idx, child) in children.into_iter().enumerate() {
+                    while let Some((pos, _, _)) = cand_iter.peek() {
+                        if *pos <= idx {
+                            merged.push(cand_iter.next().unwrap().2);
+                        } else {
+                            break;
+                        }
+                    }
+                    merged.push(child);
+                }
+                for (_, _, node) in cand_iter {
+                    merged.push(node);
+                }
+                children = merged;
             }
         }
 
@@ -3011,6 +3039,26 @@ impl<'a> Parser<'a> {
                     if self.peek().kind == TokenKind::Semicolon {
                         self.bump();
                     }
+                } else if let Some((m, meth, arg)) = self.parse_native_call_parts() {
+                    if self.peek().kind == TokenKind::Semicolon {
+                        self.bump();
+                    }
+                    let sink = self.alloc_hidden_slot("__await_native");
+                    let cont_actions = self.parse_handler_stmts_until_rbrace()?;
+                    let cont_id = if cont_actions.is_empty() {
+                        None
+                    } else {
+                        Some(self.push_synthetic_event(cont_actions))
+                    };
+                    actions.push(HandlerActionIr::NativeAsyncToSlot {
+                        module: m,
+                        method: meth,
+                        arg,
+                        target_slot: sink,
+                        resolve_event: cont_id,
+                        reject_event: None,
+                    });
+                    break;
                 }
                 continue;
             }
@@ -3507,11 +3555,28 @@ impl<'a> Parser<'a> {
             let raw = self.src.get(start..self.pos_end(start)).unwrap_or("");
             let summary = extract_native_option_summary(raw);
             ExprIr::Literal(StateValue::Text(summary))
-        } else if let Ok(expr) = self.parse_expr() {
-            while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
-                self.bump();
+        } else if let Ok(first_expr) = self.parse_expr() {
+            if self.peek().kind == TokenKind::Comma {
+                let mut segs = vec![TextSegmentIr::Expr(first_expr)];
+                while self.peek().kind == TokenKind::Comma {
+                    self.bump(); // ,
+                    if let Ok(next_expr) = self.parse_expr() {
+                        segs.push(TextSegmentIr::Literal("|".into()));
+                        segs.push(TextSegmentIr::Expr(next_expr));
+                    } else {
+                        break;
+                    }
+                }
+                while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+                    self.bump();
+                }
+                ExprIr::Template(segs)
+            } else {
+                while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+                    self.bump();
+                }
+                first_expr
             }
-            expr
         } else {
             let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
             return Some((

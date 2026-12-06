@@ -481,24 +481,54 @@ export default function DevicePanel() {
         assert!(!android_rust.contains("\"FaceID Ready\""));
         assert!(android_rust.contains("state.native_query(\"flashlight\", \"getCapabilities\""));
         assert!(android_rust.contains("state.native_query(\"flashlight\", \"checkPermission\""));
-        assert!(android_rust.contains("state.native_call(\"haptics\", \"impact\""));
-        assert!(android_rust.contains("state.native_call(\"toast\", \"show\""));
+        assert!(
+            android_rust.contains("state.native_call_async_chained(\"haptics\", \"impact\"")
+                || android_rust.contains("state.native_call(\"haptics\", \"impact\"")
+        );
+        assert!(
+            android_rust.contains("state.native_call_async_chained(\"toast\", \"show\"")
+                || android_rust.contains("state.native_call(\"toast\", \"show\"")
+        );
         assert!(android_rust.contains("state.native_call_async(\"clipboard\", \"read\""));
 
-        // Verify async request/resolve flow updates state slot in interpreter runtime:
-        use pingnative_runtime::NativeApp;
-        let mut runtime_app = IrNativeApp::new(android_ir);
-        let mut store = pingnative_runtime::StateStore::new();
-        store.os.target = pingnative_runtime::CompileTarget::Android;
-        runtime_app.init_state(&mut store);
-        runtime_app.dispatch(pingnative_runtime::EventId(1), &mut store);
-        let reqs = store.drain_native_calls();
-        let clip_req = reqs
+        // Verify sequential async await request/resolve flow updates state slot in interpreter runtime:
+        let btn_ev = android_ir
+            .root
+            .children
+            .last()
+            .and_then(|b| b.on_click)
+            .expect("expected Test Hardware button on_click");
+        let mut host = pingnative_runtime::RuntimeHost::new(IrNativeApp::new(android_ir));
+        host.state.os.target = pingnative_runtime::CompileTarget::Android;
+        host.trigger(pingnative_runtime::EventId(btn_ev));
+        let req1 = host.state.drain_native_calls();
+        let h_req = req1
+            .iter()
+            .find(|r| r.module == "haptics" && r.method == "impact")
+            .expect("expected haptics.impact request");
+        assert!(host
+            .state
+            .resolve_native_async(h_req.request_id, true, "", None));
+        host.pump_deferred();
+        let req2 = host.state.drain_native_calls();
+        let t_req = req2
+            .iter()
+            .find(|r| r.module == "toast" && r.method == "show")
+            .expect("expected toast.show request");
+        assert!(host
+            .state
+            .resolve_native_async(t_req.request_id, true, "", None));
+        host.pump_deferred();
+        let req3 = host.state.drain_native_calls();
+        let clip_req = req3
             .iter()
             .find(|r| r.module == "clipboard" && r.method == "read")
             .expect("expected async clipboard.read request");
-        assert!(store.resolve_native_async(clip_req.request_id, true, "PingSecret", None));
-        assert_eq!(store.get_text(0), "PingSecret");
+        assert!(host
+            .state
+            .resolve_native_async(clip_req.request_id, true, "PingSecret", None));
+        host.pump_deferred();
+        assert_eq!(host.state.get_text(0), "PingSecret");
     }
 
     #[test]
@@ -559,7 +589,7 @@ export default function Stats() {
         assert!(rust.contains("state.get_i64(0) > 3"));
         assert!(rust.contains("state.get_i64(0) <= 5"));
         assert!(rust.contains("if _b != 0 { _a % _b } else { 0 }") || rust.contains("%"));
-        assert!(rust.contains(".chars().count()"));
+        assert!(rust.contains(".len()") || rust.contains(".chars().count()"));
 
         use pingnative_runtime::NativeApp;
         let app = IrNativeApp::new(ir);

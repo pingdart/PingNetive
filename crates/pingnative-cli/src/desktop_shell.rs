@@ -798,6 +798,7 @@ mod tests {
         let (cx, cy) = button_center(&engine, "Customers");
         assert!(engine.touch_down(cx, cy));
         assert!(has_text(&engine, "Customer CRM"));
+        assert!(has_text(&engine, "Accounts: 4"));
         assert!(has_text(&engine, "Ananya Rao"));
         assert!(has_text(&engine, "Marcus Chen"));
         assert!(has_text(&engine, "Kiran Varma"));
@@ -840,6 +841,7 @@ mod tests {
         assert!(engine.touch_down(vx, vy));
         assert!(has_text(&engine, "Ananya Rao"));
         assert!(has_text(&engine, "Deccan Cloud Systems"));
+        assert!(has_text(&engine, "Customer ID") && has_text(&engine, "cust_01"));
         assert!(has_text(&engine, "4200"));
         assert!(engine.commands().iter().any(|c| matches!(
             c,
@@ -854,6 +856,7 @@ mod tests {
         let (bx, by) = button_center(&engine, "Back");
         assert!(engine.touch_down(bx, by));
         assert!(has_text(&engine, "Customer CRM"));
+        assert!(has_text(&engine, "Accounts: 4"));
 
         // 5. Navigate to Login, sign in, and sign out
         let (lx, ly) = button_center(&engine, "Login");

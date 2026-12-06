@@ -486,12 +486,14 @@ impl EngineHandle {
         let mut engine = PingEngine::new(app, width, height);
         let frame = CFrameBuffer::from_commands(engine.commands());
         let bar = CSystemBarStyle::from(engine.active_system_bar());
-        Box::into_raw(Box::new(Self {
+        let mut handle = Self {
             engine: Box::new(engine),
             frame,
             bar,
             native_calls: Vec::new(),
-        }))
+        };
+        drain_c_native_calls(&mut handle);
+        Box::into_raw(Box::new(handle))
     }
 }
 
@@ -512,6 +514,22 @@ pub unsafe extern "C" fn pingnative_engine_resize(
     }
 }
 
+fn drain_c_native_calls(h: &mut EngineHandle) {
+    h.native_calls = h
+        .engine
+        .drain_native_calls()
+        .into_iter()
+        .map(|c| {
+            (
+                c.request_id,
+                CString::new(c.module).unwrap_or_default(),
+                CString::new(c.method).unwrap_or_default(),
+                CString::new(c.arg).unwrap_or_default(),
+            )
+        })
+        .collect();
+}
+
 /// Dispatches a pointer-down event at `(x, y)` and drains queued native calls.
 ///
 /// # Safety
@@ -524,19 +542,7 @@ pub unsafe extern "C" fn pingnative_engine_touch_down(
 ) -> bool {
     if let Some(h) = unsafe { handle.as_mut() } {
         let changed = h.engine.touch_down(x, y);
-        h.native_calls = h
-            .engine
-            .drain_native_calls()
-            .into_iter()
-            .map(|c| {
-                (
-                    c.request_id,
-                    CString::new(c.module).unwrap_or_default(),
-                    CString::new(c.method).unwrap_or_default(),
-                    CString::new(c.arg).unwrap_or_default(),
-                )
-            })
-            .collect();
+        drain_c_native_calls(h);
         if changed {
             h.frame = h.engine.snapshot();
             h.bar = h.engine.system_bar();
@@ -786,8 +792,10 @@ pub unsafe extern "C" fn pingnative_engine_resolve_native_call(
         let changed = h
             .engine
             .resolve_native_async(request_id, ok, &val, err.as_deref());
+        drain_c_native_calls(h);
         if changed {
             h.frame = h.engine.snapshot();
+            h.bar = h.engine.system_bar();
         }
         return changed;
     }

@@ -35,13 +35,13 @@ export default function CustomerDetailPage() {
 
       <div className="mt-5 flex flex-col gap-2 rounded-lg bg-slate-50 p-4 text-sm text-slate-700">
         <div>
-          <strong>Customer ID:</strong> {customer.id}
+          <strong>Customer ID :</strong> {customer.id}
         </div>
         <div>
-          <strong>Tier:</strong> {customer.tier} ({customer.status})
+          <strong>Tier :</strong> {customer.tier} ({customer.status})
         </div>
         <div>
-          <strong>City:</strong> {customer.city}
+          <strong>City :</strong> {customer.city}
         </div>
         <div>
           <strong>Email:</strong> {customer.email}

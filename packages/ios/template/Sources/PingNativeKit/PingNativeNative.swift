@@ -318,6 +318,8 @@ public enum PingNativeNative {
             let status = SecItemDelete(query as CFDictionary)
             let ok = (status == errSecSuccess || status == errSecItemNotFound)
             onResult(ok, ok ? "true" : "false", ok ? nil : "HARDWARE_ERROR: Keychain delete OSStatus \(status)")
+        case "isAvailable":
+            onResult(true, "true", nil)
         case "clear":
             let query: [CFString: Any] = [
                 kSecClass: kSecClassGenericPassword,

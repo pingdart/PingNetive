@@ -656,6 +656,7 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                 tele.networkType,
                 tele.clipboardText,
             )
+            flushEngineNativeCalls()
         } else {
             PingNativeBridge.nativeResize(engineHandle, logicalW, logicalH)
         }
@@ -943,6 +944,7 @@ class PingNativeSurfaceView(context: Context) : View(context) {
                     post {
                         if (engineHandle != 0L && PingNativeBridge.nativeResolveCall(engineHandle, reqId, ok, valueText, errorText)) {
                             syncSystemBarFromEngine()
+                            flushEngineNativeCalls()
                             invalidate()
                         }
                     }

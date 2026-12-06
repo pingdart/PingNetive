@@ -495,6 +495,10 @@ object PingNativeNativeFeatures {
         try {
             val prefs = context.getSharedPreferences(SECURE_PREFS_NAME, Context.MODE_PRIVATE)
             when (method) {
+                "isAvailable" -> {
+                    getOrCreateKeystoreSecretKey()
+                    onResult?.invoke(true, "true", null)
+                }
                 "set" -> {
                     val parts = arg.split("|", limit = 2)
                     val key = parts.getOrElse(0) { "" }.trim()
@@ -513,6 +517,7 @@ object PingNativeNativeFeatures {
                     System.arraycopy(ciphertext, 0, combined, 1 + iv.size, ciphertext.size)
                     val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
                     prefs.edit().putString(key, encoded).apply()
+                    Log.i(TAG, "AndroidKeyStore AES-256-GCM sealed key=$key bytes=${combined.size}")
                     onResult?.invoke(true, "true", null)
                 }
                 "get" -> {
@@ -536,6 +541,7 @@ object PingNativeNativeFeatures {
                     val spec = GCMParameterSpec(128, raw, 1, ivLen)
                     cipher.init(Cipher.DECRYPT_MODE, getOrCreateKeystoreSecretKey(), spec)
                     val plain = cipher.doFinal(raw, 1 + ivLen, raw.size - 1 - ivLen)
+                    Log.i(TAG, "AndroidKeyStore AES-256-GCM unsealed key=$key")
                     onResult?.invoke(true, String(plain, Charsets.UTF_8), null)
                 }
                 "has" -> {

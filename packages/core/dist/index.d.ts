@@ -4,6 +4,7 @@ export { stor, storage, type PingStorage, type StorPrimitive } from "./stor.js";
 export { native, NativeApiError, type NativeCapabilities, type NativeErrorCode, type NativeModuleBase, type NativeSupportLevel, type PermissionResult, type PermissionState, type PingNativeBridgeHandler, type PingNativeModules, } from "./native/index.js";
 export type NativePermissionName = "camera" | "microphone" | "photos" | "bluetooth" | "location" | "backgroundLocation" | "notifications" | "biometrics" | "nfc" | "contacts" | "calendar" | "storage" | "phone" | "sms";
 export type PingTarget = "web" | "desktop" | "android" | "ios";
+export type AndroidAbi = "arm64-v8a" | "armeabi-v7a" | "x86_64";
 export type SafeAreaIconStyle = "dark" | "light" | "auto";
 export interface AppIconConfig {
     /** Path relative to project root to a custom app icon PNG/WebP (e.g. "./assets/icon.png"). */
@@ -84,6 +85,7 @@ export interface PingNativeConfig {
         minSdk?: number;
         targetSdk?: number;
         compileSdk?: number;
+        abis?: AndroidAbi[];
     };
     ios?: {
         deploymentTarget?: string;

@@ -34,7 +34,12 @@ export default function LoginPage() {
       const hasSecure = await native.secureStorage.isAvailable();
       if (hasSecure) {
         await native.secureStorage.set("auth_token", nextToken);
-        setApiNotice("Token sealed in OS secure storage.");
+        const unsealed = await native.secureStorage.get("auth_token");
+        if (unsealed === nextToken) {
+          setApiNotice("Token sealed & verified in OS secure storage.");
+        } else {
+          setApiNotice("Token sealed in OS secure storage.");
+        }
       } else {
         const res = await fetch("/api/auth/login", {
           method: "POST",
