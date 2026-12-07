@@ -30,6 +30,7 @@ type HPEN = *mut c_void;
 type HFONT = *mut c_void;
 type HGDIOBJ = *mut c_void;
 type HCURSOR = *mut c_void;
+type HICON = *mut c_void;
 type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
@@ -50,7 +51,15 @@ const WM_TIMER: UINT = 0x0113;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_MOUSEWHEEL: UINT = 0x020A;
 const WM_GETOBJECT: UINT = 0x003D;
+const WM_SETICON: UINT = 0x0080;
 const WM_DPICHANGED: UINT = 0x02E0;
+const ICON_SMALL: WPARAM = 0;
+const ICON_BIG: WPARAM = 1;
+const IMAGE_ICON: UINT = 1;
+const LR_LOADFROMFILE: UINT = 0x0010;
+const LR_DEFAULTSIZE: UINT = 0x0040;
+const SM_CXICON: i32 = 11;
+const SM_CXSMICON: i32 = 49;
 const VK_BACK: WPARAM = 0x08;
 const VK_TAB: WPARAM = 0x09;
 const VK_RETURN: WPARAM = 0x0D;
@@ -184,6 +193,26 @@ extern "system" {
         uFlags: UINT,
     ) -> BOOL;
     fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
+    fn LoadImageW(
+        hInst: HINSTANCE,
+        name: *const u16,
+        img_type: UINT,
+        cx: i32,
+        cy: i32,
+        fu_load: UINT,
+    ) -> *mut c_void;
+    fn CreateIconFromResourceEx(
+        presbits: *const u8,
+        dwResSize: DWORD,
+        fIcon: BOOL,
+        dwVer: DWORD,
+        cxDesired: i32,
+        cyDesired: i32,
+        Flags: UINT,
+    ) -> HICON;
+    fn DestroyIcon(hIcon: HICON) -> BOOL;
+    fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    fn GetSystemMetrics(nIndex: i32) -> i32;
     fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
     fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: UINT, lpTimerFunc: *const c_void) -> usize;
@@ -273,6 +302,8 @@ type FnGdipLoadImageFromFile = unsafe extern "system" fn(*const u16, *mut *mut c
 type FnGdipLoadImageFromStream = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
 type FnGdipDrawImageRect =
     unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
+type FnGdipCreateHICONFromBitmap = unsafe extern "system" fn(*mut c_void, *mut HICON) -> i32;
+type FnGdipDisposeImage = unsafe extern "system" fn(*mut c_void) -> i32;
 
 struct GdiPlusApi {
     token: usize,
@@ -300,6 +331,8 @@ struct GdiPlusApi {
     load_image_file: FnGdipLoadImageFromFile,
     load_image_stream: FnGdipLoadImageFromStream,
     draw_image_rect: FnGdipDrawImageRect,
+    create_hicon_from_bitmap: Option<FnGdipCreateHICONFromBitmap>,
+    dispose_image: Option<FnGdipDisposeImage>,
 }
 
 impl GdiPlusApi {
@@ -356,6 +389,27 @@ impl GdiPlusApi {
             load_image_file: load_sym!("GdipLoadImageFromFile", FnGdipLoadImageFromFile),
             load_image_stream: load_sym!("GdipLoadImageFromStream", FnGdipLoadImageFromStream),
             draw_image_rect: load_sym!("GdipDrawImageRect", FnGdipDrawImageRect),
+            create_hicon_from_bitmap: {
+                let ptr = GetProcAddress(hmod, c"GdipCreateHICONFromBitmap".as_ptr().cast());
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<
+                        *const c_void,
+                        FnGdipCreateHICONFromBitmap,
+                    >(ptr))
+                }
+            },
+            dispose_image: {
+                let ptr = GetProcAddress(hmod, c"GdipDisposeImage".as_ptr().cast());
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, FnGdipDisposeImage>(
+                        ptr,
+                    ))
+                }
+            },
         })
     }
 
@@ -1594,6 +1648,7 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
 
     unsafe {
         let hinstance = GetModuleHandleW(null());
+        let (hicon_big, hicon_small) = load_or_create_window_icons(hinstance, state_gdip(state));
         let class_name = to_wide("PingNativePreviewWindow");
         let title_w = to_wide(title);
 
@@ -1603,7 +1658,7 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: null_mut(),
+            hIcon: hicon_big,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
@@ -1625,6 +1680,12 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
             hinstance,
             null_mut(),
         );
+        if !hicon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big as LPARAM);
+        }
+        if !hicon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small as LPARAM);
+        }
 
         let live_scale = query_window_dpi_scale(hwnd);
         if let Some(st) = (state).as_mut() {
@@ -1730,7 +1791,245 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
                 DispatchMessageW(msg.as_ptr());
             }
         }
+        if !hicon_small.is_null() && hicon_small != hicon_big {
+            DestroyIcon(hicon_small);
+        }
+        if !hicon_big.is_null() {
+            DestroyIcon(hicon_big);
+        }
     }
+}
+
+unsafe fn state_gdip(state: *mut WindowState) -> Option<&'static GdiPlusApi> {
+    state.as_ref().and_then(|s| s.gdip.as_ref())
+}
+
+unsafe fn load_or_create_window_icons(
+    hinstance: HINSTANCE,
+    gdip: Option<&GdiPlusApi>,
+) -> (HICON, HICON) {
+    let big_px = GetSystemMetrics(SM_CXICON).max(32);
+    let small_px = GetSystemMetrics(SM_CXSMICON).max(16);
+
+    // 1. Embedded PE resource #1 (present in standalone `pingnative build windows` executables).
+    if !hinstance.is_null() {
+        let res_id = std::ptr::without_provenance::<u16>(1);
+        let big = LoadImageW(
+            hinstance,
+            res_id,
+            IMAGE_ICON,
+            big_px,
+            big_px,
+            LR_DEFAULTSIZE,
+        );
+        let small = LoadImageW(
+            hinstance,
+            res_id,
+            IMAGE_ICON,
+            small_px,
+            small_px,
+            LR_DEFAULTSIZE,
+        );
+        if !big.is_null() && !small.is_null() {
+            return (big, small);
+        }
+        if !big.is_null() {
+            return (big, big);
+        }
+        if !small.is_null() {
+            let _ = DestroyIcon(small);
+        }
+    }
+
+    // 2. Runtime icon file override (`PINGNATIVE_APP_ICON`, `<exe>/app.ico`, `<exe>/app-icon.png`, `<asset_root>/app-icon.png`).
+    let mut candidates = Vec::new();
+    if let Ok(env_path) = std::env::var("PINGNATIVE_APP_ICON") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            candidates.push(std::path::PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("app.ico"));
+            candidates.push(dir.join("app-icon.png"));
+        }
+    }
+    if let Ok(root) = std::env::var("PINGNATIVE_ASSET_ROOT") {
+        let r = std::path::PathBuf::from(root);
+        candidates.push(r.join("app.ico"));
+        candidates.push(r.join("app-icon.png"));
+    }
+
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let is_ico = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ico"));
+        if is_ico {
+            let wide = to_wide(&path.to_string_lossy());
+            let big = LoadImageW(
+                null_mut(),
+                wide.as_ptr(),
+                IMAGE_ICON,
+                big_px,
+                big_px,
+                LR_LOADFROMFILE,
+            );
+            let small = LoadImageW(
+                null_mut(),
+                wide.as_ptr(),
+                IMAGE_ICON,
+                small_px,
+                small_px,
+                LR_LOADFROMFILE,
+            );
+            if !big.is_null() || !small.is_null() {
+                return (
+                    if !big.is_null() { big } else { small },
+                    if !small.is_null() { small } else { big },
+                );
+            }
+        } else if let Some(gp) = gdip {
+            if let Some(create_hicon) = gp.create_hicon_from_bitmap {
+                let wide = to_wide(&path.to_string_lossy());
+                let mut bmp: *mut c_void = null_mut();
+                if (gp.load_image_file)(wide.as_ptr(), &mut bmp) == 0 && !bmp.is_null() {
+                    let mut hicon: HICON = null_mut();
+                    let status = create_hicon(bmp, &mut hicon);
+                    if let Some(dispose) = gp.dispose_image {
+                        let _ = dispose(bmp);
+                    }
+                    if status == 0 && !hicon.is_null() {
+                        return (hicon, hicon);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Built-in PingNative default vector-rendered icon (guarantees non-blank `HICON` everywhere).
+    let big = create_default_pn_hicon(big_px as u32);
+    let small = create_default_pn_hicon(small_px as u32);
+    (big, if !small.is_null() { small } else { big })
+}
+
+unsafe fn create_default_pn_hicon(size: u32) -> HICON {
+    let w = size.clamp(16, 128) as usize;
+    let sf = w as f32;
+    let cx = sf * 0.5;
+    let cy = sf * 0.5;
+    let and_stride = w.div_ceil(32) * 4;
+    let mut dib = Vec::with_capacity(40 + w * w * 4 + and_stride * w);
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&(w as i32).to_le_bytes());
+    dib.extend_from_slice(&((w * 2) as i32).to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&((w * w * 4 + and_stride * w) as u32).to_le_bytes());
+    dib.extend_from_slice(&[0u8; 16]);
+
+    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len2 = vx * vx + vy * vy;
+        let t = if len2 > 0.0 {
+            (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = px - (ax + t * vx);
+        let dy = py - (ay + t * vy);
+        (dx * dx + dy * dy).sqrt()
+    };
+
+    let mut rgba_pixels = vec![0u8; w * w * 4];
+    for py in 0..w {
+        for px in 0..w {
+            let x = px as f32 + 0.5;
+            let y = py as f32 + 0.5;
+            let t = ((x + y) / (2.0 * sf)).clamp(0.0, 1.0);
+            let margin = sf * 0.05;
+            let rad = sf * 0.22;
+            let half = sf * 0.5 - margin - rad;
+            let dx = (x - cx).abs() - half;
+            let dy = (y - cy).abs() - half;
+            let sd = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - rad;
+            let bg_a = (1.0 - sd).clamp(0.0, 1.0);
+            if bg_a <= 0.0 {
+                continue;
+            }
+            let boost = 1.08 - t * 0.20;
+            let mut r = (37.0 * boost).clamp(0.0, 255.0);
+            let mut g = (99.0 * boost).clamp(0.0, 255.0);
+            let mut b = (235.0 * boost).clamp(0.0, 255.0);
+
+            // White 'PN' monogram + subtle ping arc
+            let scale = sf * 0.78;
+            let nx = (x - cx) / scale + 0.02;
+            let ny = (y - cy) / scale + 0.03;
+            let gx_p = (nx + 0.155) / 0.105;
+            let gy = ny / 0.175;
+            let p_d = seg_dist(gx_p, gy, -0.8, -1.0, -0.8, 1.0)
+                .min(seg_dist(gx_p, gy, -0.8, -1.0, 0.25, -1.0))
+                .min(seg_dist(gx_p, gy, -0.8, 0.05, 0.25, 0.05))
+                .min(if gx_p >= 0.25 {
+                    ((gx_p - 0.25).hypot(gy + 0.475) - 0.525).abs()
+                } else {
+                    9.0
+                });
+            let gx_n = (nx - 0.145) / 0.105;
+            let n_d = seg_dist(gx_n, gy, -0.8, -1.0, -0.8, 1.0)
+                .min(seg_dist(gx_n, gy, -0.8, -1.0, 0.8, 1.0))
+                .min(seg_dist(gx_n, gy, 0.8, -1.0, 0.8, 1.0));
+            let aa = (1.15 / scale).max(0.01) / 0.105;
+            let stroke = 0.036 / 0.105;
+            let fg_cov = (1.0 - (p_d.min(n_d) - stroke) / aa).clamp(0.0, 1.0);
+            if fg_cov > 0.0 {
+                r = r + (255.0 - r) * fg_cov;
+                g = g + (255.0 - g) * fg_cov;
+                b = b + (255.0 - b) * fg_cov;
+            }
+            let idx = (py * w + px) * 4;
+            rgba_pixels[idx] = r.round() as u8;
+            rgba_pixels[idx + 1] = g.round() as u8;
+            rgba_pixels[idx + 2] = b.round() as u8;
+            rgba_pixels[idx + 3] = (bg_a * 255.0).round() as u8;
+        }
+    }
+
+    for y in (0..w).rev() {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            dib.push(rgba_pixels[idx + 2]);
+            dib.push(rgba_pixels[idx + 1]);
+            dib.push(rgba_pixels[idx]);
+            dib.push(rgba_pixels[idx + 3]);
+        }
+    }
+    for y in (0..w).rev() {
+        let mut row = vec![0u8; and_stride];
+        for x in 0..w {
+            if rgba_pixels[(y * w + x) * 4 + 3] == 0 {
+                row[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        dib.extend_from_slice(&row);
+    }
+
+    CreateIconFromResourceEx(
+        dib.as_ptr(),
+        dib.len() as DWORD,
+        1,
+        0x0003_0000,
+        w as i32,
+        w as i32,
+        0,
+    )
 }
 
 #[cfg(test)]
@@ -1832,6 +2131,19 @@ mod tests {
             SelectObject(mem_dc, old_bmp);
             DeleteObject(dib);
             DeleteDC(mem_dc);
+        }
+    }
+
+    #[test]
+    fn creates_valid_default_win32_hicon_big_and_small() {
+        unsafe {
+            let (big, small) = load_or_create_window_icons(null_mut(), None);
+            assert!(!big.is_null(), "expected non-null Win32 ICON_BIG");
+            assert!(!small.is_null(), "expected non-null Win32 ICON_SMALL");
+            if small != big {
+                DestroyIcon(small);
+            }
+            DestroyIcon(big);
         }
     }
 }

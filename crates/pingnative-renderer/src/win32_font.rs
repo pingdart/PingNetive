@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -246,18 +246,19 @@ fn build_custom_dwrite_collection() -> Option<Arc<ComPtr>> {
         return None;
     }
     unsafe {
-        type FnCreateBuilder = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
-        type FnCreateFontFileRef = unsafe extern "system" fn(
+        type FnCreateFontFileReference = unsafe extern "system" fn(
             *mut c_void,
             *const u16,
             *const c_void,
             *mut *mut c_void,
         ) -> HRESULT;
+        type FnCreateBuilder = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
         type FnAddFontFile = unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT;
         type FnCreateSet = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
         type FnCreateCollection =
             unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
 
+        let create_font_file: FnCreateFontFileReference = dw.factory.vtable_fn(7);
         let create_builder: FnCreateBuilder = f3.vtable_fn(36);
         let mut raw_builder = null_mut();
         if create_builder(f3.as_ptr(), &mut raw_builder) < 0 {
@@ -265,14 +266,19 @@ fn build_custom_dwrite_collection() -> Option<Arc<ComPtr>> {
         }
         let builder = ComPtr::from_raw(raw_builder)?;
         let builder1 = builder.query_interface(&IID_IDWRITE_FONT_SET_BUILDER1)?;
-        let create_file_ref: FnCreateFontFileRef = dw.factory.vtable_fn(7);
         let add_file: FnAddFontFile = builder1.vtable_fn(7);
         let mut added_any = false;
         for wide_path in &paths {
-            let mut raw_ff = null_mut();
-            if create_file_ref(dw.factory.as_ptr(), wide_path.as_ptr(), null(), &mut raw_ff) >= 0 {
-                if let Some(ff) = ComPtr::from_raw(raw_ff) {
-                    if add_file(builder1.as_ptr(), ff.as_ptr()) >= 0 {
+            let mut raw_file = null_mut();
+            if create_font_file(
+                dw.factory.as_ptr(),
+                wide_path.as_ptr(),
+                null_mut(),
+                &mut raw_file,
+            ) >= 0
+            {
+                if let Some(font_file) = ComPtr::from_raw(raw_file) {
+                    if add_file(builder1.as_ptr(), font_file.as_ptr()) >= 0 {
                         added_any = true;
                     }
                 }
@@ -753,10 +759,16 @@ mod tests {
 
     #[test]
     fn directwrite_initializes_and_measures_rupee_fallback() {
-        let plain =
-            measure_text_gdi_with_font("Plan 499 INR", 14.0, false, None).expect("dwrite plan");
+        let sample_otf = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/my-app/public/fonts/MagettasDEMO.otf");
+        if sample_otf.is_file() {
+            register_custom_font_files(&[sample_otf.as_path()], Some("Magettas DEMO"));
+        }
+        let plain = measure_text_gdi_with_font("Plan 499 INR", 14.0, false, Some("Magettas DEMO"))
+            .expect("dwrite plan");
         let with_rupee =
-            measure_text_gdi_with_font("Plan ₹499 INR", 14.0, false, None).expect("dwrite rupee");
+            measure_text_gdi_with_font("Plan ₹499 INR", 14.0, false, Some("Magettas DEMO"))
+                .expect("dwrite rupee");
         assert!(
             with_rupee.0 > plain.0,
             "Expected ₹ glyph fallback to contribute width: with_rupee={} vs plain={}",
@@ -764,24 +776,5 @@ mod tests {
             plain.0
         );
         assert!(with_rupee.1 > 10.0);
-
-        let otf = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("examples")
-            .join("my-app")
-            .join("public")
-            .join("fonts")
-            .join("MagettasDEMO.otf");
-        if otf.is_file() {
-            register_custom_font_files(&[otf.as_path()], Some("Magettas DEMO"));
-            let custom_plain =
-                measure_text_gdi_with_font("Plan 499 INR", 14.0, false, Some("display"))
-                    .expect("dwrite custom plain");
-            let custom_rupee =
-                measure_text_gdi_with_font("Plan ₹499 INR", 14.0, false, Some("display"))
-                    .expect("dwrite custom rupee");
-            assert!(custom_rupee.0 > custom_plain.0);
-        }
     }
 }

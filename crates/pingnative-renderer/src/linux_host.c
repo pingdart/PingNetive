@@ -894,6 +894,10 @@ static int pn_try_run_wayland(const char *title, int32_t width, int32_t height, 
     static void (*xtop_l[2])(void) = { (void (*)(void))pn_wl_xdg_top_configure, (void (*)(void))pn_wl_xdg_top_close };
     st.proxy_add_listener(st.xdg_toplevel, xtop_l, &st);
     st.proxy_marshal(st.xdg_toplevel, 2 /* set_title */, title ? title : "PingNative");
+    const char *bundle_id = getenv("PINGNATIVE_BUNDLE_ID");
+    if (bundle_id && bundle_id[0]) {
+        st.proxy_marshal(st.xdg_toplevel, 3 /* set_app_id */, bundle_id);
+    }
     st.proxy_marshal(st.surface, 6 /* commit */);
     wl_display_roundtrip(st.display);
 
@@ -989,6 +993,62 @@ static void pn_linux_atspi_register(const char *app_name) {
     dlclose(lib);
 }
 
+static void pn_x11_set_window_icon(
+    void *dpy,
+    unsigned long win,
+    unsigned long (*XInternAtom)(void *, const char *, int),
+    void *xlib
+) {
+    if (!dpy || !win || !XInternAtom || !xlib) return;
+    int (*XChangeProperty)(void *, unsigned long, unsigned long, unsigned long, int, int, const unsigned char *, int) =
+        dlsym(xlib, "XChangeProperty");
+    if (!XChangeProperty) return;
+    unsigned long net_wm_icon = XInternAtom(dpy, "_NET_WM_ICON", 0);
+    if (!net_wm_icon) return;
+
+    const int w = 48;
+    const int h = 48;
+    unsigned long data[2 + 48 * 48];
+    data[0] = (unsigned long)w;
+    data[1] = (unsigned long)h;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float fx = (float)x + 0.5f;
+            float fy = (float)y + 0.5f;
+            float dx = fabsf(fx - 24.0f) - 11.0f;
+            float dy = fabsf(fy - 24.0f) - 11.0f;
+            float ox = dx > 0.0f ? dx : 0.0f;
+            float oy = dy > 0.0f ? dy : 0.0f;
+            float sd = sqrtf(ox * ox + oy * oy) + ((dx > dy ? dx : dy) < 0.0f ? (dx > dy ? dx : dy) : 0.0f) - 10.5f;
+            float bg_a = 1.0f - sd;
+            if (bg_a < 0.0f) bg_a = 0.0f;
+            if (bg_a > 1.0f) bg_a = 1.0f;
+            if (bg_a <= 0.0f) {
+                data[2 + y * w + x] = 0;
+                continue;
+            }
+            float t = (fx + fy) / 96.0f;
+            float boost = 1.08f - t * 0.20f;
+            unsigned long r = (unsigned long)(37.0f * boost);
+            unsigned long g = (unsigned long)(99.0f * boost);
+            unsigned long b = (unsigned long)(235.0f * boost);
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (b > 255) b = 255;
+            float dist_c = sqrtf((fx - 24.0f) * (fx - 24.0f) + (fy - 24.0f) * (fy - 24.0f));
+            if (dist_c >= 6.0f && dist_c <= 10.5f) {
+                r = 255; g = 255; b = 255;
+            } else if (dist_c <= 3.5f) {
+                r = 255; g = 255; b = 255;
+            }
+            unsigned long a = (unsigned long)(bg_a * 255.0f);
+            data[2 + y * w + x] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    /* XA_CARDINAL = 6, PropModeReplace = 0 */
+    XChangeProperty(dpy, win, net_wm_icon, 6, 32, 0, (const unsigned char *)data, 2 + w * h);
+}
+
 int32_t pn_linux_run_window(
     const char *title,
     int32_t width,
@@ -1072,6 +1132,7 @@ int32_t pn_linux_run_window(
                 0, 0, 0xFFFFFF
             );
             if (XStoreName) XStoreName(dpy, win, title ? title : "PingNative");
+            pn_x11_set_window_icon(dpy, win, XInternAtom, xlib);
             unsigned long wm_delete = XInternAtom ? XInternAtom(dpy, "WM_DELETE_WINDOW", 0) : 0;
             if (wm_delete && XSetWMProtocols) XSetWMProtocols(dpy, win, &wm_delete, 1);
 

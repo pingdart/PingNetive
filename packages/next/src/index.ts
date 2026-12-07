@@ -1,5 +1,7 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 
 export interface NextConfigLike {
   reactStrictMode?: boolean;
@@ -272,6 +274,335 @@ export function syncWebFontsCss(projectDir: string = process.cwd()): string {
   return outCssPath;
 }
 
+interface ParsedIconConfig {
+  appName: string;
+  src?: string;
+  backgroundColor: string;
+  foregroundColor: string;
+  text?: string;
+}
+
+function loadWebIconConfig(projectDir: string): ParsedIconConfig {
+  const cfg: ParsedIconConfig = {
+    appName: "PingNative",
+    backgroundColor: "#2563EB",
+    foregroundColor: "#FFFFFF",
+  };
+  const cfgPath = path.join(projectDir, "pingnative.config.ts");
+  if (!fs.existsSync(cfgPath)) return cfg;
+  const stripped = stripTsComments(fs.readFileSync(cfgPath, "utf8"));
+  const appName = extractStringProp(stripped, "appName");
+  if (appName) cfg.appName = appName;
+  const block = extractObjectBlock(stripped, "icon");
+  if (block) {
+    cfg.src = extractStringProp(block, "src");
+    cfg.backgroundColor = extractStringProp(block, "backgroundColor") ?? cfg.backgroundColor;
+    cfg.foregroundColor = extractStringProp(block, "foregroundColor") ?? cfg.foregroundColor;
+    cfg.text = extractStringProp(block, "text");
+  } else {
+    cfg.src = extractStringProp(stripped, "icon");
+  }
+  return cfg;
+}
+
+function parseHexRgba(hex: string, fallback: [number, number, number, number]): [number, number, number, number] {
+  const h = hex.trim().replace(/^#/, "");
+  if (h.length === 6 || h.length === 8) {
+    const r = Number.parseInt(h.slice(0, 2), 16);
+    const g = Number.parseInt(h.slice(2, 4), 16);
+    const b = Number.parseInt(h.slice(4, 6), 16);
+    const a = h.length === 8 ? Number.parseInt(h.slice(6, 8), 16) : 255;
+    if ([r, g, b, a].every((n) => Number.isFinite(n))) {
+      return [r, g, b, a];
+    }
+  }
+  return fallback;
+}
+
+function iconMonogram(cfg: ParsedIconConfig): string {
+  if (cfg.text && cfg.text.trim()) {
+    return Array.from(cfg.text.trim()).slice(0, 2).join("").toUpperCase();
+  }
+  if (cfg.appName.toLowerCase() === "pingnative") return "PN";
+  const words = cfg.appName.trim().split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return ((words[0][0] ?? "P") + (words[1][0] ?? "N")).toUpperCase();
+  }
+  const letters = cfg.appName.replace(/[^a-zA-Z0-9]/g, "").slice(0, 2).toUpperCase();
+  return letters || "PN";
+}
+
+function segDist(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const vx = bx - ax;
+  const vy = by - ay;
+  const len2 = vx * vx + vy * vy;
+  const t = len2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / len2)) : 0;
+  return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+const BITMAP_5X7: Record<string, number[]> = {
+  A: [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+  B: [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+  C: [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+  D: [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+  E: [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+  F: [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+  G: [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+  H: [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+  I: [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+  J: [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+  K: [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+  L: [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+  M: [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+  O: [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+  Q: [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+  R: [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+  S: [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+  T: [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+  U: [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+  V: [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+  W: [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+  X: [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+  Y: [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+  Z: [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+};
+
+function renderDefaultPng(
+  size: number,
+  bg: [number, number, number, number],
+  fg: [number, number, number, number],
+  label: string
+): Buffer {
+  const rowBytes = size * 4 + 1;
+  const raw = Buffer.alloc(rowBytes * size);
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+  const glyphScale = 0.78;
+  const chars = Array.from(label).slice(0, 2);
+
+  for (let py = 0; py < size; py += 1) {
+    const rowOff = py * rowBytes;
+    raw[rowOff] = 0;
+    for (let px = 0; px < size; px += 1) {
+      const x = px + 0.5;
+      const y = py + 0.5;
+      const t = Math.max(0, Math.min(1, (x + y) / (2 * size)));
+      const margin = size * 0.05;
+      const rad = size * 0.22;
+      const half = size * 0.5 - margin - rad;
+      const dx = Math.abs(x - cx) - half;
+      const dy = Math.abs(y - cy) - half;
+      const d = Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0) - rad;
+      const bgAlpha = Math.max(0, Math.min(1, 1 - d));
+      if (bgAlpha <= 0) continue;
+
+      const boost = 1.08 - t * 0.2;
+      let r = Math.max(0, Math.min(255, bg[0] * boost));
+      let g = Math.max(0, Math.min(255, bg[1] * boost));
+      let b = Math.max(0, Math.min(255, bg[2] * boost));
+      const a = Math.round(bgAlpha * 255);
+
+      const nx = (x - cx) / (size * glyphScale);
+      const ny = (y - cy) / (size * glyphScale);
+      let waveCov = 0;
+      const wx = nx - 0.24;
+      const wy = ny + 0.24;
+      if (wx >= -0.02 && wy <= 0.02) {
+        const dist = Math.hypot(wx, wy);
+        const aaW = Math.max(1.1 / (size * glyphScale), 0.008);
+        const c1 = Math.max(0, Math.min(1, 1 - (Math.abs(dist - 0.075) - 0.012) / aaW));
+        const c2 = Math.max(0, Math.min(1, 1 - (Math.abs(dist - 0.145) - 0.012) / aaW)) * 0.65;
+        waveCov = Math.max(c1, c2);
+      }
+      if (waveCov > 0) {
+        const wa = (waveCov * 175) / 255;
+        r = fg[0] * wa + r * (1 - wa);
+        g = fg[1] * wa + g * (1 - wa);
+        b = fg[2] * wa + b * (1 - wa);
+      }
+
+      const tx = nx + 0.02;
+      const ty = ny + 0.03;
+      const aa = Math.max(1.15 / (size * glyphScale), 0.009) / 0.105;
+      const stroke = 0.036 / 0.105;
+      let textCov = 0;
+      for (let idx = 0; idx < chars.length; idx += 1) {
+        const ch = chars[idx].toUpperCase();
+        const cxOff = chars.length === 1 ? 0 : idx === 0 ? -0.155 : 0.145;
+        const gx = (tx - cxOff) / 0.105;
+        const gy = ty / 0.175;
+        let gd = 9;
+        if (ch === "P") {
+          const arc = gx >= 0.25 ? Math.abs(Math.hypot(gx - 0.25, gy + 0.475) - 0.525) : 9;
+          gd = Math.min(
+            segDist(gx, gy, -0.8, -1, -0.8, 1),
+            segDist(gx, gy, -0.8, -1, 0.25, -1),
+            segDist(gx, gy, -0.8, 0.05, 0.25, 0.05),
+            arc
+          );
+        } else if (ch === "N") {
+          gd = Math.min(
+            segDist(gx, gy, -0.8, -1, -0.8, 1),
+            segDist(gx, gy, -0.8, -1, 0.8, 1),
+            segDist(gx, gy, 0.8, -1, 0.8, 1)
+          );
+        } else {
+          const rows = BITMAP_5X7[ch] ?? [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110];
+          for (let ri = 0; ri < 7; ri += 1) {
+            for (let ci = 0; ci < 5; ci += 1) {
+              if ((rows[ri] >> (4 - ci)) & 1) {
+                gd = Math.min(gd, Math.hypot(gx - (-0.8 + ci * 0.4), gy - (-0.9 + ri * 0.3)) + 0.12);
+              }
+            }
+          }
+        }
+        textCov = Math.max(textCov, Math.max(0, Math.min(1, 1 - (gd - stroke) / aa)));
+      }
+      if (textCov > 0) {
+        const ta = (textCov * fg[3]) / 255;
+        r = fg[0] * ta + r * (1 - ta);
+        g = fg[1] * ta + g * (1 - ta);
+        b = fg[2] * ta + b * (1 - ta);
+      }
+
+      const off = rowOff + 1 + px * 4;
+      raw[off] = Math.round(r);
+      raw[off + 1] = Math.round(g);
+      raw[off + 2] = Math.round(b);
+      raw[off + 3] = a;
+    }
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const idat = zlib.deflateSync(raw);
+  const crc = (type: string, data: Buffer) => {
+    const typeBuf = Buffer.from(type, "ascii");
+    const combined = Buffer.concat([typeBuf, data]);
+    const c = zlib.crc32(combined) >>> 0;
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const cBuf = Buffer.alloc(4);
+    cBuf.writeUInt32BE(c, 0);
+    return Buffer.concat([len, combined, cBuf]);
+  };
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    crc("IHDR", ihdr),
+    crc("IDAT", idat),
+    crc("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function encodeWebIco(entries: Array<{ size: number; png: Buffer }>): Buffer {
+  const hdr = Buffer.alloc(6);
+  hdr.writeUInt16LE(1, 2);
+  hdr.writeUInt16LE(entries.length, 4);
+  const dir = Buffer.alloc(entries.length * 16);
+  let offset = 6 + dir.length;
+  for (let i = 0; i < entries.length; i += 1) {
+    const { size, png } = entries[i];
+    const base = i * 16;
+    const dim = size >= 256 ? 0 : size;
+    dir[base] = dim;
+    dir[base + 1] = dim;
+    dir.writeUInt16LE(1, base + 4);
+    dir.writeUInt16LE(32, base + 6);
+    dir.writeUInt32LE(png.length, base + 8);
+    dir.writeUInt32LE(offset, base + 12);
+    offset += png.length;
+  }
+  return Buffer.concat([hdr, dir, ...entries.map((e) => e.png)]);
+}
+
+function sha256Hex(buf: Buffer): string {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+/**
+ * Generates default Next.js Web app icons (`app/icon.png`, `app/apple-icon.png`, `public/favicon.ico`)
+ * from `pingnative.config.ts` when user-provided icons are absent.
+ */
+export function syncWebIcons(projectDir: string = process.cwd()): void {
+  const appDir = ["app", "src/app"]
+    .map((rel) => path.join(projectDir, rel))
+    .find((dir) => fs.existsSync(dir) && fs.statSync(dir).isDirectory());
+  if (!appDir) return;
+
+  const cfg = loadWebIconConfig(projectDir);
+  const outDir = path.join(projectDir, ".pingnative");
+  const manifestPath = path.join(outDir, "web-icon.json");
+  let managed: Record<string, string> = {};
+  if (fs.existsSync(manifestPath)) {
+    try {
+      managed = JSON.parse(fs.readFileSync(manifestPath, "utf8"))?.hashes ?? {};
+    } catch {
+      managed = {};
+    }
+  }
+
+  const writeManaged = (targetPath: string, bytes: Buffer): boolean => {
+    const rel = path.relative(projectDir, targetPath).split(path.sep).join("/");
+    if (fs.existsSync(targetPath)) {
+      const currentHash = sha256Hex(fs.readFileSync(targetPath));
+      if (!managed[rel] || managed[rel] !== currentHash) {
+        return false; // Preserve user-supplied custom icon
+      }
+      if (currentHash === sha256Hex(bytes)) {
+        return true;
+      }
+    }
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, bytes);
+    managed[rel] = sha256Hex(bytes);
+    return true;
+  };
+
+  // Respect existing custom SVG/ICO icons directly authored inside `app/`
+  const hasUserAppSvgOrIco = ["icon.svg", "favicon.ico"].some((f) => {
+    const p = path.join(appDir, f);
+    return fs.existsSync(p) && !managed[path.relative(projectDir, p).split(path.sep).join("/")];
+  });
+  if (hasUserAppSvgOrIco) return;
+
+  if (cfg.src) {
+    const srcPath = path.resolve(projectDir, cfg.src);
+    if (fs.existsSync(srcPath) && fs.statSync(srcPath).isFile()) {
+      const ext = path.extname(srcPath).toLowerCase();
+      const data = fs.readFileSync(srcPath);
+      if (ext === ".ico") {
+        writeManaged(path.join(projectDir, "public", "favicon.ico"), data);
+      } else if (ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".webp") {
+        writeManaged(path.join(appDir, `icon${ext}`), data);
+        if (ext === ".png") {
+          writeManaged(path.join(appDir, "apple-icon.png"), data);
+        }
+      }
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(manifestPath, JSON.stringify({ hashes: managed }, null, 2) + "\n", "utf8");
+      return;
+    }
+  }
+
+  const bg = parseHexRgba(cfg.backgroundColor, [0x25, 0x63, 0xeb, 0xff]);
+  const fg = parseHexRgba(cfg.foregroundColor, [0xff, 0xff, 0xff, 0xff]);
+  const label = iconMonogram(cfg);
+
+  writeManaged(path.join(appDir, "icon.png"), renderDefaultPng(96, bg, fg, label));
+  writeManaged(path.join(appDir, "apple-icon.png"), renderDefaultPng(180, bg, fg, label));
+  const ico = encodeWebIco([
+    { size: 16, png: renderDefaultPng(16, bg, fg, label) },
+    { size: 32, png: renderDefaultPng(32, bg, fg, label) },
+  ]);
+  writeManaged(path.join(projectDir, "public", "favicon.ico"), ico);
+
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(manifestPath, JSON.stringify({ hashes: managed }, null, 2) + "\n", "utf8");
+}
+
 const GLOBALS_CSS_CANDIDATES = [
   "styles/globals.css",
   "app/globals.css",
@@ -332,7 +663,9 @@ export function ensureGlobalsCssFontImport(
  */
 export function withPingNative<T extends NextConfigLike>(nextConfig: T): T {
   const { pingnativeDir, ...restConfig } = nextConfig;
-  syncWebFontsCss(pingnativeDir ?? process.cwd());
+  const resolvedDir = pingnativeDir ?? process.cwd();
+  syncWebFontsCss(resolvedDir);
+  syncWebIcons(resolvedDir);
 
   const existing = Array.isArray(restConfig.transpilePackages)
     ? restConfig.transpilePackages

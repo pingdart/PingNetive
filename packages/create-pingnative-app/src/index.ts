@@ -32,6 +32,12 @@ export default defineConfig({
   bundleId: "dev.pingnative.${appName.replace(/[^a-zA-Z0-9]/g, "").toLowerCase() || "app"}",
   version: "0.1.0",
   versionCode: 1,
+  // App launcher & Web favicon icon: auto-generated when 'src' is omitted.
+  icon: {
+    backgroundColor: "#2563EB",
+    foregroundColor: "#FFFFFF",
+    // src: "./assets/icon.png",
+  },
   fonts: {
     dir: "./public/fonts",
   },

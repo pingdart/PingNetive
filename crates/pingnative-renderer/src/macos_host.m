@@ -1047,6 +1047,28 @@ void pn_macos_run_window(
         NSString *title = title_c ? [NSString stringWithUTF8String:title_c] : @"PingNative";
         pn_build_app_menu(title);
 
+        NSImage *dockIcon = nil;
+        const char *envIcon = getenv("PINGNATIVE_APP_ICON");
+        if (envIcon && envIcon[0]) {
+            dockIcon = [[NSImage alloc] initWithContentsOfFile:[NSString stringWithUTF8String:envIcon]];
+        }
+        if (!dockIcon) {
+            NSString *exeDir = [[NSBundle mainBundle].executablePath stringByDeletingLastPathComponent];
+            NSArray<NSString *> *cands = @[
+                [exeDir stringByAppendingPathComponent:@"app-icon.png"],
+                [[exeDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"Resources/app-icon.png"]
+            ];
+            for (NSString *cand in cands) {
+                if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) {
+                    dockIcon = [[NSImage alloc] initWithContentsOfFile:cand];
+                    if (dockIcon) break;
+                }
+            }
+        }
+        if (dockIcon) {
+            [NSApp setApplicationIconImage:dockIcon];
+        }
+
         NSRect frame = NSMakeRect(0, 0, (CGFloat)(width > 200 ? width : 960), (CGFloat)(height > 150 ? height : 680));
         NSWindowStyleMask style = NSWindowStyleMaskTitled |
                                   NSWindowStyleMaskClosable |

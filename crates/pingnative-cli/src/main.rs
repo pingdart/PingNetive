@@ -20,7 +20,10 @@ use android_dev_server::{start_android_live_server, ANDROID_DEV_PORT};
 use config::{load_app_config, AppConfig};
 use desktop_shell::DesktopShellApp;
 use font_sync::{sync_android_fonts, sync_desktop_fonts, sync_ios_fonts};
-use icon_gen::{render_linux_icon_png, sync_android_icons, sync_ios_icons, sync_macos_icns};
+use icon_gen::{
+    render_linux_icon_png, sync_android_icons, sync_desktop_runtime_icon, sync_ios_icons,
+    sync_macos_icns, sync_windows_icon,
+};
 use pingnative_compiler::{
     compile_tsx_file_for_target, emit_full_app_crate, extract_safe_area_from_tsx, AppRouteCodegen,
 };
@@ -189,12 +192,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     {
                         let cfg = load_app_config(&app_dir);
                         term_log::set_terminal_title(&format!("{} • Windows", cfg.app_name));
-                        env::set_var("PINGNATIVE_ASSET_ROOT", &app_dir);
-                        if let Some(dir) =
-                            pingnative_runtime::default_app_storage_dir(&cfg.package_name)
-                        {
-                            env::set_var("PINGNATIVE_STORAGE_DIR", dir);
-                        }
+                        prepare_desktop_dev_env(&app_dir, &out_dir, &cfg);
                         let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
                         if let Some(fam) = loaded_fonts.family_name.as_deref() {
                             println!(
@@ -223,12 +221,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     {
                         let cfg = load_app_config(&app_dir);
                         term_log::set_terminal_title(&format!("{} • macOS", cfg.app_name));
-                        env::set_var("PINGNATIVE_ASSET_ROOT", &app_dir);
-                        if let Some(dir) =
-                            pingnative_runtime::default_app_storage_dir(&cfg.package_name)
-                        {
-                            env::set_var("PINGNATIVE_STORAGE_DIR", dir);
-                        }
+                        prepare_desktop_dev_env(&app_dir, &out_dir, &cfg);
                         let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
                         if let Some(fam) = loaded_fonts.family_name.as_deref() {
                             println!(
@@ -257,12 +250,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                     {
                         let cfg = load_app_config(&app_dir);
                         term_log::set_terminal_title(&format!("{} • Linux", cfg.app_name));
-                        env::set_var("PINGNATIVE_ASSET_ROOT", &app_dir);
-                        if let Some(dir) =
-                            pingnative_runtime::default_app_storage_dir(&cfg.package_name)
-                        {
-                            env::set_var("PINGNATIVE_STORAGE_DIR", dir);
-                        }
+                        prepare_desktop_dev_env(&app_dir, &out_dir, &cfg);
                         let loaded_fonts = sync_desktop_fonts(&app_dir, &cfg);
                         if let Some(fam) = loaded_fonts.family_name.as_deref() {
                             println!(
@@ -369,6 +357,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         );
                     }
                     let _ = emit_app_from_dir(&app_dir, &out_dir, CompileTarget::Windows)?;
+                    let windows_dir = app_dir.join(".pingnative").join("windows");
+                    sync_windows_icon(&app_dir, &windows_dir, &out_dir, &cfg)?;
                     let mut cargo = Command::new("cargo");
                     cargo
                         .arg("build")
@@ -403,7 +393,6 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         .join("pingnative_desktop.exe");
                     if bin_src.is_file() {
                         let base_name = sanitize_slug(&cfg.app_name, "pingnative");
-                        let windows_dir = app_dir.join(".pingnative").join("windows");
                         fs::create_dir_all(&windows_dir).map_err(|e| e.to_string())?;
                         let exe_dst = windows_dir.join(format!("{base_name}.exe"));
                         fs::copy(&bin_src, &exe_dst).map_err(|e| e.to_string())?;
@@ -414,6 +403,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         fs::create_dir_all(&desktop_dir).map_err(|e| e.to_string())?;
                         let desktop_exe = desktop_dir.join(format!("{base_name}.exe"));
                         fs::copy(&bin_src, &desktop_exe).map_err(|e| e.to_string())?;
+                        let _ = fs::copy(windows_dir.join("app.ico"), desktop_dir.join("app.ico"));
+                        let _ = fs::copy(
+                            windows_dir.join("app-icon.png"),
+                            desktop_dir.join("app-icon.png"),
+                        );
                         bundle_desktop_assets(&app_dir, &desktop_dir, &cfg)?;
 
                         let size = fs::metadata(&exe_dst).map(|m| m.len()).unwrap_or(0);
@@ -1029,6 +1023,17 @@ fn macos_bundle_base_name(app_name: &str) -> String {
     }
 }
 
+fn prepare_desktop_dev_env(app_dir: &Path, out_dir: &Path, cfg: &AppConfig) {
+    env::set_var("PINGNATIVE_ASSET_ROOT", app_dir);
+    env::set_var("PINGNATIVE_BUNDLE_ID", &cfg.bundle_id);
+    if let Some(dir) = pingnative_runtime::default_app_storage_dir(&cfg.package_name) {
+        env::set_var("PINGNATIVE_STORAGE_DIR", dir);
+    }
+    if let Ok(icon_path) = sync_desktop_runtime_icon(app_dir, out_dir, cfg) {
+        env::set_var("PINGNATIVE_APP_ICON", icon_path);
+    }
+}
+
 fn bundle_desktop_assets(app_dir: &Path, target_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
     let public_src = app_dir.join("public");
     if public_src.is_dir() {
@@ -1273,6 +1278,7 @@ fn build_macos_app(
 
     bundle_desktop_assets(app_dir, &resources_dir, cfg)?;
     let _ = sync_macos_icns(app_dir, &resources_dir, cfg)?;
+    let _ = sync_desktop_runtime_icon(app_dir, &resources_dir, cfg)?;
 
     let resolved_sign = sign_identity
         .map(str::to_string)
@@ -1484,6 +1490,7 @@ fn build_linux_app(
     }
 
     bundle_desktop_assets(app_dir, &linux_dir, cfg)?;
+    let _ = sync_desktop_runtime_icon(app_dir, &linux_dir, cfg)?;
     let icon_png = render_linux_icon_png(app_dir, cfg)?;
     fs::write(linux_dir.join(format!("{slug}.png")), &icon_png).map_err(|e| e.to_string())?;
     let desktop_entry = linux_pkg::linux_desktop_entry(cfg, &slug, &slug);

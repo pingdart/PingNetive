@@ -348,14 +348,32 @@ pub extern "C" fn pingnative_create_app(width: f32, height: f32) -> *mut EngineH
 
     let main_rs = desktop_main_rs(&format!("pingnative_app_aot::{struct_name}"));
     fs::write(src_dir.join("main.rs"), main_rs)?;
+    write_desktop_build_rs(out_dir)?;
     Ok(())
+}
+
+fn write_desktop_build_rs(out_dir: &Path) -> std::io::Result<()> {
+    let build_rs = r#"fn main() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        if let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") {
+            let res = std::path::PathBuf::from(dir).join("windows_app.res");
+            if res.is_file() {
+                println!("cargo:rerun-if-changed=windows_app.res");
+                println!("cargo:rustc-link-arg-bin=pingnative_desktop={}", res.display());
+            }
+        }
+    }
+}
+"#;
+    fs::write(out_dir.join("build.rs"), build_rs)
 }
 
 fn desktop_main_rs(app_ctor: &str) -> String {
     format!(
         r#"#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn main() {{
     use std::path::PathBuf;
 
@@ -780,6 +798,7 @@ pub extern "C" fn pingnative_create_app(width: f32, height: f32) -> *mut EngineH
 
     let main_rs = desktop_main_rs("pingnative_app_aot::PingNativeMobileApp::new()");
     fs::write(src_dir.join("main.rs"), main_rs)?;
+    write_desktop_build_rs(out_dir)?;
     Ok(())
 }
 
