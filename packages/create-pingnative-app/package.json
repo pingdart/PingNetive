@@ -1,6 +1,6 @@
 {
   "name": "create-pingnative-app",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "license": "MIT",
   "description": "Scaffold a new PingNative application (Next.js + React + Native AOT)",
   "type": "module",

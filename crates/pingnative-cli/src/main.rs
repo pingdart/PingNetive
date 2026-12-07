@@ -82,7 +82,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         "doctor" => scanner::run_doctor(),
         "info" => {
-            println!("PingNative CLI & Engine v0.1.0-alpha.2");
+            println!("PingNative CLI & Engine v0.1.0-alpha.3");
             println!(
                 "  Host OS / Arch : {} / {}",
                 env::consts::OS,
@@ -136,7 +136,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
         "migrate" => {
             let apply = std::env::args().any(|a| a == "--apply");
             let yes = std::env::args().any(|a| a == "--yes");
-            scanner::run_migration_assistant(&app_dir, apply, yes, json_flag)
+            let revert = std::env::args().any(|a| a == "--revert");
+            scanner::run_migration_assistant(&app_dir, apply, yes, revert, json_flag)
         }
         "routes" => {
             let manifest = scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
@@ -3175,7 +3176,7 @@ fn generate_capability_matrix_markdown() -> String {
 
 fn print_help() {
     println!(
-        "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.2
+        "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.3
 Usage:
   pingnative info
   pingnative doctor
@@ -3184,7 +3185,7 @@ Usage:
   pingnative routes --app <path>
   pingnative check --app <path> [--json] [--skip-typecheck]
   pingnative inspect --app <path> [--json]
-  pingnative migrate --app <path> [--dry-run] [--apply --yes] [--json]
+  pingnative migrate --app <path> [--dry-run] [--apply --yes] [--revert] [--json]
   pingnative bench --app <path> [--json] [--with-aot-build]
   pingnative clean --app <path>
   pingnative compile --app <path> [--out <dir>] [--skip-typecheck]

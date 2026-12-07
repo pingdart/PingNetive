@@ -817,6 +817,26 @@ pub fn run_benchmark(
         warm_relayout_us.iter().sum::<f64>() / (warm_relayout_us.len() as f64);
     let metrics = engine.perf_metrics();
 
+    // 4. Apples-to-apples identical-workload uncached baseline (alpha.1-style cold-cache layout)
+    let mut identical_uncached_us = Vec::with_capacity(25);
+    for _ in 0..25usize {
+        let t_unc = Instant::now();
+        let _ = pingnative_renderer::compute_layout_uncached_for_bench(
+            engine.host.tree(),
+            960.0,
+            680.0,
+        );
+        identical_uncached_us.push(t_unc.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    identical_uncached_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mean_identical_uncached_us: f64 =
+        identical_uncached_us.iter().sum::<f64>() / (identical_uncached_us.len() as f64);
+
+    // 5. Synthetic stress suites: 500-item list, 12x16 grid (192 cards), 60x animated tick
+    let (list_first_ms, list_warm_mean_us, list_warm_p95_us) = bench_synthetic_list_500();
+    let (grid_first_ms, grid_warm_mean_us, grid_warm_p95_us) = bench_synthetic_grid_192();
+    let (anim_mean_us, anim_p95_us) = bench_synthetic_animated_60fps();
+
     let app_bundle_dir = abs_app.join(".pingnative/macos/PingNative.app");
     let macos_bundle_bytes = if app_bundle_dir.is_dir() {
         Some(dir_size_bytes(&app_bundle_dir))
@@ -871,7 +891,7 @@ pub fn run_benchmark(
             artifacts_json.push("\"macosBundle\":null".into());
         }
         println!(
-            "{{\"app\":{},\"target\":\"{:?}\",\"routes\":{},\"tsxBytes\":{},\"rustGeneratedBytes\":{},\"tsxToIrMs\":{:.3},\"rustCodegenMs\":{:.3},\"completeAotBuildMs\":{},\"shellInitMs\":{:.3},\"firstFrameMs\":{:.3},\"initialDrawCommands\":{},\"warmFrameUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"warmColdTreeLayoutUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"cacheMetrics\":{{\"textHits\":{},\"textMisses\":{},\"wrapHits\":{},\"wrapMisses\":{},\"intrinsicHits\":{},\"intrinsicMisses\":{},\"subtreeHits\":{},\"subtreeMisses\":{},\"displayListReuses\":{},\"textCacheLen\":{},\"wrapCacheLen\":{}}},\"artifactsBytes\":{{{}}}}}",
+            "{{\"app\":{},\"target\":\"{:?}\",\"routes\":{},\"tsxBytes\":{},\"rustGeneratedBytes\":{},\"tsxToIrMs\":{:.3},\"rustCodegenMs\":{:.3},\"completeAotBuildMs\":{},\"shellInitMs\":{:.3},\"firstFrameMs\":{:.3},\"initialDrawCommands\":{},\"warmFrameUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"warmColdTreeLayoutUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"identicalUncachedUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"max\":{:.1}}},\"syntheticStress\":{{\"list500FirstMs\":{:.3},\"list500WarmMeanUs\":{:.1},\"list500WarmP95Us\":{:.1},\"grid192FirstMs\":{:.3},\"grid192WarmMeanUs\":{:.1},\"grid192WarmP95Us\":{:.1},\"anim60MeanUs\":{:.1},\"anim60P95Us\":{:.1}}},\"cacheMetrics\":{{\"textHits\":{},\"textMisses\":{},\"wrapHits\":{},\"wrapMisses\":{},\"intrinsicHits\":{},\"intrinsicMisses\":{},\"subtreeHits\":{},\"subtreeMisses\":{},\"displayListReuses\":{},\"textCacheLen\":{},\"wrapCacheLen\":{}}},\"artifactsBytes\":{{{}}}}}",
             json_escape_str(&cfg.app_name),
             target,
             compiled_irs.len(),
@@ -897,6 +917,19 @@ pub fn run_benchmark(
             percentile_us(&warm_relayout_us, 95),
             percentile_us(&warm_relayout_us, 99),
             *warm_relayout_us.last().unwrap_or(&0.0),
+            identical_uncached_us[0],
+            mean_identical_uncached_us,
+            percentile_us(&identical_uncached_us, 50),
+            percentile_us(&identical_uncached_us, 95),
+            *identical_uncached_us.last().unwrap_or(&0.0),
+            list_first_ms,
+            list_warm_mean_us,
+            list_warm_p95_us,
+            grid_first_ms,
+            grid_warm_mean_us,
+            grid_warm_p95_us,
+            anim_mean_us,
+            anim_p95_us,
             metrics.text_cache_hits,
             metrics.text_cache_misses,
             metrics.wrap_cache_hits,
@@ -960,6 +993,26 @@ pub fn run_benchmark(
         *warm_relayout_us.last().unwrap_or(&0.0)
     );
     println!(
+        "  Uncached baseline  (25x): min={:.1} us | mean={:.1} us | p50={:.1} us | p95={:.1} us | max={:.1} us",
+        identical_uncached_us[0],
+        mean_identical_uncached_us,
+        percentile_us(&identical_uncached_us, 50),
+        percentile_us(&identical_uncached_us, 95),
+        *identical_uncached_us.last().unwrap_or(&0.0)
+    );
+    println!(
+        "  Synthetic 500-list     : first={:.3} ms | warm mean={:.1} us | p95={:.1} us",
+        list_first_ms, list_warm_mean_us, list_warm_p95_us
+    );
+    println!(
+        "  Synthetic 192-grid     : first={:.3} ms | warm mean={:.1} us | p95={:.1} us",
+        grid_first_ms, grid_warm_mean_us, grid_warm_p95_us
+    );
+    println!(
+        "  Synthetic 60x anim tick: mean={:.1} us | p95={:.1} us",
+        anim_mean_us, anim_p95_us
+    );
+    println!(
         "  Cache stats        : text(hit={}, miss={}, len={}) | wrap(hit={}, miss={}) | intrinsic(hit={}, miss={}) | subtree(hit={}, miss={}) | dl_reuse={}",
         metrics.text_cache_hits,
         metrics.text_cache_misses,
@@ -996,6 +1049,170 @@ pub fn run_benchmark(
     }
 
     Ok(())
+}
+
+fn bench_synthetic_list_500() -> (f64, f64, f64) {
+    use pingnative_renderer::PingEngine;
+    use pingnative_runtime::{EventId, NativeApp, RenderNode, StateStore, StateValue};
+    use std::time::Instant;
+
+    struct ListApp;
+    impl NativeApp for ListApp {
+        fn init_state(&self, state: &mut StateStore) {
+            state.init_slot(0, StateValue::Int(0));
+        }
+        fn render(&self, state: &StateStore) -> RenderNode {
+            let tick = state.get_i64(0);
+            let mut items = Vec::with_capacity(501);
+            items.push(
+                RenderNode::element(2, "button", "bg-blue-600 text-white p-3 rounded-lg")
+                    .with_text(format!("Refresh Tick {tick}"))
+                    .with_on_click(EventId(1)),
+            );
+            for idx in 0..500u32 {
+                items.push(
+                    RenderNode::element(
+                        100 + idx,
+                        "div",
+                        "flex flex-row justify-between p-2 border-b",
+                    )
+                    .with_children(vec![
+                        RenderNode::element(1000 + idx, "span", "text-sm font-medium")
+                            .with_text(format!("Customer Row #{idx}")),
+                        RenderNode::element(2000 + idx, "span", "text-xs text-slate-500")
+                            .with_text("Active"),
+                    ]),
+                );
+            }
+            RenderNode::element(1, "div", "flex flex-col p-4 gap-2").with_children(items)
+        }
+        fn dispatch(&mut self, event: EventId, state: &mut StateStore) {
+            if event == EventId(1) {
+                state.set(0, StateValue::Int(state.get_i64(0) + 1));
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut engine = PingEngine::new(ListApp, 960.0, 680.0);
+    let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut samples = Vec::with_capacity(20);
+    for _ in 0..20usize {
+        let t = Instant::now();
+        let _ = engine.touch_down(32.0, 24.0);
+        samples.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
+    (first_ms, mean, percentile_us(&samples, 95))
+}
+
+fn bench_synthetic_grid_192() -> (f64, f64, f64) {
+    use pingnative_renderer::PingEngine;
+    use pingnative_runtime::{EventId, NativeApp, RenderNode, StateStore, StateValue};
+    use std::time::Instant;
+
+    struct GridApp;
+    impl NativeApp for GridApp {
+        fn init_state(&self, state: &mut StateStore) {
+            state.init_slot(0, StateValue::Int(0));
+        }
+        fn render(&self, state: &StateStore) -> RenderNode {
+            let active = state.get_i64(0);
+            let mut rows = Vec::with_capacity(13);
+            rows.push(
+                RenderNode::element(2, "button", "bg-slate-900 text-white p-2 rounded")
+                    .with_text(format!("Cycle Grid {active}"))
+                    .with_on_click(EventId(1)),
+            );
+            for r in 0..12u32 {
+                let mut cols = Vec::with_capacity(16);
+                for c in 0..16u32 {
+                    let cid = 500 + r * 16 + c;
+                    cols.push(
+                        RenderNode::element(
+                            cid,
+                            "div",
+                            "p-2 border rounded bg-white flex flex-col",
+                        )
+                        .with_children(vec![
+                            RenderNode::element(cid + 1000, "p", "text-xs font-bold")
+                                .with_text(format!("C{r}:{c}")),
+                            RenderNode::element(cid + 2000, "p", "text-xs text-slate-600")
+                                .with_text("Metric"),
+                        ]),
+                    );
+                }
+                rows.push(
+                    RenderNode::element(50 + r, "div", "flex flex-row gap-2").with_children(cols),
+                );
+            }
+            RenderNode::element(1, "div", "flex flex-col p-3 gap-2").with_children(rows)
+        }
+        fn dispatch(&mut self, event: EventId, state: &mut StateStore) {
+            if event == EventId(1) {
+                state.set(0, StateValue::Int(state.get_i64(0) + 1));
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let mut engine = PingEngine::new(GridApp, 1280.0, 800.0);
+    let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut samples = Vec::with_capacity(20);
+    for _ in 0..20usize {
+        let t = Instant::now();
+        let _ = engine.touch_down(24.0, 20.0);
+        samples.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
+    (first_ms, mean, percentile_us(&samples, 95))
+}
+
+fn bench_synthetic_animated_60fps() -> (f64, f64) {
+    use pingnative_renderer::PingEngine;
+    use pingnative_runtime::{EventId, NativeApp, RenderNode, StateStore, StateValue};
+    use std::time::Instant;
+
+    struct AnimApp;
+    impl NativeApp for AnimApp {
+        fn init_state(&self, state: &mut StateStore) {
+            state.init_slot(0, StateValue::Int(0));
+        }
+        fn render(&self, state: &StateStore) -> RenderNode {
+            let step = state.get_i64(0);
+            let mut children = Vec::with_capacity(200);
+            children.push(
+                RenderNode::element(2, "div", "p-3 bg-emerald-600 text-white rounded")
+                    .with_text(format!("Frame Tick {step}"))
+                    .with_on_click(EventId(1)),
+            );
+            for i in 0..199u32 {
+                children.push(
+                    RenderNode::element(100 + i, "p", "text-xs text-slate-700")
+                        .with_text(format!("Static Widget #{i}")),
+                );
+            }
+            RenderNode::element(1, "div", "flex flex-col p-3 gap-1").with_children(children)
+        }
+        fn dispatch(&mut self, event: EventId, state: &mut StateStore) {
+            if event == EventId(1) {
+                state.set(0, StateValue::Int(state.get_i64(0) + 1));
+            }
+        }
+    }
+
+    let mut engine = PingEngine::new(AnimApp, 960.0, 680.0);
+    let mut samples = Vec::with_capacity(60);
+    for _ in 0..60usize {
+        let t = Instant::now();
+        let _ = engine.touch_down(24.0, 20.0);
+        samples.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
+    (mean, percentile_us(&samples, 95))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1090,13 +1307,75 @@ pub fn plan_nextjs_migration(app_dir: &Path) -> (CompatibilityReport, Vec<Migrat
     (rep, suggestions)
 }
 
-/// Runs `pingnative migrate`: dry-run by default; requires `--apply --yes` to write changes.
+/// Runs `pingnative migrate`: dry-run by default; requires `--apply --yes` to write changes,
+/// and supports `--revert` to cleanly restore backed-up source files from `.pingnative/migrate-backup/`.
 pub fn run_migration_assistant(
     app_dir: &Path,
     apply: bool,
     yes: bool,
+    revert: bool,
     json_output: bool,
 ) -> Result<(), String> {
+    let backup_dir = app_dir.join(".pingnative").join("migrate-backup");
+    let manifest_path = backup_dir.join("manifest.json");
+
+    if revert {
+        if !manifest_path.is_file() {
+            return Err(format!(
+                "No migration backup manifest found at {}",
+                manifest_path.display()
+            ));
+        }
+        let manifest_text = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+        let parsed = pingnative_runtime::json::parse_json(&manifest_text)
+            .map_err(|e| format!("Failed parsing backup manifest: {e}"))?;
+        let mut restored = Vec::new();
+        if let pingnative_runtime::StateValue::Object(obj) = parsed {
+            if let Some(pingnative_runtime::StateValue::Array(backups)) = obj.get("backups") {
+                for entry in backups {
+                    if let pingnative_runtime::StateValue::Object(b) = entry {
+                        let rel = b.get("relPath").map(|v| v.display()).unwrap_or_default();
+                        let bak_file = b.get("backupFile").map(|v| v.display()).unwrap_or_default();
+                        if !rel.is_empty() && !bak_file.is_empty() {
+                            let orig = fs::read_to_string(backup_dir.join(&bak_file))
+                                .map_err(|e| e.to_string())?;
+                            let dest = app_dir.join(&rel);
+                            fs::write(&dest, orig).map_err(|e| e.to_string())?;
+                            restored.push(rel);
+                        }
+                    }
+                }
+            }
+            if let Some(pingnative_runtime::StateValue::Array(created)) =
+                obj.get("createdExclusively")
+            {
+                for c in created {
+                    let rel = c.display();
+                    let p = app_dir.join(&rel);
+                    if p.is_file() {
+                        let _ = fs::remove_file(&p);
+                        restored.push(format!("removed:{rel}"));
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&backup_dir);
+        if json_output {
+            let items: Vec<String> = restored.iter().map(|s| json_escape_str(s)).collect();
+            println!("{{\"reverted\":true,\"restored\":[{}]}}", items.join(","));
+        } else {
+            println!(
+                "PingNative Migration Revert ({}): restored {} item(s)",
+                app_dir.display(),
+                restored.len()
+            );
+            for item in restored {
+                println!("  - {item}");
+            }
+        }
+        return Ok(());
+    }
+
     if apply && !yes {
         return Err(
             "Migration refuses to modify files without explicit confirmation: pass `--apply --yes` (or omit `--apply` for dry-run)."
@@ -1107,6 +1386,65 @@ pub fn run_migration_assistant(
     let (rep, suggestions) = plan_nextjs_migration(app_dir);
     let mut written_files = Vec::new();
     if apply && yes {
+        fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
+        let mut created_exclusively: Vec<String> = Vec::new();
+        let mut backups_json: Vec<String> = Vec::new();
+
+        // 1. Create starter pingnative.config.ts when absent (tracked for `--revert`)
+        let cfg_path = app_dir.join("pingnative.config.ts");
+        if !cfg_path.is_file() {
+            let starter = format!(
+                "import {{ defineConfig }} from \"@pingnative/core\";\n\nexport default defineConfig({{\n  appName: \"{}\",\n  packageName: \"dev.pingnative.app\",\n  bundleId: \"dev.pingnative.app\",\n  targets: [\"web\", \"desktop\", \"android\", \"ios\"],\n  native: {{\n    renderer: \"skia\",\n    fonts: {{ directory: \"public/fonts\" }},\n  }},\n}});\n",
+                rep.app_name.replace('"', "")
+            );
+            fs::write(&cfg_path, starter).map_err(|e| e.to_string())?;
+            created_exclusively.push("pingnative.config.ts".into());
+            written_files.push("pingnative.config.ts".into());
+        }
+
+        // 2. Safely rewrite direct `localStorage` calls to `stor` with verbatim backup
+        let mut touched_rel_files = BTreeSet::new();
+        for s in &suggestions {
+            if s.kind == "adapter-storage" && (s.file.ends_with(".tsx") || s.file.ends_with(".ts"))
+            {
+                touched_rel_files.insert(s.file.clone());
+            }
+        }
+        for (idx, rel) in touched_rel_files.iter().enumerate() {
+            let abs = app_dir.join(rel);
+            let Ok(orig) = fs::read_to_string(&abs) else {
+                continue;
+            };
+            if !orig.contains("localStorage.") {
+                continue;
+            }
+            let transformed_body = rewrite_local_storage_calls(&orig);
+            if transformed_body == orig {
+                continue;
+            }
+            let backup_name = format!("file_{idx}.bak");
+            fs::write(backup_dir.join(&backup_name), &orig).map_err(|e| e.to_string())?;
+            let final_src = ensure_stor_import(&transformed_body);
+            fs::write(&abs, final_src).map_err(|e| e.to_string())?;
+            backups_json.push(format!(
+                "{{\"relPath\":{},\"backupFile\":{}}}",
+                json_escape_str(rel),
+                json_escape_str(&backup_name),
+            ));
+            written_files.push(rel.clone());
+        }
+
+        let created_json: Vec<String> = created_exclusively
+            .iter()
+            .map(|s| json_escape_str(s))
+            .collect();
+        let manifest_content = format!(
+            "{{\"createdExclusively\":[{}],\"backups\":[{}]}}\n",
+            created_json.join(","),
+            backups_json.join(",")
+        );
+        fs::write(&manifest_path, manifest_content).map_err(|e| e.to_string())?;
+
         let report_path = app_dir.join(".pingnative").join("migration-report.json");
         if let Some(parent) = report_path.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1186,12 +1524,64 @@ pub fn run_migration_assistant(
         }
     }
     if !written_files.is_empty() {
-        println!("  Written:");
+        println!("  Written (reversible via `--revert`):");
         for w in written_files {
             println!("    - {w}");
         }
     }
     Ok(())
+}
+
+fn rewrite_local_storage_calls(src: &str) -> String {
+    let mut out = src
+        .replace("localStorage.setItem(", "stor.set(")
+        .replace("localStorage.removeItem(", "stor.remove(")
+        .replace("localStorage.clear()", "stor.clear()");
+    // Rewrite localStorage.getItem(expr) -> stor.getString(expr, "") safely when balanced
+    while let Some(idx) = out.find("localStorage.getItem(") {
+        let start = idx + "localStorage.getItem(".len();
+        let bytes = out.as_bytes();
+        let mut depth = 1usize;
+        let mut i = start;
+        let mut close_idx = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(end) = close_idx else {
+            break;
+        };
+        let inner = out[start..end].trim().to_string();
+        let replacement = format!("stor.getString({inner}, \"\")");
+        out.replace_range(idx..=end, &replacement);
+    }
+    out
+}
+
+fn ensure_stor_import(src: &str) -> String {
+    if (src.contains("from \"@pingnative/core\"") || src.contains("from '@pingnative/core'"))
+        && src.contains("stor")
+    {
+        return src.to_string();
+    }
+    let import_line = "import { stor } from \"@pingnative/core\";\n";
+    if let Some(rest) = src.strip_prefix("\"use client\";\n") {
+        format!("\"use client\";\n{import_line}{rest}")
+    } else if let Some(rest) = src.strip_prefix("'use client';\n") {
+        format!("'use client';\n{import_line}{rest}")
+    } else {
+        format!("{import_line}{src}")
+    }
 }
 
 #[cfg(test)]
@@ -1216,16 +1606,14 @@ mod tests {
     }
 
     #[test]
-    fn migration_assistant_detects_local_storage_and_requires_confirmation_to_write() {
+    fn migration_assistant_detects_local_storage_and_supports_reversible_apply_and_revert() {
         let tmp =
             std::env::temp_dir().join(format!("pingnative_migrate_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("app")).unwrap();
-        fs::write(
-            tmp.join("app").join("page.tsx"),
-            "\"use client\";\nexport default function Demo() {\n  const val = localStorage.getItem(\"k\");\n  return <div>{val}</div>;\n}\n",
-        )
-        .unwrap();
+        let original_src = "\"use client\";\nexport default function Demo() {\n  const val = localStorage.getItem(\"k\");\n  localStorage.setItem(\"k\", val);\n  return <div>{val}</div>;\n}\n";
+        let page_path = tmp.join("app").join("page.tsx");
+        fs::write(&page_path, original_src).unwrap();
 
         let (rep, suggestions) = plan_nextjs_migration(&tmp);
         assert_eq!(rep.routes_count, 1);
@@ -1233,13 +1621,27 @@ mod tests {
         assert!(suggestions.iter().any(|s| s.kind == "scaffold-config"));
 
         // Applying without `--yes` must fail cleanly and leave app untouched:
-        let err = run_migration_assistant(&tmp, true, false, false).unwrap_err();
+        let err = run_migration_assistant(&tmp, true, false, false, false).unwrap_err();
         assert!(err.contains("--apply --yes"));
         assert!(!tmp.join(".pingnative/migration-report.json").exists());
 
         // Dry-run succeeds without writing:
-        assert!(run_migration_assistant(&tmp, false, false, false).is_ok());
+        assert!(run_migration_assistant(&tmp, false, false, false, false).is_ok());
         assert!(!tmp.join(".pingnative/migration-report.json").exists());
+
+        // Apply with --yes creates config + rewrites localStorage + backs up original:
+        assert!(run_migration_assistant(&tmp, true, true, false, false).is_ok());
+        assert!(tmp.join("pingnative.config.ts").is_file());
+        let migrated = fs::read_to_string(&page_path).unwrap();
+        assert!(migrated.contains("import { stor } from \"@pingnative/core\";"));
+        assert!(migrated.contains("stor.getString(\"k\", \"\")"));
+        assert!(migrated.contains("stor.set(\"k\", val)"));
+        assert!(!migrated.contains("localStorage."));
+
+        // Revert restores original file verbatim and removes newly scaffolded config:
+        assert!(run_migration_assistant(&tmp, false, false, true, false).is_ok());
+        assert_eq!(fs::read_to_string(&page_path).unwrap(), original_src);
+        assert!(!tmp.join("pingnative.config.ts").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

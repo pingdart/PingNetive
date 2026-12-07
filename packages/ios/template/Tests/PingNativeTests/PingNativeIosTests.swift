@@ -167,4 +167,40 @@ final class PingNativeIosTests: XCTestCase {
         try XCTSkipUnless(succeeded, "External https://httpbin.org/post unreachable in current network")
         XCTAssertTrue(bodyText.contains("ios-aot"))
     }
+
+    func testP0P1HardwareDispatchAndSafeFailurePaths() {
+        let view = PingNativeView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+
+        let bioExp = expectation(description: "Biometry type query")
+        PingNativeNative.dispatch(from: view, module: "biometrics", method: "getBiometryType", arg: "") { ok, val, _ in
+            XCTAssertTrue(ok)
+            XCTAssertTrue(["faceID", "touchID", "none"].contains(val))
+            bioExp.fulfill()
+        }
+        waitForExpectations(timeout: 3.0)
+
+        let audioErrExp = expectation(description: "Missing audio file fails cleanly")
+        PingNativeNative.dispatch(from: view, module: "audioPlayer", method: "play", arg: "/tmp/nonexistent_pingnative_audio_98765.m4a") { ok, _, err in
+            XCTAssertFalse(ok)
+            XCTAssertTrue((err ?? "").hasPrefix("INVALID_ARGUMENT:"))
+            audioErrExp.fulfill()
+        }
+        waitForExpectations(timeout: 3.0)
+
+        let bgRegExp = expectation(description: "Background task register")
+        PingNativeNative.dispatch(from: view, module: "backgroundTask", method: "register", arg: "ios_sync_test") { ok, val, _ in
+            XCTAssertTrue(ok)
+            XCTAssertEqual(val, "true")
+            bgRegExp.fulfill()
+        }
+        waitForExpectations(timeout: 3.0)
+
+        let bgFinExp = expectation(description: "Background task finish")
+        PingNativeNative.dispatch(from: view, module: "backgroundTask", method: "finish", arg: "ios_sync_test") { ok, val, _ in
+            XCTAssertTrue(ok)
+            XCTAssertEqual(val, "true")
+            bgFinExp.fulfill()
+        }
+        waitForExpectations(timeout: 3.0)
+    }
 }

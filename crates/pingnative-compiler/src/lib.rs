@@ -1035,4 +1035,71 @@ export default function ContextDemo() {
             assert_eq!(host.tree().children[3].text.as_deref(), Some("after:amber"));
         }
     }
+
+    #[test]
+    fn compiles_batched_state_keyed_reorder_effect_and_nested_events_across_targets() {
+        let tsx = r#"
+import { useState, useEffect } from "react";
+
+function ActionCard({ title, onSelect }: { title: string; onSelect: () => void }) {
+  return <button onClick={onSelect}>{title}</button>;
+}
+
+export default function SemanticStress() {
+  const [count, setCount] = useState(0);
+  const [status, setStatus] = useState("idle");
+  const [reversed, setReversed] = useState(false);
+
+  useEffect(() => {
+    setStatus("active");
+    return () => {
+      setStatus("cleaned");
+    };
+  }, [count]);
+
+  const rows = reversed ? ["k2:Beta", "k1:Alpha"] : ["k1:Alpha", "k2:Beta"];
+  return (
+    <div>
+      <p>{count}:{status}</p>
+      <ActionCard
+        title="BatchAndFlip"
+        onSelect={() => {
+          setCount(count + 1);
+          setReversed(!reversed);
+        }}
+      />
+      {rows.map((entry) => (
+        <span key={entry}>{entry}</span>
+      ))}
+    </div>
+  );
+}
+"#;
+        for target in [
+            pingnative_runtime::CompileTarget::Web,
+            pingnative_runtime::CompileTarget::Android,
+            pingnative_runtime::CompileTarget::Ios,
+            pingnative_runtime::CompileTarget::Windows,
+            pingnative_runtime::CompileTarget::MacOS,
+            pingnative_runtime::CompileTarget::Linux,
+        ] {
+            let ir = compile_tsx_for_target(tsx, target).expect("semantic stress compiles");
+            let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+            assert_eq!(host.tree().children[2].key.as_deref(), Some("k1:Alpha"));
+            assert_eq!(host.tree().children[3].key.as_deref(), Some("k2:Beta"));
+
+            let ev = host.tree().children[1]
+                .on_click
+                .expect("ActionCard nested onClick propagates");
+            assert!(host.trigger(ev));
+            // Both count and reversed update cleanly in a single batched interaction:
+            assert_eq!(host.tree().children[0].text.as_deref(), Some("1:active"));
+            assert_eq!(host.tree().children[2].key.as_deref(), Some("k2:Beta"));
+            assert_eq!(host.tree().children[3].key.as_deref(), Some("k1:Alpha"));
+
+            use pingnative_runtime::NativeApp;
+            host.app.unmount_effects(&mut host.state);
+            assert_eq!(host.state.get_text(1), "cleaned");
+        }
+    }
 }

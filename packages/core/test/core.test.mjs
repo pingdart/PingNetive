@@ -108,3 +108,71 @@ test("native modules expose accurate capabilities and bridge invocation", async 
     delete globalThis.__PINGNATIVE_NATIVE__;
   }
 });
+
+test("P0/P1 hardware SDK modules reject cleanly without bridge and route through native bridge when present", async () => {
+  await assert.rejects(
+    () => native.camera.capture(),
+    (err) => err instanceof NativeApiError && err.code === "UNAVAILABLE",
+  );
+  await assert.rejects(
+    () => native.geolocation.getCurrentPosition(),
+    (err) => err instanceof NativeApiError && err.code === "UNAVAILABLE",
+  );
+  await assert.rejects(
+    () => native.filePicker.pickSaveFile("report.csv"),
+    (err) => err instanceof NativeApiError && err.code === "UNAVAILABLE",
+  );
+
+  const recordedCalls = [];
+  globalThis.__PINGNATIVE_NATIVE__ = {
+    isAvailable: (mod) =>
+      [
+        "camera",
+        "microphone",
+        "audioPlayer",
+        "geolocation",
+        "bluetoothLE",
+        "biometrics",
+        "contacts",
+        "filePicker",
+        "share",
+        "backgroundTask",
+      ].includes(mod),
+    invoke: async (mod, method, args) => {
+      recordedCalls.push({ mod, method, args });
+      if (mod === "biometrics" && method === "getBiometryType") return "touchID";
+      if (mod === "geolocation" && method === "getCurrentPosition") {
+        return { latitude: 17.385, longitude: 78.4867, accuracy: 12, timestamp: 1700000000000 };
+      }
+      if (mod === "bluetoothLE" && method === "scan") {
+        return [{ id: "BLE-01", name: "PingSensor", rssi: -55, connected: false }];
+      }
+      if (mod === "filePicker" && method === "pickMultiple") {
+        return [{ name: "invoice.pdf", uri: "/tmp/invoice.pdf", mimeType: "application/pdf", sizeBytes: 1024 }];
+      }
+      if (mod === "contacts" && method === "getAll") {
+        return [{ id: "c1", name: "Aarav", phones: ["+919999999999"], emails: [] }];
+      }
+      return true;
+    },
+  };
+  try {
+    assert.equal(await native.biometrics.getBiometryType(), "touchID");
+    const pos = await native.geolocation.getCurrentPosition({ timeout: 2000 });
+    assert.equal(pos.latitude, 17.385);
+    const devs = await native.bluetoothLE.scan({ timeout: 1000 });
+    assert.equal(devs.length, 1);
+    assert.equal(devs[0].name, "PingSensor");
+    const picked = await native.filePicker.pickMultiple();
+    assert.equal(picked[0].name, "invoice.pdf");
+    const contacts = await native.contacts.getAll();
+    assert.equal(contacts[0].name, "Aarav");
+    await native.audioPlayer.play("/tmp/sample.m4a");
+    await native.backgroundTask.register("sync_01");
+    await native.backgroundTask.finish("sync_01");
+    assert.ok(recordedCalls.some((c) => c.mod === "audioPlayer" && c.method === "play"));
+    assert.ok(recordedCalls.some((c) => c.mod === "backgroundTask" && c.method === "finish"));
+  } finally {
+    delete globalThis.__PINGNATIVE_NATIVE__;
+  }
+});

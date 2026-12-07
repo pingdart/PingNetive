@@ -1,7 +1,12 @@
+#import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#import <Contacts/Contacts.h>
+#import <CoreBluetooth/CoreBluetooth.h>
+#import <CoreLocation/CoreLocation.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #import <Network/Network.h>
 #import <Security/Security.h>
 #import <UserNotifications/UserNotifications.h>
@@ -524,6 +529,799 @@ int32_t pn_macos_notify(const char *title_c, const char *body_c, char **err_out)
                                                                               trigger:nil];
             [center addNotificationRequest:req withCompletionHandler:nil];
         }];
+        return 0;
+    }
+}
+
+static NSString *pn_json_serialize(id obj) {
+    if (!obj) return @"{}";
+    NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
+    if (!data) return @"{}";
+    NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    return s ?: @"{}";
+}
+
+char *pn_macos_pick_files(int32_t mode) {
+    @autoreleasepool {
+        if (!NSApp) {
+            return NULL;
+        }
+        __block char *selected = NULL;
+        void (^pickBlock)(void) = ^{
+            if (mode == 1) {
+                NSSavePanel *panel = [NSSavePanel savePanel];
+                if ([panel runModal] == NSModalResponseOK && panel.URL) {
+                    selected = pn_dup_nsstring(panel.URL.path);
+                }
+            } else if (mode == 2) {
+                NSOpenPanel *panel = [NSOpenPanel openPanel];
+                panel.canChooseFiles = YES;
+                panel.canChooseDirectories = NO;
+                panel.allowsMultipleSelection = YES;
+                if ([panel runModal] == NSModalResponseOK) {
+                    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+                    for (NSURL *u in panel.URLs) {
+                        if (u.path.length) [paths addObject:u.path];
+                    }
+                    selected = pn_dup_nsstring(pn_json_serialize(paths));
+                }
+            } else if (mode == 3) {
+                NSOpenPanel *panel = [NSOpenPanel openPanel];
+                panel.canChooseFiles = NO;
+                panel.canChooseDirectories = YES;
+                panel.allowsMultipleSelection = NO;
+                if ([panel runModal] == NSModalResponseOK && panel.URL) {
+                    selected = pn_dup_nsstring(panel.URL.path);
+                }
+            } else {
+                NSOpenPanel *panel = [NSOpenPanel openPanel];
+                panel.canChooseFiles = YES;
+                panel.canChooseDirectories = NO;
+                panel.allowsMultipleSelection = NO;
+                if ([panel runModal] == NSModalResponseOK && panel.URL) {
+                    selected = pn_dup_nsstring(panel.URL.path);
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            pickBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), pickBlock);
+        }
+        return selected;
+    }
+}
+
+int32_t pn_macos_share(const char *text_c, const char *url_c, char **err_out) {
+    @autoreleasepool {
+        if (!NSApp) {
+            pn_set_err(err_out, @"UNAVAILABLE: System share sheet requires an active macOS GUI window");
+            return -1;
+        }
+        NSMutableArray *items = [NSMutableArray array];
+        if (text_c && text_c[0]) {
+            NSString *t = [NSString stringWithUTF8String:text_c];
+            if (t.length) [items addObject:t];
+        }
+        if (url_c && url_c[0]) {
+            NSString *us = [NSString stringWithUTF8String:url_c];
+            NSURL *u = us.length ? [NSURL URLWithString:us] : nil;
+            if (u) [items addObject:u];
+        }
+        if (items.count == 0) {
+            pn_set_err(err_out, @"INVALID_ARGUMENT: Nothing to share");
+            return -1;
+        }
+        __block BOOL launched = NO;
+        void (^shareBlock)(void) = ^{
+            NSWindow *win = NSApp.keyWindow ?: NSApp.mainWindow;
+            NSView *anchor = win.contentView;
+            if (!anchor) return;
+            NSSharingServicePicker *picker = [[NSSharingServicePicker alloc] initWithItems:items];
+            NSRect rect = NSMakeRect(NSMidX(anchor.bounds), NSMidY(anchor.bounds), 1, 1);
+            [picker showRelativeToRect:rect ofView:anchor preferredEdge:NSRectEdgeMinY];
+            launched = YES;
+        };
+        if ([NSThread isMainThread]) {
+            shareBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), shareBlock);
+        }
+        if (!launched) {
+            pn_set_err(err_out, @"UNAVAILABLE: No active macOS window view for share sheet");
+            return -1;
+        }
+        return 0;
+    }
+}
+
+/* ---------------- Permission Checks (OS TCC) ---------------- */
+/* Returns: 0=unavailable, 1=prompt, 2=granted, 3=denied */
+int32_t pn_macos_permission_status(const char *perm_c) {
+    if (!perm_c) return 0;
+    @autoreleasepool {
+        NSString *p = [[NSString stringWithUTF8String:perm_c] lowercaseString];
+        if ([p isEqualToString:@"camera"]) {
+            AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            if (st == AVAuthorizationStatusAuthorized) return 2;
+            if (st == AVAuthorizationStatusDenied || st == AVAuthorizationStatusRestricted) return 3;
+            return 1;
+        }
+        if ([p isEqualToString:@"microphone"] || [p isEqualToString:@"audiorecorder"]) {
+            AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+            if (st == AVAuthorizationStatusAuthorized) return 2;
+            if (st == AVAuthorizationStatusDenied || st == AVAuthorizationStatusRestricted) return 3;
+            return 1;
+        }
+        if ([p isEqualToString:@"location"] || [p isEqualToString:@"geolocation"]) {
+            if (![CLLocationManager locationServicesEnabled]) return 0;
+            CLLocationManager *mgr = [[CLLocationManager alloc] init];
+            CLAuthorizationStatus st = mgr.authorizationStatus;
+            if (st == kCLAuthorizationStatusAuthorizedAlways) return 2;
+            if (st == kCLAuthorizationStatusDenied || st == kCLAuthorizationStatusRestricted) return 3;
+            return 1;
+        }
+        if ([p isEqualToString:@"bluetooth"] || [p isEqualToString:@"bluetoothle"]) {
+            CBManagerAuthorization auth = [CBCentralManager authorization];
+            if (auth == CBManagerAuthorizationAllowedAlways) return 2;
+            if (auth == CBManagerAuthorizationDenied || auth == CBManagerAuthorizationRestricted) return 3;
+            return 1;
+        }
+        if ([p isEqualToString:@"contacts"]) {
+            CNAuthorizationStatus st = [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts];
+            if (st == CNAuthorizationStatusAuthorized) return 2;
+            if (st == CNAuthorizationStatusDenied || st == CNAuthorizationStatusRestricted) return 3;
+            return 1;
+        }
+        if ([p isEqualToString:@"notifications"] || [p isEqualToString:@"localnotifications"]) {
+            if (![NSBundle mainBundle].bundleIdentifier) return 0;
+            __block int32_t res = 1;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [[UNUserNotificationCenter currentNotificationCenter] getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+                if (settings.authorizationStatus == UNAuthorizationStatusAuthorized ||
+                    settings.authorizationStatus == UNAuthorizationStatusProvisional) {
+                    res = 2;
+                } else if (settings.authorizationStatus == UNAuthorizationStatusDenied) {
+                    res = 3;
+                } else {
+                    res = 1;
+                }
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)));
+            return res;
+        }
+        if ([p isEqualToString:@"biometrics"] || [p isEqualToString:@"touchid"] || [p isEqualToString:@"faceid"]) {
+            LAContext *ctx = [[LAContext alloc] init];
+            NSError *err = nil;
+            if ([ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err]) {
+                return 2;
+            }
+            if (err && err.code == LAErrorBiometryNotEnrolled) return 1;
+            return 0;
+        }
+        return 0;
+    }
+}
+
+/* ---------------- Biometrics (LocalAuthentication) ---------------- */
+
+char *pn_macos_biometrics_type(void) {
+    @autoreleasepool {
+        LAContext *ctx = [[LAContext alloc] init];
+        NSError *err = nil;
+        if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err]) {
+            return strdup("none");
+        }
+        if (ctx.biometryType == LABiometryTypeTouchID) return strdup("touchID");
+        if (ctx.biometryType == LABiometryTypeFaceID) return strdup("faceID");
+        return strdup("none");
+    }
+}
+
+int32_t pn_macos_biometrics_authenticate(const char *reason_c, char **err_out) {
+    @autoreleasepool {
+        if (!NSApp) {
+            pn_set_err(err_out, @"UNAVAILABLE: Biometric prompt requires an interactive macOS GUI app session");
+            return -1;
+        }
+        LAContext *ctx = [[LAContext alloc] init];
+        NSError *availErr = nil;
+        if (![ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&availErr]) {
+            pn_set_err(err_out, [NSString stringWithFormat:@"UNAVAILABLE: %@", availErr.localizedDescription ?: @"Biometrics unavailable on this Mac"]);
+            return -1;
+        }
+        NSString *reason = (reason_c && reason_c[0]) ? [NSString stringWithUTF8String:reason_c] : @"Authenticate to continue";
+        __block BOOL ok = NO;
+        __block NSError *authErr = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [ctx evaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics
+            localizedReason:reason
+                      reply:^(BOOL success, NSError * _Nullable error) {
+            ok = success;
+            authErr = error;
+            dispatch_semaphore_signal(sem);
+        }];
+        long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)));
+        if (waited != 0) {
+            [ctx invalidate];
+            pn_set_err(err_out, @"TIMEOUT: Biometric authentication timed out");
+            return -1;
+        }
+        if (!ok) {
+            NSInteger code = authErr ? authErr.code : 0;
+            NSString *prefix = (code == LAErrorUserCancel || code == LAErrorAppCancel || code == LAErrorSystemCancel)
+                ? @"CANCELLED"
+                : @"PERMISSION_DENIED";
+            pn_set_err(err_out, [NSString stringWithFormat:@"%@: %@", prefix, authErr.localizedDescription ?: @"Biometric verification failed"]);
+            return -1;
+        }
+        return 0;
+    }
+}
+
+/* ---------------- Camera, Microphone, AudioPlayer (AVFoundation) ---------------- */
+
+int32_t pn_macos_camera_has_flash(void) {
+    @autoreleasepool {
+        AVCaptureDeviceDiscoverySession *session = [AVCaptureDeviceDiscoverySession
+            discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera]
+                                  mediaType:AVMediaTypeVideo
+                                   position:AVCaptureDevicePositionUnspecified];
+        for (AVCaptureDevice *dev in session.devices) {
+            if (dev.hasFlash || dev.hasTorch) return 1;
+        }
+        return 0;
+    }
+}
+
+@interface PnMacPhotoCaptureDelegate : NSObject <AVCapturePhotoCaptureDelegate>
+@property (nonatomic, copy) NSString *outPath;
+@property (nonatomic, strong) NSError *captureErr;
+@property (nonatomic, assign) BOOL finished;
+@property (nonatomic, strong) dispatch_semaphore_t sem;
+@end
+
+@implementation PnMacPhotoCaptureDelegate
+- (void)captureOutput:(AVCapturePhotoOutput *)output didFinishProcessingPhoto:(AVCapturePhoto *)photo error:(nullable NSError *)error {
+    (void)output;
+    if (error) {
+        self.captureErr = error;
+    } else if (photo) {
+        NSData *jpeg = [photo fileDataRepresentation];
+        if (jpeg && self.outPath) {
+            NSError *writeErr = nil;
+            if (![jpeg writeToFile:self.outPath options:NSDataWritingAtomic error:&writeErr]) {
+                self.captureErr = writeErr;
+            } else {
+                self.finished = YES;
+            }
+        }
+    }
+    if (self.sem) dispatch_semaphore_signal(self.sem);
+}
+@end
+
+char *pn_macos_camera_capture(const char *dest_path_c, char **err_out) {
+    @autoreleasepool {
+        AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+        if (st == AVAuthorizationStatusDenied || st == AVAuthorizationStatusRestricted) {
+            pn_set_err(err_out, @"PERMISSION_DENIED: macOS Camera permission denied in System Settings");
+            return NULL;
+        }
+        if (st == AVAuthorizationStatusNotDetermined) {
+            if (!NSApp) {
+                pn_set_err(err_out, @"PERMISSION_DENIED: Camera permission not yet granted");
+                return NULL;
+            }
+            __block BOOL granted = NO;
+            dispatch_semaphore_t psem = dispatch_semaphore_create(0);
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL g) {
+                granted = g;
+                dispatch_semaphore_signal(psem);
+            }];
+            dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)));
+            if (!granted) {
+                pn_set_err(err_out, @"PERMISSION_DENIED: User declined macOS Camera access");
+                return NULL;
+            }
+        }
+        AVCaptureDeviceDiscoverySession *disc = [AVCaptureDeviceDiscoverySession
+            discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera]
+                                  mediaType:AVMediaTypeVideo
+                                   position:AVCaptureDevicePositionUnspecified];
+        AVCaptureDevice *device = disc.devices.firstObject;
+        if (!device) {
+            pn_set_err(err_out, @"UNAVAILABLE: No video capture camera available on this Mac");
+            return NULL;
+        }
+        NSError *inputErr = nil;
+        AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&inputErr];
+        if (!input || inputErr) {
+            pn_set_err(err_out, [NSString stringWithFormat:@"HARDWARE_ERROR: %@", inputErr.localizedDescription ?: @"Failed opening camera device"]);
+            return NULL;
+        }
+        AVCaptureSession *session = [[AVCaptureSession alloc] init];
+        session.sessionPreset = AVCaptureSessionPresetPhoto;
+        if (![session canAddInput:input]) {
+            pn_set_err(err_out, @"HARDWARE_ERROR: Cannot attach camera input");
+            return NULL;
+        }
+        [session addInput:input];
+        AVCapturePhotoOutput *photoOut = [[AVCapturePhotoOutput alloc] init];
+        if (![session canAddOutput:photoOut]) {
+            pn_set_err(err_out, @"HARDWARE_ERROR: Cannot attach photo capture output");
+            return NULL;
+        }
+        [session addOutput:photoOut];
+        NSString *outPath = (dest_path_c && dest_path_c[0])
+            ? [NSString stringWithUTF8String:dest_path_c]
+            : [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"pingnative_photo_%@.jpg", [[NSUUID UUID] UUIDString]]];
+
+        [session startRunning];
+        PnMacPhotoCaptureDelegate *del = [[PnMacPhotoCaptureDelegate alloc] init];
+        del.outPath = outPath;
+        del.sem = dispatch_semaphore_create(0);
+        AVCapturePhotoSettings *settings = [AVCapturePhotoSettings photoSettings];
+        [photoOut capturePhotoWithSettings:settings delegate:del];
+        long waited = dispatch_semaphore_wait(del.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)));
+        [session stopRunning];
+        if (waited != 0) {
+            pn_set_err(err_out, @"TIMEOUT: Camera capture timed out");
+            return NULL;
+        }
+        if (del.captureErr || !del.finished) {
+            pn_set_err(err_out, [NSString stringWithFormat:@"HARDWARE_ERROR: %@", del.captureErr.localizedDescription ?: @"Camera capture failed"]);
+            return NULL;
+        }
+        NSNumber *fileSize = [[NSFileManager defaultManager] attributesOfItemAtPath:outPath error:nil][NSFileSize] ?: @0;
+        return pn_dup_nsstring(pn_json_serialize(@{
+            @"uri": outPath,
+            @"format": @"jpeg",
+            @"mimeType": @"image/jpeg",
+            @"sizeBytes": fileSize
+        }));
+    }
+}
+
+static id pn_media_lock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSObject alloc] init]; });
+    return lock;
+}
+
+static AVAudioRecorder *g_pn_recorder = nil;
+static NSString *g_pn_record_path = nil;
+static CFAbsoluteTime g_pn_record_start = 0;
+static AVAudioPlayer *g_pn_player = nil;
+
+int32_t pn_macos_audio_record_start(const char *path_c, char **err_out) {
+    @autoreleasepool {
+        AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (st == AVAuthorizationStatusDenied || st == AVAuthorizationStatusRestricted) {
+            pn_set_err(err_out, @"PERMISSION_DENIED: macOS Microphone permission denied in System Settings");
+            return -1;
+        }
+        if (st == AVAuthorizationStatusNotDetermined) {
+            if (!NSApp) {
+                pn_set_err(err_out, @"PERMISSION_DENIED: Microphone permission not yet granted");
+                return -1;
+            }
+            __block BOOL granted = NO;
+            dispatch_semaphore_t psem = dispatch_semaphore_create(0);
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL g) {
+                granted = g;
+                dispatch_semaphore_signal(psem);
+            }];
+            dispatch_semaphore_wait(psem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)));
+            if (!granted) {
+                pn_set_err(err_out, @"PERMISSION_DENIED: User declined macOS Microphone access");
+                return -1;
+            }
+        }
+        NSString *outPath = (path_c && path_c[0])
+            ? [NSString stringWithUTF8String:path_c]
+            : [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"pingnative_rec_%@.m4a", [[NSUUID UUID] UUIDString]]];
+        NSURL *url = [NSURL fileURLWithPath:outPath];
+        NSDictionary *settings = @{
+            AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+            AVSampleRateKey: @44100.0,
+            AVNumberOfChannelsKey: @1,
+            AVEncoderAudioQualityKey: @(AVAudioQualityMedium)
+        };
+        @synchronized(pn_media_lock()) {
+            if (g_pn_recorder.isRecording) {
+                [g_pn_recorder stop];
+            }
+            NSError *err = nil;
+            AVAudioRecorder *rec = [[AVAudioRecorder alloc] initWithURL:url settings:settings error:&err];
+            if (!rec || err || ![rec prepareToRecord] || ![rec record]) {
+                pn_set_err(err_out, [NSString stringWithFormat:@"HARDWARE_ERROR: %@", err.localizedDescription ?: @"Failed starting audio recorder"]);
+                return -1;
+            }
+            g_pn_recorder = rec;
+            g_pn_record_path = outPath;
+            g_pn_record_start = CFAbsoluteTimeGetCurrent();
+        }
+        return 0;
+    }
+}
+
+char *pn_macos_audio_record_stop(char **err_out) {
+    @autoreleasepool {
+        @synchronized(pn_media_lock()) {
+            if (!g_pn_recorder) {
+                pn_set_err(err_out, @"INVALID_ARGUMENT: No active microphone recording");
+                return NULL;
+            }
+            [g_pn_recorder stop];
+            double durationMs = (CFAbsoluteTimeGetCurrent() - g_pn_record_start) * 1000.0;
+            NSString *path = g_pn_record_path ?: @"";
+            NSNumber *sz = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil][NSFileSize] ?: @0;
+            g_pn_recorder = nil;
+            g_pn_record_path = nil;
+            return pn_dup_nsstring(pn_json_serialize(@{
+                @"uri": path,
+                @"durationMs": @((long long)(durationMs > 0 ? durationMs : 0)),
+                @"mimeType": @"audio/mp4",
+                @"sizeBytes": sz
+            }));
+        }
+    }
+}
+
+int32_t pn_macos_audio_play(const char *path_or_url_c, double volume, char **err_out) {
+    @autoreleasepool {
+        @synchronized(pn_media_lock()) {
+            if (!path_or_url_c || !path_or_url_c[0]) {
+                if (g_pn_player) {
+                    [g_pn_player play];
+                    return 0;
+                }
+                pn_set_err(err_out, @"INVALID_ARGUMENT: Audio URI is required");
+                return -1;
+            }
+            NSString *raw = [NSString stringWithUTF8String:path_or_url_c];
+            NSURL *url = ([raw hasPrefix:@"file://"] ? [NSURL URLWithString:raw] : [NSURL fileURLWithPath:raw]);
+            if (!url || ![[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
+                pn_set_err(err_out, [NSString stringWithFormat:@"INVALID_ARGUMENT: Audio file not found at %@", raw]);
+                return -1;
+            }
+            NSError *err = nil;
+            AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&err];
+            if (!player || err) {
+                pn_set_err(err_out, [NSString stringWithFormat:@"HARDWARE_ERROR: %@", err.localizedDescription ?: @"Failed loading audio"]);
+                return -1;
+            }
+            player.volume = (float)(volume >= 0.0 && volume <= 1.0 ? volume : 1.0);
+            if (![player prepareToPlay] || ![player play]) {
+                pn_set_err(err_out, @"HARDWARE_ERROR: Failed starting audio playback");
+                return -1;
+            }
+            g_pn_player = player;
+            return 0;
+        }
+    }
+}
+
+int32_t pn_macos_audio_pause(void) {
+    @synchronized(pn_media_lock()) {
+        if (!g_pn_player) return -1;
+        [g_pn_player pause];
+        return 0;
+    }
+}
+
+int32_t pn_macos_audio_stop(void) {
+    @synchronized(pn_media_lock()) {
+        if (!g_pn_player) return 0;
+        [g_pn_player stop];
+        g_pn_player = nil;
+        return 0;
+    }
+}
+
+int32_t pn_macos_audio_seek(double seconds) {
+    @synchronized(pn_media_lock()) {
+        if (!g_pn_player) return -1;
+        g_pn_player.currentTime = seconds >= 0.0 ? seconds : 0.0;
+        return 0;
+    }
+}
+
+int32_t pn_macos_audio_set_volume(double volume) {
+    @synchronized(pn_media_lock()) {
+        if (!g_pn_player) return -1;
+        g_pn_player.volume = (float)(volume < 0.0 ? 0.0 : (volume > 1.0 ? 1.0 : volume));
+        return 0;
+    }
+}
+
+/* ---------------- Geolocation (CoreLocation) ---------------- */
+
+@interface PnMacLocationHelper : NSObject <CLLocationManagerDelegate>
+@property (nonatomic, strong) CLLocationManager *mgr;
+@property (nonatomic, strong) CLLocation *location;
+@property (nonatomic, strong) NSError *locError;
+@property (nonatomic, strong) dispatch_semaphore_t sem;
+@end
+
+@implementation PnMacLocationHelper
+- (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
+    if (locations.lastObject) {
+        self.location = locations.lastObject;
+        [manager stopUpdatingLocation];
+        dispatch_semaphore_signal(self.sem);
+    }
+}
+- (void)locationManager:(CLLocationManager *)manager didFailWithError:(NSError *)error {
+    (void)manager;
+    self.locError = error;
+    dispatch_semaphore_signal(self.sem);
+}
+@end
+
+char *pn_macos_geolocation_current(uint64_t timeout_ms, char **err_out) {
+    @autoreleasepool {
+        if (![CLLocationManager locationServicesEnabled]) {
+            pn_set_err(err_out, @"UNAVAILABLE: macOS Location Services disabled");
+            return NULL;
+        }
+        __block PnMacLocationHelper *helper = [[PnMacLocationHelper alloc] init];
+        helper.sem = dispatch_semaphore_create(0);
+        __block CLAuthorizationStatus authSt = kCLAuthorizationStatusNotDetermined;
+        dispatch_block_t startLoc = ^{
+            helper.mgr = [[CLLocationManager alloc] init];
+            helper.mgr.delegate = helper;
+            helper.mgr.desiredAccuracy = kCLLocationAccuracyHundredMeters;
+            authSt = helper.mgr.authorizationStatus;
+            if (authSt == kCLAuthorizationStatusAuthorizedAlways) {
+                [helper.mgr startUpdatingLocation];
+            } else if (authSt == kCLAuthorizationStatusNotDetermined && NSApp) {
+                [helper.mgr requestWhenInUseAuthorization];
+                [helper.mgr startUpdatingLocation];
+            }
+        };
+        if ([NSThread isMainThread]) {
+            startLoc();
+        } else if (NSApp) {
+            dispatch_sync(dispatch_get_main_queue(), startLoc);
+        } else {
+            startLoc();
+        }
+        if (authSt == kCLAuthorizationStatusDenied || authSt == kCLAuthorizationStatusRestricted) {
+            pn_set_err(err_out, @"PERMISSION_DENIED: macOS Location permission denied");
+            return NULL;
+        }
+        if (authSt == kCLAuthorizationStatusNotDetermined && !NSApp) {
+            pn_set_err(err_out, @"PERMISSION_DENIED: Location authorization requires interactive macOS app prompt");
+            return NULL;
+        }
+        uint64_t effMs = timeout_ms < 500 ? 500 : (timeout_ms > 10000 ? 10000 : timeout_ms);
+        long waited = dispatch_semaphore_wait(helper.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(effMs * NSEC_PER_MSEC)));
+        dispatch_block_t stopLoc = ^{ [helper.mgr stopUpdatingLocation]; };
+        if ([NSThread isMainThread]) { stopLoc(); } else if (NSApp) { dispatch_sync(dispatch_get_main_queue(), stopLoc); } else { stopLoc(); }
+
+        if (waited != 0) {
+            pn_set_err(err_out, @"TIMEOUT: Timed out waiting for CoreLocation fix");
+            return NULL;
+        }
+        if (helper.locError) {
+            NSString *prefix = (helper.locError.code == kCLErrorDenied) ? @"PERMISSION_DENIED" : @"HARDWARE_ERROR";
+            pn_set_err(err_out, [NSString stringWithFormat:@"%@: %@", prefix, helper.locError.localizedDescription]);
+            return NULL;
+        }
+        if (!helper.location) {
+            pn_set_err(err_out, @"UNAVAILABLE: No location coordinate available");
+            return NULL;
+        }
+        CLLocation *loc = helper.location;
+        return pn_dup_nsstring(pn_json_serialize(@{
+            @"latitude": @(loc.coordinate.latitude),
+            @"longitude": @(loc.coordinate.longitude),
+            @"accuracy": @(loc.horizontalAccuracy),
+            @"altitude": @(loc.altitude),
+            @"altitudeAccuracy": @(loc.verticalAccuracy),
+            @"speed": @(loc.speed),
+            @"timestamp": @((long long)([loc.timestamp timeIntervalSince1970] * 1000.0))
+        }));
+    }
+}
+
+/* ---------------- Bluetooth LE (CoreBluetooth) ---------------- */
+
+@interface PnMacBleScanner : NSObject <CBCentralManagerDelegate>
+@property (nonatomic, strong) CBCentralManager *central;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *discovered;
+@property (nonatomic, strong) dispatch_semaphore_t stateSem;
+@property (nonatomic, assign) CBManagerState lastState;
+@property (nonatomic, assign) BOOL scanning;
+@end
+
+@implementation PnMacBleScanner
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _discovered = [NSMutableDictionary dictionary];
+        _stateSem = dispatch_semaphore_create(0);
+        _lastState = CBManagerStateUnknown;
+    }
+    return self;
+}
+- (void)centralManagerDidUpdateState:(CBCentralManager *)central {
+    self.lastState = central.state;
+    if (central.state != CBManagerStateUnknown) {
+        dispatch_semaphore_signal(self.stateSem);
+    }
+}
+- (void)centralManager:(CBCentralManager *)central
+ didDiscoverPeripheral:(CBPeripheral *)peripheral
+     advertisementData:(NSDictionary<NSString *,id> *)advertisementData
+                  RSSI:(NSNumber *)RSSI {
+    (void)central;
+    NSString *uuid = peripheral.identifier.UUIDString ?: @"unknown";
+    NSString *localName = peripheral.name ?: advertisementData[CBAdvertisementDataLocalNameKey];
+    @synchronized(self.discovered) {
+        self.discovered[uuid] = @{
+            @"id": uuid,
+            @"name": localName ?: @"Unknown BLE Device",
+            @"rssi": RSSI ?: @0,
+            @"connected": @NO
+        };
+    }
+}
+@end
+
+int32_t pn_macos_ble_is_enabled(void) {
+    @autoreleasepool {
+        if ([CBCentralManager authorization] == CBManagerAuthorizationDenied) return 0;
+        dispatch_queue_t q = dispatch_queue_create("dev.pingnative.ble.check", DISPATCH_QUEUE_SERIAL);
+        PnMacBleScanner *helper = [[PnMacBleScanner alloc] init];
+        helper.central = [[CBCentralManager alloc] initWithDelegate:helper queue:q options:@{CBCentralManagerOptionShowPowerAlertKey: @NO}];
+        dispatch_semaphore_wait(helper.stateSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)));
+        return helper.lastState == CBManagerStatePoweredOn ? 1 : 0;
+    }
+}
+
+char *pn_macos_ble_scan(uint64_t timeout_ms, char **err_out) {
+    @autoreleasepool {
+        CBManagerAuthorization auth = [CBCentralManager authorization];
+        if (auth == CBManagerAuthorizationDenied || auth == CBManagerAuthorizationRestricted) {
+            pn_set_err(err_out, @"PERMISSION_DENIED: macOS Bluetooth permission denied in System Settings");
+            return NULL;
+        }
+        if (auth == CBManagerAuthorizationNotDetermined && !NSApp) {
+            pn_set_err(err_out, @"PERMISSION_DENIED: Bluetooth authorization requires interactive macOS app prompt");
+            return NULL;
+        }
+        dispatch_queue_t q = dispatch_queue_create("dev.pingnative.ble.scan", DISPATCH_QUEUE_SERIAL);
+        PnMacBleScanner *helper = [[PnMacBleScanner alloc] init];
+        helper.central = [[CBCentralManager alloc] initWithDelegate:helper queue:q options:@{CBCentralManagerOptionShowPowerAlertKey: @NO}];
+        dispatch_semaphore_wait(helper.stateSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)));
+        if (helper.lastState == CBManagerStateUnauthorized) {
+            pn_set_err(err_out, @"PERMISSION_DENIED: CoreBluetooth unauthorized");
+            return NULL;
+        }
+        if (helper.lastState == CBManagerStateUnsupported) {
+            pn_set_err(err_out, @"UNAVAILABLE: Bluetooth LE hardware unsupported on this Mac");
+            return NULL;
+        }
+        if (helper.lastState != CBManagerStatePoweredOn) {
+            pn_set_err(err_out, @"UNAVAILABLE: Bluetooth adapter is powered off or unavailable");
+            return NULL;
+        }
+        [helper.central scanForPeripheralsWithServices:nil options:@{CBCentralManagerScanOptionAllowDuplicatesKey: @NO}];
+        uint64_t scanMs = timeout_ms < 250 ? 250 : (timeout_ms > 5000 ? 5000 : timeout_ms);
+        usleep((useconds_t)(scanMs * 1000));
+        [helper.central stopScan];
+        NSArray *list = nil;
+        @synchronized(helper.discovered) {
+            list = [helper.discovered allValues];
+        }
+        return pn_dup_nsstring(pn_json_serialize(list ?: @[]));
+    }
+}
+
+/* ---------------- Contacts (Contacts.framework) ---------------- */
+
+char *pn_macos_contacts_get_all(char **err_out) {
+    @autoreleasepool {
+        CNAuthorizationStatus st = [CNContactStore authorizationStatusForEntityType:CNEntityTypeContacts];
+        if (st == CNAuthorizationStatusDenied || st == CNAuthorizationStatusRestricted) {
+            pn_set_err(err_out, @"PERMISSION_DENIED: macOS Contacts permission denied in System Settings");
+            return NULL;
+        }
+        CNContactStore *store = [[CNContactStore alloc] init];
+        if (st == CNAuthorizationStatusNotDetermined) {
+            if (!NSApp) {
+                pn_set_err(err_out, @"PERMISSION_DENIED: Contacts authorization not yet granted");
+                return NULL;
+            }
+            __block BOOL granted = NO;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [store requestAccessForEntityType:CNEntityTypeContacts completionHandler:^(BOOL g, NSError * _Nullable err) {
+                (void)err;
+                granted = g;
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15.0 * NSEC_PER_SEC)));
+            if (!granted) {
+                pn_set_err(err_out, @"PERMISSION_DENIED: User declined macOS Contacts access");
+                return NULL;
+            }
+        }
+        NSArray *keys = @[CNContactIdentifierKey, CNContactGivenNameKey, CNContactFamilyNameKey, CNContactPhoneNumbersKey, CNContactEmailAddressesKey];
+        CNContactFetchRequest *req = [[CNContactFetchRequest alloc] initWithKeysToFetch:keys];
+        NSMutableArray *out = [NSMutableArray array];
+        NSError *fetchErr = nil;
+        BOOL ok = [store enumerateContactsWithFetchRequest:req error:&fetchErr usingBlock:^(CNContact *contact, BOOL *stop) {
+            NSMutableArray *phones = [NSMutableArray array];
+            for (CNLabeledValue<CNPhoneNumber *> *p in contact.phoneNumbers) {
+                if (p.value.stringValue.length) [phones addObject:p.value.stringValue];
+            }
+            NSMutableArray *emails = [NSMutableArray array];
+            for (CNLabeledValue<NSString *> *e in contact.emailAddresses) {
+                if (e.value.length) [emails addObject:e.value];
+            }
+            NSString *full = [[NSString stringWithFormat:@"%@ %@", contact.givenName ?: @"", contact.familyName ?: @""]
+                              stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            [out addObject:@{
+                @"id": contact.identifier ?: @"",
+                @"name": full.length ? full : @"Contact",
+                @"phones": phones,
+                @"emails": emails
+            }];
+            if (out.count >= 200) *stop = YES;
+        }];
+        if (!ok && fetchErr) {
+            pn_set_err(err_out, [NSString stringWithFormat:@"HARDWARE_ERROR: %@", fetchErr.localizedDescription]);
+            return NULL;
+        }
+        return pn_dup_nsstring(pn_json_serialize(out));
+    }
+}
+
+/* ---------------- Background Task (NSProcessInfo Activity) ---------------- */
+
+static NSMutableDictionary<NSString *, id<NSObject>> *pn_bg_activities(void) {
+    static NSMutableDictionary<NSString *, id<NSObject>> *dict = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dict = [NSMutableDictionary dictionary]; });
+    return dict;
+}
+
+int32_t pn_macos_background_begin(const char *task_id_c, char **err_out) {
+    if (!task_id_c || !task_id_c[0]) {
+        pn_set_err(err_out, @"INVALID_ARGUMENT: Background task ID required");
+        return -1;
+    }
+    @autoreleasepool {
+        NSString *tid = [NSString stringWithUTF8String:task_id_c];
+        id<NSObject> token = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                              reason:[NSString stringWithFormat:@"PingNative background task %@", tid]];
+        NSMutableDictionary *dict = pn_bg_activities();
+        @synchronized(dict) {
+            dict[tid] = token;
+        }
+        return 0;
+    }
+}
+
+int32_t pn_macos_background_end(const char *task_id_c) {
+    if (!task_id_c || !task_id_c[0]) return 0;
+    @autoreleasepool {
+        NSString *tid = [NSString stringWithUTF8String:task_id_c];
+        NSMutableDictionary *dict = pn_bg_activities();
+        id<NSObject> token = nil;
+        @synchronized(dict) {
+            token = dict[tid];
+            if (token) [dict removeObjectForKey:tid];
+        }
+        if (token) {
+            [[NSProcessInfo processInfo] endActivity:token];
+        }
         return 0;
     }
 }

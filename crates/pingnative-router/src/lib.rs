@@ -353,6 +353,11 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            app_dir.join("dashboard").join("layout.tsx"),
+            "export default function DashboardLayout() {}",
+        )
+        .unwrap();
+        fs::write(
             app_dir.join("dashboard").join("page.tsx"),
             "export default function Dashboard() {}",
         )
@@ -366,6 +371,8 @@ mod tests {
             .collect();
         assert_eq!(paths, vec!["/", "/dashboard", "/login"]);
         assert_eq!(manifest.routes[0].layout_files.len(), 1);
+        assert_eq!(manifest.routes[1].layout_files.len(), 2);
+        assert!(manifest.routes[1].layout_files[1].ends_with("dashboard/layout.tsx"));
 
         let _ = fs::remove_dir_all(&temp_root);
     }

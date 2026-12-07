@@ -18,7 +18,8 @@ use pingnative_css::{Color, Edges};
 use pingnative_runtime::{EventId, NativeApp, RenderNode, RuntimeHost};
 
 pub use layout::{
-    clear_layout_caches, compute_layout, compute_layout_incremental, layout_perf_metrics,
+    clear_layout_caches, compute_layout, compute_layout_incremental,
+    compute_layout_uncached_for_bench, layout_cache_caps, layout_perf_metrics,
     record_display_list_reuse, reset_layout_perf_metrics, set_layout_display_scale,
     subtree_signature, LayoutFrameCache, LayoutNode, LayoutPerfMetrics, LayoutRect,
 };
@@ -1297,6 +1298,12 @@ impl<A: NativeApp> PingEngine<A> {
 }
 
 #[cfg(test)]
+pub(crate) fn layout_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    M.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pingnative_runtime::StateStore;
@@ -1346,6 +1353,7 @@ mod tests {
 
     #[test]
     fn inherits_parent_text_styles_into_unclassed_children() {
+        let _guard = crate::layout_test_guard();
         struct BrandApp;
         impl NativeApp for BrandApp {
             fn init_state(&self, _state: &mut StateStore) {}
@@ -1404,6 +1412,7 @@ mod tests {
 
     #[test]
     fn clamps_max_width_and_wraps_long_text_on_mobile_viewport() {
+        let _guard = crate::layout_test_guard();
         struct LoginCardApp;
         impl NativeApp for LoginCardApp {
             fn init_state(&self, _state: &mut StateStore) {}
@@ -1540,6 +1549,7 @@ mod tests {
 
     #[test]
     fn focuses_input_types_masks_password_and_submits_on_enter() {
+        let _guard = crate::layout_test_guard();
         struct InputFormApp;
         impl NativeApp for InputFormApp {
             fn init_state(&self, state: &mut StateStore) {
@@ -1591,6 +1601,7 @@ mod tests {
 
     #[test]
     fn scrolls_viewport_keeps_fixed_header_and_clicks_scrolled_button() {
+        let _guard = crate::layout_test_guard();
         struct LongPageApp;
         impl NativeApp for LongPageApp {
             fn init_state(&self, state: &mut StateStore) {
@@ -1661,6 +1672,7 @@ mod tests {
 
     #[test]
     fn emits_push_pop_clip_and_handles_unicode_telugu_emoji_input() {
+        let _guard = crate::layout_test_guard();
         struct UnicodeClipApp;
         impl NativeApp for UnicodeClipApp {
             fn init_state(&self, state: &mut StateStore) {
@@ -1715,6 +1727,7 @@ mod tests {
 
     #[test]
     fn emits_draw_image_and_parses_svg_vector_primitives() {
+        let _guard = crate::layout_test_guard();
         struct MediaApp;
         impl NativeApp for MediaApp {
             fn init_state(&self, _state: &mut StateStore) {}
@@ -1748,6 +1761,7 @@ mod tests {
 
     #[test]
     fn incremental_layout_and_text_caches_reuse_unchanged_subtrees_and_reset_on_scale_change() {
+        let _guard = crate::layout_test_guard();
         struct TwoCardApp;
         impl NativeApp for TwoCardApp {
             fn init_state(&self, state: &mut StateStore) {
@@ -1804,5 +1818,32 @@ mod tests {
         set_layout_display_scale(2.0);
         assert_eq!(engine.perf_metrics().text_cache_len, 0);
         set_layout_display_scale(1.0);
+    }
+
+    #[test]
+    fn text_and_wrap_caches_stay_bounded_and_clear_on_invalidation() {
+        let _guard = crate::layout_test_guard();
+        let (text_cap, wrap_cap, _subtree_cap) = layout_cache_caps();
+        clear_layout_caches();
+        reset_layout_perf_metrics();
+
+        // Populate beyond TEXT_CACHE_CAP via synthetic render nodes:
+        let children: Vec<RenderNode> = (0..(text_cap + 64))
+            .map(|i| {
+                RenderNode::element(i as u32 + 10, "p", "text-sm w-40")
+                    .with_text(format!("BoundedCacheEntry {i} wrapping sample"))
+            })
+            .collect();
+        let root = RenderNode::element(1, "div", "flex flex-col").with_children(children);
+        let _ = compute_layout(&root, 400.0, 600.0);
+        let m = layout_perf_metrics();
+        assert!(m.text_cache_len <= text_cap);
+        assert!(m.wrap_cache_len <= wrap_cap);
+
+        // Font/scale invalidation resets caches cleanly:
+        clear_layout_caches();
+        let after = layout_perf_metrics();
+        assert_eq!(after.text_cache_len, 0);
+        assert_eq!(after.wrap_cache_len, 0);
     }
 }

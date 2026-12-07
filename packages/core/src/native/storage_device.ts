@@ -44,7 +44,11 @@ export interface FilePickerResult {
 }
 
 export interface FilePickerModule extends NativeModuleBase {
-  pick(options?: { accept?: string[]; multiple?: boolean }): Promise<FilePickerResult[]>;
+  pick(options?: { accept?: string[]; multiple?: boolean; directory?: boolean }): Promise<FilePickerResult[]>;
+  pickFile(): Promise<FilePickerResult | null>;
+  pickSaveFile(suggestedName?: string): Promise<string | null>;
+  pickMultiple(options?: { accept?: string[] }): Promise<FilePickerResult[]>;
+  pickDirectory(): Promise<string | null>;
 }
 
 export interface FileDownloaderModule extends NativeModuleBase {
@@ -273,6 +277,9 @@ export const filePicker: FilePickerModule = makeNativeModule("filePicker", {
         const input = document.createElement("input");
         input.type = "file";
         input.multiple = Boolean(options?.multiple);
+        if (options?.directory) {
+          (input as HTMLInputElement & { webkitdirectory?: boolean }).webkitdirectory = true;
+        }
         if (options?.accept?.length) input.accept = options.accept.join(",");
         input.onchange = () => {
           resolve(
@@ -286,6 +293,23 @@ export const filePicker: FilePickerModule = makeNativeModule("filePicker", {
         };
         input.click();
       });
+    }),
+  pickFile: () =>
+    callBridgeOrFallback("filePicker", "pickFile", undefined, async () => {
+      const list = await filePicker.pick({ multiple: false });
+      return list[0] ?? null;
+    }),
+  pickSaveFile: (suggestedName) =>
+    callBridgeOrFallback("filePicker", "pickSaveFile", { suggestedName }, async () => {
+      throw unavailableError("filePicker", "Native save file dialog requires Desktop host.");
+    }),
+  pickMultiple: (options) =>
+    callBridgeOrFallback("filePicker", "pickMultiple", options, async () =>
+      filePicker.pick({ accept: options?.accept, multiple: true }),
+    ),
+  pickDirectory: () =>
+    callBridgeOrFallback("filePicker", "pickDirectory", undefined, async () => {
+      throw unavailableError("filePicker", "Directory selection requires Desktop/iOS native host.");
     }),
 });
 

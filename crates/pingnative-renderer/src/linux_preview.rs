@@ -769,6 +769,7 @@ mod tests {
 
     #[test]
     fn linux_preview_bridge_handles_hidpi_resize_click_unicode_and_atspi() {
+        let _guard = crate::layout_test_guard();
         let mut engine = PingEngine::new(LinuxCounterApp, 800.0, 600.0);
         LinuxPreviewBridge::resize(&mut engine, 1024.0, 768.0, 2.0);
         assert_eq!(engine.host.state.os.pixel_ratio, 2.0);

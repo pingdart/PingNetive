@@ -309,7 +309,7 @@ export default defineConfig({
 
 if (command === "info") {
   runNativeOrFallback(["info"], () => {
-    console.log("PingNative CLI v0.1.0-alpha.2 (Node SDK)");
+    console.log("PingNative CLI v0.1.0-alpha.3 (Node SDK)");
     console.log(`  Platform : ${process.platform} (${process.arch})`);
     console.log(`  Node.js  : ${process.version}`);
   });
@@ -386,6 +386,7 @@ if (command === "migrate") {
   if (allArgs.includes("--dry-run")) args.push("--dry-run");
   if (allArgs.includes("--apply")) args.push("--apply");
   if (allArgs.includes("--yes")) args.push("--yes");
+  if (allArgs.includes("--revert")) args.push("--revert");
   if (jsonMode) args.push("--json");
   runNativeOrFallback(args);
 }
@@ -461,7 +462,7 @@ if (command === "build") {
   }
 }
 
-console.log(`PingNative CLI v0.1.0-alpha.2
+console.log(`PingNative CLI v0.1.0-alpha.3
 Usage:
   pingnative init
   pingnative info
@@ -470,7 +471,7 @@ Usage:
   pingnative routes [--app <dir>]
   pingnative check [--app <dir>] [--json] [--skip-typecheck]
   pingnative inspect [--app <dir>] [--json]
-  pingnative migrate [--app <dir>] [--dry-run] [--apply --yes] [--json]
+  pingnative migrate [--app <dir>] [--dry-run] [--apply --yes] [--revert] [--json]
   pingnative bench [--app <dir>] [--json] [--with-aot-build]
   pingnative clean [--app <dir>]
   pingnative compile [--app <dir>] [--out <dir>] [--skip-typecheck]

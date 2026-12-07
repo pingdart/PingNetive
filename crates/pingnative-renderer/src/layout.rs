@@ -90,6 +90,11 @@ pub fn set_layout_display_scale(scale: f32) {
     }
 }
 
+/// Returns configured bounds for layout caches `(text, wrap, subtree)`.
+pub fn layout_cache_caps() -> (usize, usize, usize) {
+    (TEXT_CACHE_CAP, WRAP_CACHE_CAP, SUBTREE_CACHE_CAP)
+}
+
 /// Clear bounded text measurement and line-wrapping caches (e.g. after runtime font load).
 pub fn clear_layout_caches() {
     if let Ok(mut g) = text_cache().lock() {
@@ -466,6 +471,16 @@ pub fn compute_layout(root: &RenderNode, viewport_w: f32, viewport_h: f32) -> La
         viewport_h,
         &mut ctx,
     )
+}
+
+/// Computes uncached full-tree layout for apples-to-apples pre-cache baseline benchmarks.
+pub fn compute_layout_uncached_for_bench(
+    root: &RenderNode,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> LayoutNode {
+    clear_layout_caches();
+    compute_layout(root, viewport_w, viewport_h)
 }
 
 /// Computes layout incrementally using a cross-frame `LayoutFrameCache` for unchanged subtrees.

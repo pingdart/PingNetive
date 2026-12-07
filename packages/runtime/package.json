@@ -1,6 +1,6 @@
 {
   "name": "@pingnative/runtime",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "license": "MIT",
   "description": "Shared runtime abstractions for PingNative Web and Native targets",
   "type": "module",

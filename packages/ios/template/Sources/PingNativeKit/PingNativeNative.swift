@@ -3,6 +3,15 @@ import UIKit
 #if canImport(AVFoundation)
 import AVFoundation
 #endif
+#if canImport(Contacts)
+import Contacts
+#endif
+#if canImport(CoreBluetooth)
+import CoreBluetooth
+#endif
+#if canImport(CoreLocation)
+import CoreLocation
+#endif
 #if canImport(LocalAuthentication)
 import LocalAuthentication
 #endif
@@ -14,6 +23,9 @@ import Network
 #endif
 #if canImport(Security)
 import Security
+#endif
+#if canImport(UniformTypeIdentifiers)
+import UniformTypeIdentifiers
 #endif
 
 public enum PingNativeNative {
@@ -229,24 +241,83 @@ public enum PingNativeNative {
             #endif
         case "biometrics", "faceID", "touchID":
             #if canImport(LocalAuthentication)
-            if method == "authenticate" {
-                let ctx = LAContext()
-                var err: NSError?
+            let ctx = LAContext()
+            var err: NSError?
+            if method == "getBiometryType" {
+                if ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) {
+                    switch ctx.biometryType {
+                    case .faceID: onResult(true, "faceID", nil)
+                    case .touchID: onResult(true, "touchID", nil)
+                    default: onResult(true, "none", nil)
+                    }
+                } else {
+                    onResult(true, "none", nil)
+                }
+            } else if method == "authenticate" {
                 if ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) {
                     ctx.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: arg.isEmpty ? "Verify identity" : arg) { ok, evalErr in
                         onResult(ok, ok ? "verified" : "denied", evalErr?.localizedDescription)
                     }
                 } else {
-                    onResult(false, "", err?.localizedDescription ?? "Biometrics unavailable")
+                    onResult(false, "", "UNAVAILABLE: \(err?.localizedDescription ?? "Biometrics unavailable")")
                 }
             }
             #endif
         case "notifications", "localNotifications", "pushNotifications":
             #if canImport(UserNotifications)
-            if method == "schedule" || method == "register" || method == "requestPermissions" {
-                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { _, _ in }
+            let center = UNUserNotificationCenter.current()
+            if method == "cancel" {
+                if !arg.isEmpty {
+                    center.removePendingNotificationRequests(withIdentifiers: [arg])
+                }
+                onResult(true, "true", nil)
+            } else if method == "schedule" || method == "register" || method == "requestPermissions" {
+                let (titleVal, bodyVal) = parseKeyAndValue(arg)
+                let titleText = titleVal.isEmpty ? PingNativeAppConfig.appName : titleVal
+                center.requestAuthorization(options: [.alert, .badge, .sound]) { granted, error in
+                    if !granted {
+                        onResult(false, "", "PERMISSION_DENIED: \(error?.localizedDescription ?? "Notifications denied")")
+                        return
+                    }
+                    if method == "schedule" {
+                        let content = UNMutableNotificationContent()
+                        content.title = titleText
+                        content.body = bodyVal
+                        content.sound = .default
+                        let notifId = UUID().uuidString
+                        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.5, repeats: false)
+                        let req = UNNotificationRequest(identifier: notifId, content: content, trigger: trigger)
+                        center.add(req) { addErr in
+                            if let addErr = addErr {
+                                onResult(false, "", "HARDWARE_ERROR: \(addErr.localizedDescription)")
+                            } else {
+                                onResult(true, notifId, nil)
+                            }
+                        }
+                    } else {
+                        onResult(true, "true", nil)
+                    }
+                }
             }
             #endif
+        case "permissions":
+            handlePermissions(method: method, name: arg, onResult: onResult)
+        case "filePicker":
+            handleFilePicker(from: view, method: method, onResult: onResult)
+        case "camera":
+            handleCamera(from: view, method: method, onResult: onResult)
+        case "microphone", "audioRecorder":
+            handleMicrophone(method: method, arg: arg, onResult: onResult)
+        case "audioPlayer":
+            handleAudioPlayer(method: method, arg: arg, onResult: onResult)
+        case "geolocation":
+            handleGeolocation(method: method, arg: arg, onResult: onResult)
+        case "bluetoothLE":
+            handleBluetoothLE(method: method, arg: arg, onResult: onResult)
+        case "contacts":
+            handleContacts(method: method, onResult: onResult)
+        case "backgroundTask":
+            handleBackgroundTask(method: method, taskId: arg, onResult: onResult)
         case "badge":
             let count = method == "clear" ? 0 : (Int(arg) ?? 0)
             if #available(iOS 16.0, *) {
@@ -263,7 +334,15 @@ public enum PingNativeNative {
         case "share":
             if let vc = view.window?.rootViewController, !arg.isEmpty {
                 let shareVc = UIActivityViewController(activityItems: [arg], applicationActivities: nil)
-                vc.present(shareVc, animated: true)
+                if let popover = shareVc.popoverPresentationController {
+                    popover.sourceView = view
+                    popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+                }
+                vc.present(shareVc, animated: true) {
+                    onResult(true, "true", nil)
+                }
+            } else {
+                onResult(false, "false", "UNAVAILABLE: Share sheet requires an active root view controller and content")
             }
         case "deepLinks":
             if method == "openUrl", let url = URL(string: arg) {
@@ -278,7 +357,529 @@ public enum PingNativeNative {
                 UIApplication.shared.open(url)
             }
         default:
-            break
+            onResult(false, "", "UNSUPPORTED: Unknown \(module).\(method) on iOS")
+        }
+    }
+
+    private static var bgTaskMap: [String: UIBackgroundTaskIdentifier] = [:]
+    private static let mediaLock = NSLock()
+    #if canImport(AVFoundation)
+    private static var activeAudioPlayer: AVAudioPlayer?
+    private static var activeAudioRecorder: AVAudioRecorder?
+    private static var activeRecordUrl: URL?
+    private static var activeRecordStart: Date?
+    #endif
+    private static var activeCoordinator: NSObject?
+
+    private static func jsonString(_ obj: Any) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              let s = String(data: data, encoding: .utf8) else { return "{}" }
+        return s
+    }
+
+    private static func handlePermissions(
+        method: String,
+        name: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        let p = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isRequest = (method == "request" || method == "requestPermission" || method == "requestPermissions")
+        switch p {
+        case "camera":
+            #if canImport(AVFoundation)
+            let st = AVCaptureDevice.authorizationStatus(for: .video)
+            if isRequest && st == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .video) { granted in
+                    onResult(true, granted ? "granted" : "denied", nil)
+                }
+                return
+            }
+            let txt = st == .authorized ? "granted" : (st == .notDetermined ? "prompt" : "denied")
+            onResult(true, txt, nil)
+            #else
+            onResult(true, "unavailable", nil)
+            #endif
+        case "microphone", "audiorecorder":
+            #if canImport(AVFoundation)
+            let st = AVCaptureDevice.authorizationStatus(for: .audio)
+            if isRequest && st == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    onResult(true, granted ? "granted" : "denied", nil)
+                }
+                return
+            }
+            let txt = st == .authorized ? "granted" : (st == .notDetermined ? "prompt" : "denied")
+            onResult(true, txt, nil)
+            #else
+            onResult(true, "unavailable", nil)
+            #endif
+        case "location", "geolocation":
+            #if canImport(CoreLocation)
+            let mgr = CLLocationManager()
+            let st = mgr.authorizationStatus
+            if st == .authorizedWhenInUse || st == .authorizedAlways {
+                onResult(true, "granted", nil)
+            } else if st == .notDetermined {
+                onResult(true, "prompt", nil)
+            } else {
+                onResult(true, "denied", nil)
+            }
+            #else
+            onResult(true, "unavailable", nil)
+            #endif
+        case "contacts":
+            #if canImport(Contacts)
+            let st = CNContactStore.authorizationStatus(for: .contacts)
+            if isRequest && st == .notDetermined {
+                CNContactStore().requestAccess(for: .contacts) { granted, _ in
+                    onResult(true, granted ? "granted" : "denied", nil)
+                }
+                return
+            }
+            let txt = st == .authorized ? "granted" : (st == .notDetermined ? "prompt" : "denied")
+            onResult(true, txt, nil)
+            #else
+            onResult(true, "unavailable", nil)
+            #endif
+        case "bluetooth", "bluetoothle":
+            #if canImport(CoreBluetooth)
+            let auth = CBCentralManager.authorization
+            let txt = auth == .allowedAlways ? "granted" : (auth == .notDetermined ? "prompt" : "denied")
+            onResult(true, txt, nil)
+            #else
+            onResult(true, "unavailable", nil)
+            #endif
+        case "notifications", "localnotifications":
+            #if canImport(UserNotifications)
+            UNUserNotificationCenter.current().getNotificationSettings { s in
+                switch s.authorizationStatus {
+                case .authorized, .provisional, .ephemeral: onResult(true, "granted", nil)
+                case .notDetermined: onResult(true, "prompt", nil)
+                default: onResult(true, "denied", nil)
+                }
+            }
+            #else
+            onResult(true, "unavailable", nil)
+            #endif
+        default:
+            onResult(true, "unavailable", nil)
+        }
+    }
+
+    private static func handleFilePicker(
+        from view: UIView,
+        method: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        guard let vc = view.window?.rootViewController else {
+            onResult(false, "", "UNAVAILABLE: Document picker requires an active view controller")
+            return
+        }
+        let types: [UTType] = (method == "pickDirectory") ? [.folder] : [.item]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: method != "pickDirectory")
+        picker.allowsMultipleSelection = (method == "pickMultiple")
+        final class DocCoordinator: NSObject, UIDocumentPickerDelegate {
+            let cb: (Bool, String, String?) -> Void
+            init(_ cb: @escaping (Bool, String, String?) -> Void) { self.cb = cb }
+            func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+                PingNativeNative.activeCoordinator = nil
+                let paths = urls.map { $0.path }
+                if urls.count > 1 || controller.allowsMultipleSelection {
+                    cb(true, PingNativeNative.jsonString(paths), nil)
+                } else {
+                    cb(true, paths.first ?? "", nil)
+                }
+            }
+            func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+                PingNativeNative.activeCoordinator = nil
+                cb(false, "", "CANCELLED: File picker cancelled by user")
+            }
+        }
+        let coord = DocCoordinator(onResult)
+        activeCoordinator = coord
+        picker.delegate = coord
+        vc.present(picker, animated: true)
+    }
+
+    private static func handleCamera(
+        from view: UIView,
+        method: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        #if canImport(AVFoundation)
+        if method == "hasFlash" {
+            let hasFlash = AVCaptureDevice.default(for: .video)?.hasFlash ?? false
+            onResult(true, hasFlash ? "true" : "false", nil)
+            return
+        }
+        let auth = AVCaptureDevice.authorizationStatus(for: .video)
+        if auth == .denied || auth == .restricted {
+            onResult(false, "", "PERMISSION_DENIED: iOS Camera access denied")
+            return
+        }
+        guard UIImagePickerController.isSourceTypeAvailable(.camera), let vc = view.window?.rootViewController else {
+            onResult(false, "", "UNAVAILABLE: Hardware camera unavailable on this device or Simulator")
+            return
+        }
+        final class CamCoord: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+            let cb: (Bool, String, String?) -> Void
+            init(_ cb: @escaping (Bool, String, String?) -> Void) { self.cb = cb }
+            func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+                picker.dismiss(animated: true)
+                PingNativeNative.activeCoordinator = nil
+                guard let img = info[.originalImage] as? UIImage, let data = img.jpegData(compressionQuality: 0.9) else {
+                    cb(false, "", "HARDWARE_ERROR: Failed reading captured photo")
+                    return
+                }
+                let out = FileManager.default.temporaryDirectory.appendingPathComponent("pingnative_cam_\(UUID().uuidString).jpg")
+                do {
+                    try data.write(to: out)
+                    cb(true, PingNativeNative.jsonString(["uri": out.path, "width": Int(img.size.width), "height": Int(img.size.height), "format": "jpeg", "mimeType": "image/jpeg"]), nil)
+                } catch {
+                    cb(false, "", "HARDWARE_ERROR: \(error.localizedDescription)")
+                }
+            }
+            func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+                picker.dismiss(animated: true)
+                PingNativeNative.activeCoordinator = nil
+                cb(false, "", "CANCELLED: Camera capture cancelled")
+            }
+        }
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        let coord = CamCoord(onResult)
+        activeCoordinator = coord
+        picker.delegate = coord
+        vc.present(picker, animated: true)
+        #else
+        onResult(false, "", "UNAVAILABLE: AVFoundation unavailable")
+        #endif
+    }
+
+    private static func handleMicrophone(
+        method: String,
+        arg: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        #if canImport(AVFoundation)
+        if method == "stop" {
+            mediaLock.lock()
+            defer { mediaLock.unlock() }
+            guard let rec = activeAudioRecorder else {
+                onResult(false, "", "INVALID_ARGUMENT: No active audio recording")
+                return
+            }
+            rec.stop()
+            let path = activeRecordUrl?.path ?? ""
+            let dur = Int((Date().timeIntervalSince(activeRecordStart ?? Date())) * 1000)
+            activeAudioRecorder = nil
+            activeRecordUrl = nil
+            onResult(true, jsonString(["uri": path, "durationMs": max(0, dur), "mimeType": "audio/mp4"]), nil)
+            return
+        }
+        let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+        if auth == .denied || auth == .restricted {
+            onResult(false, "", "PERMISSION_DENIED: iOS Microphone access denied")
+            return
+        }
+        let startRecording = {
+            do {
+                try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default)
+                try AVAudioSession.sharedInstance().setActive(true)
+                let outUrl = FileManager.default.temporaryDirectory.appendingPathComponent("pingnative_rec_\(UUID().uuidString).m4a")
+                let settings: [String: Any] = [
+                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: 44100.0,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderAudioQualityKey: AVAudioQuality.medium.rawValue,
+                ]
+                let rec = try AVAudioRecorder(url: outUrl, settings: settings)
+                guard rec.prepareToRecord(), rec.record() else {
+                    onResult(false, "", "HARDWARE_ERROR: Failed starting iOS microphone recording")
+                    return
+                }
+                mediaLock.lock()
+                activeAudioRecorder = rec
+                activeRecordUrl = outUrl
+                activeRecordStart = Date()
+                mediaLock.unlock()
+                onResult(true, "true", nil)
+            } catch {
+                onResult(false, "", "HARDWARE_ERROR: \(error.localizedDescription)")
+            }
+        }
+        if auth == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                if granted { startRecording() } else { onResult(false, "", "PERMISSION_DENIED: Microphone denied") }
+            }
+        } else {
+            _ = arg
+            startRecording()
+        }
+        #else
+        onResult(false, "", "UNAVAILABLE: AVFoundation unavailable")
+        #endif
+    }
+
+    private static func handleAudioPlayer(
+        method: String,
+        arg: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        #if canImport(AVFoundation)
+        mediaLock.lock()
+        defer { mediaLock.unlock() }
+        switch method {
+        case "play":
+            let path = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if path.isEmpty {
+                if let p = activeAudioPlayer { p.play(); onResult(true, "true", nil) }
+                else { onResult(false, "", "INVALID_ARGUMENT: Audio URI is required") }
+                return
+            }
+            let url = path.hasPrefix("file://") ? URL(string: path) : URL(fileURLWithPath: path)
+            guard let u = url, FileManager.default.fileExists(atPath: u.path) else {
+                onResult(false, "", "INVALID_ARGUMENT: Audio file not found at \(path)")
+                return
+            }
+            do {
+                let p = try AVAudioPlayer(contentsOf: u)
+                guard p.prepareToPlay(), p.play() else {
+                    onResult(false, "", "HARDWARE_ERROR: Failed starting playback")
+                    return
+                }
+                activeAudioPlayer = p
+                onResult(true, "true", nil)
+            } catch {
+                onResult(false, "", "HARDWARE_ERROR: \(error.localizedDescription)")
+            }
+        case "pause":
+            activeAudioPlayer?.pause()
+            onResult(true, "true", nil)
+        case "stop":
+            activeAudioPlayer?.stop()
+            activeAudioPlayer = nil
+            onResult(true, "true", nil)
+        case "seek":
+            activeAudioPlayer?.currentTime = max(0.0, Double(arg.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0.0)
+            onResult(true, "true", nil)
+        case "setVolume":
+            let vol = Float(Double(arg.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1.0)
+            activeAudioPlayer?.volume = min(1.0, max(0.0, vol))
+            onResult(true, "true", nil)
+        default:
+            onResult(false, "", "UNSUPPORTED: Unknown audioPlayer.\(method)")
+        }
+        #else
+        onResult(false, "", "UNAVAILABLE: AVFoundation unavailable")
+        #endif
+    }
+
+    private static func handleGeolocation(
+        method: String,
+        arg: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        #if canImport(CoreLocation)
+        guard method == "getCurrentPosition" else {
+            onResult(false, "", "UNSUPPORTED: geolocation.\(method)")
+            return
+        }
+        final class LocCoord: NSObject, CLLocationManagerDelegate {
+            let mgr = CLLocationManager()
+            let cb: (Bool, String, String?) -> Void
+            var done = false
+            init(_ cb: @escaping (Bool, String, String?) -> Void) { self.cb = cb }
+            func finish(_ ok: Bool, _ val: String, _ err: String?) {
+                guard !done else { return }
+                done = true
+                mgr.stopUpdatingLocation()
+                PingNativeNative.activeCoordinator = nil
+                cb(ok, val, err)
+            }
+            func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+                guard let loc = locations.last else { return }
+                finish(true, PingNativeNative.jsonString([
+                    "latitude": loc.coordinate.latitude,
+                    "longitude": loc.coordinate.longitude,
+                    "accuracy": loc.horizontalAccuracy,
+                    "altitude": loc.altitude,
+                    "timestamp": Int(loc.timestamp.timeIntervalSince1970 * 1000)
+                ]), nil)
+            }
+            func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+                finish(false, "", "HARDWARE_ERROR: \(error.localizedDescription)")
+            }
+            func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+                let st = manager.authorizationStatus
+                if st == .denied || st == .restricted {
+                    finish(false, "", "PERMISSION_DENIED: iOS Location access denied")
+                } else if st == .authorizedWhenInUse || st == .authorizedAlways {
+                    manager.requestLocation()
+                }
+            }
+        }
+        _ = arg
+        let coord = LocCoord(onResult)
+        let st = coord.mgr.authorizationStatus
+        if st == .denied || st == .restricted {
+            onResult(false, "", "PERMISSION_DENIED: iOS Location access denied")
+            return
+        }
+        activeCoordinator = coord
+        coord.mgr.delegate = coord
+        coord.mgr.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        if st == .notDetermined {
+            coord.mgr.requestWhenInUseAuthorization()
+        } else {
+            coord.mgr.requestLocation()
+        }
+        #else
+        onResult(false, "", "UNAVAILABLE: CoreLocation unavailable")
+        #endif
+    }
+
+    private static func handleBluetoothLE(
+        method: String,
+        arg: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        #if canImport(CoreBluetooth)
+        let auth = CBCentralManager.authorization
+        if auth == .denied || auth == .restricted {
+            onResult(false, "", "PERMISSION_DENIED: iOS Bluetooth access denied")
+            return
+        }
+        final class BleCoord: NSObject, CBCentralManagerDelegate {
+            var central: CBCentralManager?
+            var found: [[String: Any]] = []
+            var done = false
+            let method: String
+            let cb: (Bool, String, String?) -> Void
+            init(method: String, cb: @escaping (Bool, String, String?) -> Void) {
+                self.method = method
+                self.cb = cb
+            }
+            func centralManagerDidUpdateState(_ central: CBCentralManager) {
+                guard !done else { return }
+                if method == "isEnabled" {
+                    done = true
+                    PingNativeNative.activeCoordinator = nil
+                    cb(true, central.state == .poweredOn ? "true" : "false", nil)
+                    return
+                }
+                switch central.state {
+                case .poweredOn:
+                    central.scanForPeripherals(withServices: nil, options: nil)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        guard let self = self, !self.done else { return }
+                        self.done = true
+                        central.stopScan()
+                        PingNativeNative.activeCoordinator = nil
+                        self.cb(true, PingNativeNative.jsonString(self.found), nil)
+                    }
+                case .unsupported:
+                    done = true
+                    PingNativeNative.activeCoordinator = nil
+                    cb(false, "", "UNAVAILABLE: Bluetooth LE hardware unsupported on this device or Simulator")
+                case .unauthorized:
+                    done = true
+                    PingNativeNative.activeCoordinator = nil
+                    cb(false, "", "PERMISSION_DENIED: CoreBluetooth unauthorized")
+                case .poweredOff:
+                    done = true
+                    PingNativeNative.activeCoordinator = nil
+                    cb(false, "", "UNAVAILABLE: Bluetooth is powered off")
+                default:
+                    break
+                }
+            }
+            func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
+                let id = peripheral.identifier.uuidString
+                if !found.contains(where: { ($0["id"] as? String) == id }) {
+                    found.append(["id": id, "name": peripheral.name ?? "Unknown BLE Device", "rssi": RSSI, "connected": false])
+                }
+            }
+        }
+        _ = arg
+        let coord = BleCoord(method: method, cb: onResult)
+        activeCoordinator = coord
+        coord.central = CBCentralManager(delegate: coord, queue: nil, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+        #else
+        onResult(false, "", "UNAVAILABLE: CoreBluetooth unavailable")
+        #endif
+    }
+
+    private static func handleContacts(
+        method: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        #if canImport(Contacts)
+        guard method == "getAll" else {
+            onResult(false, "", "UNSUPPORTED: contacts.\(method)")
+            return
+        }
+        let store = CNContactStore()
+        let st = CNContactStore.authorizationStatus(for: .contacts)
+        if st == .denied || st == .restricted {
+            onResult(false, "", "PERMISSION_DENIED: iOS Contacts access denied")
+            return
+        }
+        let fetchNow = {
+            let keys: [CNKeyDescriptor] = [CNContactIdentifierKey as CNKeyDescriptor, CNContactGivenNameKey as CNKeyDescriptor, CNContactFamilyNameKey as CNKeyDescriptor, CNContactPhoneNumbersKey as CNKeyDescriptor, CNContactEmailAddressesKey as CNKeyDescriptor]
+            let req = CNContactFetchRequest(keysToFetch: keys)
+            var items: [[String: Any]] = []
+            do {
+                try store.enumerateContacts(with: req) { c, stop in
+                    let full = "\(c.givenName) \(c.familyName)".trimmingCharacters(in: .whitespaces)
+                    items.append([
+                        "id": c.identifier,
+                        "name": full.isEmpty ? "Contact" : full,
+                        "phones": c.phoneNumbers.map { $0.value.stringValue },
+                        "emails": c.emailAddresses.map { $0.value as String }
+                    ])
+                    if items.count >= 200 { stop.pointee = true }
+                }
+                onResult(true, jsonString(items), nil)
+            } catch {
+                onResult(false, "", "HARDWARE_ERROR: \(error.localizedDescription)")
+            }
+        }
+        if st == .notDetermined {
+            store.requestAccess(for: .contacts) { granted, err in
+                if granted { fetchNow() } else { onResult(false, "", "PERMISSION_DENIED: \(err?.localizedDescription ?? "Contacts denied")") }
+            }
+        } else {
+            fetchNow()
+        }
+        #else
+        onResult(false, "", "UNAVAILABLE: Contacts framework unavailable")
+        #endif
+    }
+
+    private static func handleBackgroundTask(
+        method: String,
+        taskId: String,
+        onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
+    ) {
+        let tid = taskId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tid.isEmpty else {
+            onResult(false, "false", "INVALID_ARGUMENT: Background task ID required")
+            return
+        }
+        if method == "register" {
+            var token: UIBackgroundTaskIdentifier = .invalid
+            token = UIApplication.shared.beginBackgroundTask(withName: tid) {
+                UIApplication.shared.endBackgroundTask(token)
+                bgTaskMap.removeValue(forKey: tid)
+            }
+            bgTaskMap[tid] = token
+            onResult(true, "true", nil)
+        } else {
+            if let tok = bgTaskMap.removeValue(forKey: tid) {
+                UIApplication.shared.endBackgroundTask(tok)
+            }
+            onResult(true, "true", nil)
         }
     }
 

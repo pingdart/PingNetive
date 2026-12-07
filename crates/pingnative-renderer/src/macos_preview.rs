@@ -590,6 +590,7 @@ mod tests {
 
     #[test]
     fn macos_preview_bridge_handles_hidpi_resize_click_and_unicode_input() {
+        let _guard = crate::layout_test_guard();
         let mut engine = PingEngine::new(SmokeCounter, 800.0, 600.0);
         MacPreviewBridge::resize(&mut engine, 960.0, 680.0, 2.0);
         assert_eq!(engine.host.state.os.pixel_ratio, 2.0);

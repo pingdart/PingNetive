@@ -227,6 +227,28 @@ impl NativeRuntime {
         }
         if let Some(&perm) = self.permission_overrides.get(module) {
             caps.permission_status = perm;
+        } else {
+            #[cfg(target_os = "macos")]
+            if caps.platform == "macOS"
+                && caps.implemented
+                && matches!(
+                    module,
+                    "camera"
+                        | "microphone"
+                        | "audioRecorder"
+                        | "geolocation"
+                        | "location"
+                        | "bluetooth"
+                        | "bluetoothLE"
+                        | "contacts"
+                        | "notifications"
+                        | "localNotifications"
+                        | "biometrics"
+                        | "touchID"
+                )
+            {
+                caps.permission_status = macos::permission_status(module);
+            }
         }
         caps.available = caps.supported && caps.implemented && caps.hardware_available;
         caps
@@ -820,10 +842,19 @@ impl NativeRuntime {
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(true)
             }
-            ("filePicker", "pickFile" | "pickSaveFile") => {
+            (
+                "filePicker",
+                "pickFile" | "pickSaveFile" | "pickMultiple" | "pickDirectory" | "pick",
+            ) => {
                 #[cfg(target_os = "macos")]
                 if os.target == CompileTarget::MacOS {
-                    if let Some(picked) = macos::pick_file(method == "pickSaveFile") {
+                    let mode = match method {
+                        "pickSaveFile" => 1,
+                        "pickMultiple" => 2,
+                        "pickDirectory" => 3,
+                        _ => 0,
+                    };
+                    if let Some(picked) = macos::pick_files(mode) {
                         self.last_result = picked.clone();
                         return StateValue::Text(picked);
                     }
@@ -836,6 +867,236 @@ impl NativeRuntime {
                         return StateValue::Text(picked);
                     }
                     return StateValue::Null;
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("permissions", "check") => {
+                let target_mod = arg.trim();
+                if target_mod.is_empty() {
+                    StateValue::Text("unavailable".into())
+                } else {
+                    StateValue::Text(
+                        self.module_capabilities(os, target_mod)
+                            .permission_status
+                            .as_str()
+                            .to_string(),
+                    )
+                }
+            }
+            ("share", "canShare") => StateValue::Bool(caps.available),
+            ("share", "share") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    let (text, url) = parse_kv_args(arg);
+                    let share_text = if text.is_empty() { arg } else { text.as_str() };
+                    return match macos::share(share_text, &url) {
+                        Ok(()) => StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            StateValue::Bool(false)
+                        }
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("biometrics" | "touchID" | "faceID", "getBiometryType") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    let ty = macos::biometrics_type();
+                    self.last_result = ty.clone();
+                    return StateValue::Text(ty);
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("biometrics" | "touchID" | "faceID", "authenticate") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return match macos::biometrics_authenticate(arg) {
+                        Ok(()) => {
+                            self.last_error = None;
+                            StateValue::Bool(true)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            StateValue::Bool(false)
+                        }
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("camera", "hasFlash") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return StateValue::Bool(macos::camera_has_flash());
+                }
+                StateValue::Bool(false)
+            }
+            ("camera", "capture") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return match macos::camera_capture(arg) {
+                        Ok(json) => {
+                            self.last_result = json.clone();
+                            self.last_error = None;
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("microphone" | "audioRecorder", "record") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return match macos::audio_record_start(arg) {
+                        Ok(()) => {
+                            self.last_error = None;
+                            StateValue::Bool(true)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("microphone" | "audioRecorder", "stop") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return match macos::audio_record_stop() {
+                        Ok(json) => {
+                            self.last_result = json.clone();
+                            self.last_error = None;
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("audioPlayer", "play" | "pause" | "stop" | "seek" | "setVolume") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return match method {
+                        "play" => match macos::audio_play(arg, 1.0) {
+                            Ok(()) => StateValue::Bool(true),
+                            Err(e) => {
+                                self.last_error = Some(e.clone());
+                                StateValue::Text(e)
+                            }
+                        },
+                        "pause" => StateValue::Bool(macos::audio_pause()),
+                        "stop" => StateValue::Bool(macos::audio_stop()),
+                        "seek" => {
+                            let secs = arg.trim().parse::<f64>().unwrap_or(0.0);
+                            StateValue::Bool(macos::audio_seek(secs))
+                        }
+                        "setVolume" => {
+                            let vol = arg.trim().parse::<f64>().unwrap_or(1.0);
+                            StateValue::Bool(macos::audio_set_volume(vol))
+                        }
+                        _ => StateValue::Bool(false),
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("geolocation", "getCurrentPosition") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    let timeout_ms = arg.trim().parse::<u64>().unwrap_or(5000);
+                    return match macos::geolocation_current(timeout_ms) {
+                        Ok(json) => {
+                            self.last_result = json.clone();
+                            self.last_error = None;
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("bluetooth" | "bluetoothLE", "isEnabled") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return StateValue::Bool(macos::ble_is_enabled());
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(false)
+            }
+            ("bluetooth" | "bluetoothLE", "scan") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    let timeout_ms = arg.trim().parse::<u64>().unwrap_or(1500);
+                    return match macos::ble_scan(timeout_ms) {
+                        Ok(json) => {
+                            self.last_result = json.clone();
+                            self.last_error = None;
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("contacts", "getAll") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return match macos::contacts_get_all() {
+                        Ok(json) => {
+                            self.last_result = json.clone();
+                            self.last_error = None;
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("backgroundTask", "register") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return match macos::background_begin(arg) {
+                        Ok(()) => StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            StateValue::Bool(false)
+                        }
+                    };
+                }
+                self.enqueue(module, method, arg, None);
+                StateValue::Bool(caps.available)
+            }
+            ("backgroundTask", "finish") => {
+                #[cfg(target_os = "macos")]
+                if os.target == CompileTarget::MacOS {
+                    return StateValue::Bool(macos::background_end(arg));
                 }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
@@ -1302,6 +1563,19 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "badge"
                 | "notifications"
                 | "localNotifications"
+                | "biometrics"
+                | "faceID"
+                | "touchID"
+                | "filePicker"
+                | "camera"
+                | "microphone"
+                | "audioRecorder"
+                | "audioPlayer"
+                | "geolocation"
+                | "bluetoothLE"
+                | "contacts"
+                | "backgroundTask"
+                | "permissions"
                 | "filesystem"
                 | "localStorage"
                 | "preferences"
@@ -1401,6 +1675,18 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "filePicker"
                 | "notifications"
                 | "localNotifications"
+                | "biometrics"
+                | "touchID"
+                | "camera"
+                | "microphone"
+                | "audioRecorder"
+                | "audioPlayer"
+                | "geolocation"
+                | "bluetooth"
+                | "bluetoothLE"
+                | "contacts"
+                | "share"
+                | "backgroundTask"
                 | "app"
                 | "appLifecycle"
                 | "permissions"
@@ -1514,14 +1800,50 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             "device" | "deviceInfo",
             m,
         ) => m == "getInfo",
-        (CompileTarget::MacOS | CompileTarget::Linux, "filePicker", m) => {
+        (CompileTarget::MacOS, "filePicker", m) => {
+            matches!(
+                m,
+                "pickFile" | "pickSaveFile" | "pickMultiple" | "pickDirectory" | "pick"
+            )
+        }
+        (CompileTarget::Linux, "filePicker", m) => {
             matches!(m, "pickFile" | "pickSaveFile")
         }
-        (
-            CompileTarget::MacOS | CompileTarget::Linux,
-            "notifications" | "localNotifications",
-            m,
-        ) => {
+        (CompileTarget::Ios, "filePicker", m) => {
+            matches!(m, "pickFile" | "pickMultiple" | "pickDirectory" | "pick")
+        }
+        (CompileTarget::MacOS | CompileTarget::Ios, "camera", m) => {
+            matches!(m, "capture" | "hasFlash")
+        }
+        (CompileTarget::MacOS | CompileTarget::Ios, "microphone" | "audioRecorder", m) => {
+            matches!(m, "record" | "stop")
+        }
+        (CompileTarget::MacOS | CompileTarget::Ios, "audioPlayer", m) => {
+            matches!(m, "play" | "pause" | "stop" | "seek" | "setVolume")
+        }
+        (CompileTarget::MacOS | CompileTarget::Ios, "geolocation", m) => {
+            matches!(m, "getCurrentPosition")
+        }
+        (CompileTarget::MacOS | CompileTarget::Ios, "bluetoothLE", m) => {
+            matches!(m, "isEnabled" | "scan")
+        }
+        (CompileTarget::MacOS, "bluetooth", m) => {
+            matches!(m, "isEnabled" | "scan")
+        }
+        (CompileTarget::MacOS | CompileTarget::Ios, "biometrics" | "faceID" | "touchID", m) => {
+            matches!(m, "authenticate" | "getBiometryType")
+        }
+        (CompileTarget::MacOS | CompileTarget::Ios, "contacts", m) => m == "getAll",
+        (CompileTarget::MacOS | CompileTarget::Ios, "share", m) => {
+            matches!(m, "share" | "canShare")
+        }
+        (CompileTarget::MacOS | CompileTarget::Ios, "backgroundTask", m) => {
+            matches!(m, "register" | "finish")
+        }
+        (CompileTarget::MacOS | CompileTarget::Ios, "notifications" | "localNotifications", m) => {
+            matches!(m, "schedule" | "register" | "cancel")
+        }
+        (CompileTarget::Linux, "notifications" | "localNotifications", m) => {
             matches!(m, "schedule" | "register")
         }
         (CompileTarget::Android | CompileTarget::Ios, "flashlight", m) => {
@@ -2133,6 +2455,40 @@ pub mod macos {
             body: *const c_char,
             err_out: *mut *mut c_char,
         ) -> i32;
+        fn pn_macos_pick_files(mode: i32) -> *mut c_char;
+        fn pn_macos_share(
+            text: *const c_char,
+            url: *const c_char,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+        fn pn_macos_permission_status(perm: *const c_char) -> i32;
+        fn pn_macos_biometrics_type() -> *mut c_char;
+        fn pn_macos_biometrics_authenticate(
+            reason: *const c_char,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+        fn pn_macos_camera_has_flash() -> i32;
+        fn pn_macos_camera_capture(
+            dest_path: *const c_char,
+            err_out: *mut *mut c_char,
+        ) -> *mut c_char;
+        fn pn_macos_audio_record_start(path: *const c_char, err_out: *mut *mut c_char) -> i32;
+        fn pn_macos_audio_record_stop(err_out: *mut *mut c_char) -> *mut c_char;
+        fn pn_macos_audio_play(
+            path_or_url: *const c_char,
+            volume: f64,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+        fn pn_macos_audio_pause() -> i32;
+        fn pn_macos_audio_stop() -> i32;
+        fn pn_macos_audio_seek(seconds: f64) -> i32;
+        fn pn_macos_audio_set_volume(volume: f64) -> i32;
+        fn pn_macos_geolocation_current(timeout_ms: u64, err_out: *mut *mut c_char) -> *mut c_char;
+        fn pn_macos_ble_is_enabled() -> i32;
+        fn pn_macos_ble_scan(timeout_ms: u64, err_out: *mut *mut c_char) -> *mut c_char;
+        fn pn_macos_contacts_get_all(err_out: *mut *mut c_char) -> *mut c_char;
+        fn pn_macos_background_begin(task_id: *const c_char, err_out: *mut *mut c_char) -> i32;
+        fn pn_macos_background_end(task_id: *const c_char) -> i32;
     }
 
     fn take_c_string(ptr: *mut c_char) -> Option<String> {
@@ -2347,6 +2703,175 @@ pub mod macos {
             Err(take_c_string(err_ptr)
                 .unwrap_or_else(|| "UNAVAILABLE: Failed scheduling macOS notification".into()))
         }
+    }
+
+    pub fn pick_files(mode: i32) -> Option<String> {
+        take_c_string(unsafe { pn_macos_pick_files(mode) })
+    }
+
+    pub fn share(text: &str, url: &str) -> Result<(), String> {
+        let t_c = CString::new(text.replace('\0', "")).unwrap_or_default();
+        let u_c = CString::new(url.replace('\0', "")).unwrap_or_default();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_macos_share(t_c.as_ptr(), u_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr).unwrap_or_else(|| "UNAVAILABLE: Share failed".into()))
+        }
+    }
+
+    pub fn permission_status(perm: &str) -> super::PermissionState {
+        let p_c = CString::new(perm.replace('\0', "")).unwrap_or_default();
+        match unsafe { pn_macos_permission_status(p_c.as_ptr()) } {
+            2 => super::PermissionState::Granted,
+            3 => super::PermissionState::Denied,
+            1 => super::PermissionState::Prompt,
+            _ => super::PermissionState::Unavailable,
+        }
+    }
+
+    pub fn biometrics_type() -> String {
+        take_c_string(unsafe { pn_macos_biometrics_type() }).unwrap_or_else(|| "none".into())
+    }
+
+    pub fn biometrics_authenticate(reason: &str) -> Result<(), String> {
+        let r_c = CString::new(reason.replace('\0', "")).unwrap_or_default();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_macos_biometrics_authenticate(r_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "PERMISSION_DENIED: Biometric authentication failed".into()))
+        }
+    }
+
+    pub fn camera_has_flash() -> bool {
+        unsafe { pn_macos_camera_has_flash() != 0 }
+    }
+
+    pub fn camera_capture(dest_path: &str) -> Result<String, String> {
+        let d_c = CString::new(dest_path.replace('\0', "")).unwrap_or_default();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe { pn_macos_camera_capture(d_c.as_ptr(), &mut err_ptr) };
+        if let Some(err) = take_c_string(err_ptr) {
+            if !ptr.is_null() {
+                unsafe { pn_macos_free_str(ptr) };
+            }
+            return Err(err);
+        }
+        take_c_string(ptr).ok_or_else(|| "HARDWARE_ERROR: Camera capture produced no output".into())
+    }
+
+    pub fn audio_record_start(path: &str) -> Result<(), String> {
+        let p_c = CString::new(path.replace('\0', "")).unwrap_or_default();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_macos_audio_record_start(p_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "HARDWARE_ERROR: Failed starting microphone recording".into()))
+        }
+    }
+
+    pub fn audio_record_stop() -> Result<String, String> {
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe { pn_macos_audio_record_stop(&mut err_ptr) };
+        if let Some(err) = take_c_string(err_ptr) {
+            if !ptr.is_null() {
+                unsafe { pn_macos_free_str(ptr) };
+            }
+            return Err(err);
+        }
+        take_c_string(ptr).ok_or_else(|| "HARDWARE_ERROR: Failed stopping recording".into())
+    }
+
+    pub fn audio_play(path_or_url: &str, volume: f64) -> Result<(), String> {
+        let p_c = CString::new(path_or_url.replace('\0', "")).unwrap_or_default();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_macos_audio_play(p_c.as_ptr(), volume, &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "HARDWARE_ERROR: Audio playback failed".into()))
+        }
+    }
+
+    pub fn audio_pause() -> bool {
+        unsafe { pn_macos_audio_pause() == 0 }
+    }
+
+    pub fn audio_stop() -> bool {
+        unsafe { pn_macos_audio_stop() == 0 }
+    }
+
+    pub fn audio_seek(seconds: f64) -> bool {
+        unsafe { pn_macos_audio_seek(seconds) == 0 }
+    }
+
+    pub fn audio_set_volume(volume: f64) -> bool {
+        unsafe { pn_macos_audio_set_volume(volume) == 0 }
+    }
+
+    pub fn geolocation_current(timeout_ms: u64) -> Result<String, String> {
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe { pn_macos_geolocation_current(timeout_ms, &mut err_ptr) };
+        if let Some(err) = take_c_string(err_ptr) {
+            if !ptr.is_null() {
+                unsafe { pn_macos_free_str(ptr) };
+            }
+            return Err(err);
+        }
+        take_c_string(ptr)
+            .ok_or_else(|| "UNAVAILABLE: Location lookup returned no coordinate".into())
+    }
+
+    pub fn ble_is_enabled() -> bool {
+        unsafe { pn_macos_ble_is_enabled() != 0 }
+    }
+
+    pub fn ble_scan(timeout_ms: u64) -> Result<String, String> {
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe { pn_macos_ble_scan(timeout_ms, &mut err_ptr) };
+        if let Some(err) = take_c_string(err_ptr) {
+            if !ptr.is_null() {
+                unsafe { pn_macos_free_str(ptr) };
+            }
+            return Err(err);
+        }
+        take_c_string(ptr).ok_or_else(|| "UNAVAILABLE: Bluetooth scan failed".into())
+    }
+
+    pub fn contacts_get_all() -> Result<String, String> {
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let ptr = unsafe { pn_macos_contacts_get_all(&mut err_ptr) };
+        if let Some(err) = take_c_string(err_ptr) {
+            if !ptr.is_null() {
+                unsafe { pn_macos_free_str(ptr) };
+            }
+            return Err(err);
+        }
+        take_c_string(ptr).ok_or_else(|| "UNAVAILABLE: Contacts lookup failed".into())
+    }
+
+    pub fn background_begin(task_id: &str) -> Result<(), String> {
+        let t_c = CString::new(task_id.replace('\0', "")).unwrap_or_default();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { pn_macos_background_begin(t_c.as_ptr(), &mut err_ptr) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "INVALID_ARGUMENT: Background task failed".into()))
+        }
+    }
+
+    pub fn background_end(task_id: &str) -> bool {
+        let t_c = CString::new(task_id.replace('\0', "")).unwrap_or_default();
+        unsafe { pn_macos_background_end(t_c.as_ptr()) == 0 }
     }
 }
 
@@ -3710,6 +4235,68 @@ mod tests {
         assert!(rt
             .resolve_async_full(id4, true, StateValue::Text("late".into()), None)
             .is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_p0_p1_hardware_capabilities_and_safe_failure_paths() {
+        let os = OsInfo::for_current_process();
+        let mut rt = NativeRuntime::default();
+
+        for mod_name in [
+            "camera",
+            "microphone",
+            "audioPlayer",
+            "geolocation",
+            "bluetoothLE",
+            "biometrics",
+            "contacts",
+            "filePicker",
+            "share",
+            "backgroundTask",
+        ] {
+            let caps = rt.module_capabilities(&os, mod_name);
+            assert!(caps.implemented, "expected {mod_name} implemented on macOS");
+        }
+
+        // Classic Bluetooth RFCOMM connect stays honestly unimplemented on macOS while BLE scan is supported:
+        assert!(is_method_implemented(
+            CompileTarget::MacOS,
+            "bluetoothLE",
+            "scan"
+        ));
+        assert!(!is_method_implemented(
+            CompileTarget::MacOS,
+            "bluetooth",
+            "connect"
+        ));
+
+        // Invalid audio path returns structured INVALID_ARGUMENT without crashing:
+        let res = rt.call_module(
+            &os,
+            "audioPlayer",
+            "play",
+            "/tmp/definitely_missing_pingnative_audio_12345.m4a",
+        );
+        match res {
+            StateValue::Text(msg) => assert!(msg.starts_with("INVALID_ARGUMENT:")),
+            other => panic!("Expected INVALID_ARGUMENT error text, got {other:?}"),
+        }
+
+        // Background activity token lifecycle and permissions check work non-blocking:
+        assert_eq!(
+            rt.call_module(&os, "backgroundTask", "register", "sync_job"),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "backgroundTask", "finish", "sync_job"),
+            StateValue::Bool(true)
+        );
+        let perm = rt.call_module(&os, "permissions", "check", "camera");
+        assert!(matches!(
+            perm,
+            StateValue::Text(ref s) if ["granted", "denied", "prompt", "unavailable"].contains(&s.as_str())
+        ));
     }
 
     #[test]

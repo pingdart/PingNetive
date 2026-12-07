@@ -35,7 +35,14 @@ export interface FilePickerModule extends NativeModuleBase {
     pick(options?: {
         accept?: string[];
         multiple?: boolean;
+        directory?: boolean;
     }): Promise<FilePickerResult[]>;
+    pickFile(): Promise<FilePickerResult | null>;
+    pickSaveFile(suggestedName?: string): Promise<string | null>;
+    pickMultiple(options?: {
+        accept?: string[];
+    }): Promise<FilePickerResult[]>;
+    pickDirectory(): Promise<string | null>;
 }
 export interface FileDownloaderModule extends NativeModuleBase {
     download(options: {

@@ -865,6 +865,7 @@ impl<'a> Parser<'a> {
         let mut array_args: HashMap<String, Vec<HashMap<String, StateValue>>> = HashMap::new();
         let mut item_args: HashMap<String, HashMap<String, StateValue>> = HashMap::new();
         let mut expr_args: HashMap<String, ExprIr> = HashMap::new();
+        let mut handler_args: HashMap<String, Vec<HandlerActionIr>> = HashMap::new();
 
         while self.peek().kind != TokenKind::RAngle
             && !(self.peek().kind == TokenKind::Slash && self.peek_n(1).kind == TokenKind::RAngle)
@@ -882,6 +883,35 @@ impl<'a> Parser<'a> {
                     }
                     TokenKind::LBrace => {
                         self.bump();
+                        if attr_name.starts_with("on") && attr_name.len() > 2 {
+                            if let TokenKind::Ident(id) = self.peek().kind.clone() {
+                                if self.peek_n(1).kind == TokenKind::RBrace {
+                                    if let Some(acts) = self.local_handlers.get(&id).cloned() {
+                                        handler_args.insert(attr_name, acts);
+                                        self.bump();
+                                        self.expect_kind(&TokenKind::RBrace)?;
+                                        continue;
+                                    }
+                                }
+                            }
+                            let saved_pos = self.pos;
+                            let saved_events = self.events.len();
+                            let saved_next_ev = self.next_event_id;
+                            if let Ok(ev_id) = self.parse_event_handler() {
+                                if let Some(eh) =
+                                    self.events.iter().find(|e| e.id == ev_id).cloned()
+                                {
+                                    handler_args.insert(attr_name, eh.actions);
+                                    self.events.truncate(saved_events);
+                                    self.next_event_id = saved_next_ev;
+                                    self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                                    continue;
+                                }
+                            }
+                            self.pos = saved_pos;
+                            self.events.truncate(saved_events);
+                            self.next_event_id = saved_next_ev;
+                        }
                         if let TokenKind::Ident(id) = self.peek().kind.clone() {
                             if self.peek_n(1).kind == TokenKind::RBrace {
                                 if let Some(arr) = self.array_consts.get(&id).cloned() {
@@ -964,7 +994,7 @@ impl<'a> Parser<'a> {
             item_bindings: merged_items,
             derived_exprs: merged_derived,
             object_props: HashMap::new(),
-            local_handlers: HashMap::new(),
+            local_handlers: handler_args,
             local_vars: self.local_vars.clone(),
             contexts: self.contexts.clone(),
             reducers: HashMap::new(),

@@ -525,6 +525,8 @@ void pn_macos_cg_draw_polyline(
 @property (nonatomic, strong) NSMutableSet<NSString *> *pendingImages;
 @property (nonatomic, assign) BOOL didNotifySmoke;
 @property (nonatomic, assign) uint64_t smokeExitMs;
+@property (nonatomic, assign) CFAbsoluteTime startSec;
+@property (nonatomic, assign) BOOL loggedFirstFrame;
 @property (nonatomic, strong) NSTimer *reloadTimer;
 @property (nonatomic, strong) NSTimer *smokeTimer;
 @end
@@ -667,9 +669,12 @@ void pn_macos_cg_draw_image(
         _markedText = [NSMutableString string];
         _markedRangeValue = NSMakeRange(NSNotFound, 0);
         _imageCache = [[NSCache alloc] init];
+        _imageCache.countLimit = 128;
         _pendingImages = [NSMutableSet set];
         _didNotifySmoke = NO;
         _smokeExitMs = smokeMs;
+        _startSec = CFAbsoluteTimeGetCurrent();
+        _loggedFirstFrame = NO;
     }
     return self;
 }
@@ -707,6 +712,7 @@ void pn_macos_cg_draw_image(
     CGContextRef cg = [nsCtx CGContext];
     [[NSColor whiteColor] setFill];
     NSRectFill(self.bounds);
+    CFAbsoluteTime drawStart = CFAbsoluteTimeGetCurrent();
     self.cb.on_draw(
         self.cb.ctx,
         (void *)cg,
@@ -714,6 +720,16 @@ void pn_macos_cg_draw_image(
         (float)self.bounds.size.width,
         (float)self.bounds.size.height
     );
+    if (!self.loggedFirstFrame) {
+        self.loggedFirstFrame = YES;
+        const char *perfEnv = getenv("PINGNATIVE_PERF_LOG");
+        if (perfEnv && strcmp(perfEnv, "1") == 0) {
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            double ttffMs = (now - self.startSec) * 1000.0;
+            double drawMs = (now - drawStart) * 1000.0;
+            fprintf(stderr, "[pingnative-perf] ttff_ms=%.2f first_draw_ms=%.2f\n", ttffMs, drawMs);
+        }
+    }
     if (!self.didNotifySmoke && self.smokeExitMs > 0) {
         self.didNotifySmoke = YES;
         NSTimeInterval delay = fmax(0.05, ((double)self.smokeExitMs) / 1000.0);
@@ -883,6 +899,7 @@ void pn_macos_run_window(
     PnMacHostCallbacks callbacks
 ) {
     @autoreleasepool {
+        CFAbsoluteTime windowInitStart = CFAbsoluteTimeGetCurrent();
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
@@ -904,6 +921,7 @@ void pn_macos_run_window(
         PingNativeMacView *view = [[PingNativeMacView alloc] initWithFrame:frame
                                                                  callbacks:callbacks
                                                                smokeExitMs:smoke_exit_ms];
+        view.startSec = windowInitStart;
         [view setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
         [window setContentView:view];
 

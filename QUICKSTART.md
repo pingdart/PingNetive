@@ -1,14 +1,14 @@
 # PingNative Quickstart (`QUICKSTART.md`)
 
-Get started with **PingNative `v0.1.0-alpha.2` (Developer Preview)** in under five minutes.
+Get started with **PingNative `v0.1.0-alpha.3` (Developer Preview)** in under five minutes.
 
 ## 1. Scaffold or Inspect an App
 
-From the PingNative monorepo (or using `@pingnative/cli` & `create-pingnative-app` `0.1.0-alpha.2` tarballs/packages):
+From the PingNative monorepo (or using `@pingnative/cli` & `create-pingnative-app` `0.1.0-alpha.3` tarballs/packages):
 
 ```bash
 # Option A: Scaffold a new project
-npx create-pingnative-app@0.1.0-alpha.2 my-app
+npx create-pingnative-app@0.1.0-alpha.3 my-app
 cd my-app
 pnpm install
 
@@ -34,6 +34,9 @@ pnpm exec pingnative doctor
 pnpm exec pingnative inspect
 pnpm exec pingnative check
 pnpm exec pingnative migrate --dry-run
+# Or opt-in reversible source transform + backup/revert:
+pnpm exec pingnative migrate --apply --yes
+pnpm exec pingnative migrate --revert
 ```
 
 ## 2. Run on Web (Next.js 16.5)
@@ -52,7 +55,7 @@ pnpm --filter my-app dev
 ### macOS Standalone `.app` & `.dmg`
 
 ```bash
-cargo run --release -p pingnative-cli -- build macos --app examples/my-app --release --dmg
+cargo run --release -p pingnative-cli -- build macos --app examples/my-app --release --arch universal --dmg
 PINGNATIVE_SMOKE_TEST=1 PINGNATIVE_SMOKE_EXIT_MS=800 ./examples/my-app/.pingnative/macos/PingNative.app/Contents/MacOS/PingNative
 ```
 
