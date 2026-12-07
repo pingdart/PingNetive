@@ -93,4 +93,6 @@ void pingnative_engine_set_native_telemetry(
 bool pingnative_engine_has_focused_input(const EngineHandle *handle);
 bool pingnative_engine_text_input(EngineHandle *handle, const char *text);
 bool pingnative_engine_key_down(EngineHandle *handle, const char *key);
+char *pingnative_engine_accessibility_json(const EngineHandle *handle);
+void pingnative_free_string(char *ptr);
 void pingnative_engine_destroy(EngineHandle *handle);

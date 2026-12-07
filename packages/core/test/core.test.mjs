@@ -7,6 +7,10 @@ import {
   defineConfig,
   native,
   NativeApiError,
+  computeVirtualWindow,
+  VirtualList,
+  VirtualGrid,
+  SectionList,
 } from "../dist/index.js";
 
 test("defineConfig returns valid PingNativeConfig untouched", () => {
@@ -185,6 +189,7 @@ test("Universal native contract handles AbortSignal cancellation, timeouts, and 
     (err) => err instanceof NativeApiError && err.code === "CANCELLED",
   );
 
+  const cancelledCalls = [];
   globalThis.__PINGNATIVE_NATIVE__ = {
     isAvailable: () => true,
     invoke: async (mod, method) => {
@@ -194,15 +199,60 @@ test("Universal native contract handles AbortSignal cancellation, timeouts, and 
       }
       return true;
     },
+    cancel: (requestId, mod, method) => {
+      cancelledCalls.push({ requestId, mod, method });
+    },
   };
   try {
     const perm = await native.camera.checkPermissions();
     assert.equal(perm.granted, true);
+
+    const ac2 = new AbortController();
+    const scanPromise = native.bluetoothLE.scan({ signal: ac2.signal });
+    setTimeout(() => ac2.abort(), 15);
+    await assert.rejects(
+      () => scanPromise,
+      (err) => err instanceof NativeApiError && err.code === "CANCELLED",
+    );
+
     await assert.rejects(
       () => native.bluetoothLE.scan({ timeout: 25 }),
       (err) => err instanceof NativeApiError && err.code === "TIMEOUT",
     );
+    assert.equal(cancelledCalls.length, 2, "Both AbortSignal and timeout must propagate cancel() to native bridge");
+    assert.equal(cancelledCalls[0].mod, "bluetoothLE");
   } finally {
     delete globalThis.__PINGNATIVE_NATIVE__;
   }
+});
+
+test("VirtualList, VirtualGrid, and SectionList compute O(1)/sparse windows up to 100,000 items", () => {
+  for (const total of [500, 5000, 50000, 100000]) {
+    const win = computeVirtualWindow({
+      totalItems: total,
+      estimatedItemSize: 64,
+      overscan: 5,
+      scrollOffset: total > 1000 ? 32000 : 0,
+      viewportExtent: 640,
+    });
+    assert.ok(win.endRow - win.startRow <= 22, `Only visible + overscan materialized for ${total}`);
+    assert.equal(win.totalExtent, total * 64);
+  }
+
+  const deltas = new Map([[2, 36], [3, -16]]);
+  const gridWin = computeVirtualWindow({
+    totalItems: 100000,
+    columns: 4,
+    estimatedItemSize: 80,
+    gap: 8,
+    overscan: 2,
+    scrollOffset: 440,
+    viewportExtent: 400,
+    measuredDeltaByRow: deltas,
+  });
+  assert.equal(gridWin.totalRows, 25000);
+  assert.ok(gridWin.startRow >= 2 && gridWin.endRow < 20);
+  assert.equal(typeof VirtualList, "function");
+  assert.equal(typeof VirtualGrid, "function");
+  assert.equal(typeof SectionList, "function");
 });

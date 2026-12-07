@@ -9,6 +9,7 @@ pub mod macos_font;
 #[cfg(target_os = "macos")]
 pub mod macos_preview;
 pub mod svg;
+pub mod virtualize;
 #[cfg(target_os = "windows")]
 pub mod win32_font;
 #[cfg(target_os = "windows")]
@@ -23,6 +24,7 @@ pub use layout::{
     record_display_list_reuse, reset_layout_perf_metrics, set_layout_display_scale,
     subtree_signature, LayoutFrameCache, LayoutNode, LayoutPerfMetrics, LayoutRect,
 };
+pub use virtualize::VirtualScrollState;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiaNode {
@@ -31,38 +33,161 @@ pub struct UiaNode {
     pub rect: LayoutRect,
 }
 
-/// Extracts Windows UI Automation (`UIA`) semantic nodes cleanly from a computed `LayoutNode` tree.
-pub fn collect_uia_nodes(node: &LayoutNode) -> Vec<UiaNode> {
-    fn walk(cur: &LayoutNode, out: &mut Vec<UiaNode>) {
-        let ctrl_type = match cur.tag.as_str() {
-            "button" => Some("Button"),
-            "input" => Some("Edit"),
-            "a" => Some("Hyperlink"),
-            "h1" | "h2" | "h3" | "p" | "span" => Some("Text"),
-            _ if cur.on_click.is_some() || cur.on_click_nav.is_some() => Some("Button"),
-            _ => None,
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccessibilityNode {
+    pub id: u32,
+    pub role: &'static str,
+    pub name: String,
+    pub rect: LayoutRect,
+    pub focused: bool,
+    pub clickable: bool,
+    pub pos_in_set: Option<usize>,
+    pub set_size: Option<usize>,
+}
+
+/// Unified semantic accessibility tree extractor shared across Windows UIA, iOS UIAccessibility,
+/// macOS NSAccessibility, Android AccessibilityNodeProvider, and Linux AT-SPI.
+pub fn collect_accessibility_nodes(
+    node: &LayoutNode,
+    focused_input_id: Option<u32>,
+    scroll_y: f32,
+) -> Vec<AccessibilityNode> {
+    fn walk(
+        cur: &LayoutNode,
+        focused_input_id: Option<u32>,
+        scroll_y: f32,
+        out: &mut Vec<AccessibilityNode>,
+    ) {
+        if cur.style.display_none {
+            return;
+        }
+        let eff_scroll = if cur.style.position_fixed {
+            0.0
+        } else {
+            scroll_y
         };
-        if let Some(ct) = ctrl_type {
+        let rect = LayoutRect {
+            x: cur.rect.x,
+            y: cur.rect.y - eff_scroll,
+            width: cur.rect.width,
+            height: cur.rect.height,
+        };
+        let role_opt = match cur.a11y_role.as_deref() {
+            Some("list") => Some("List"),
+            Some("grid") => Some("DataGrid"),
+            Some("listitem") => Some("ListItem"),
+            Some("sectionheader") | Some("heading") => Some("Heading"),
+            _ => match cur.tag.as_str() {
+                "button" => Some("Button"),
+                "input" => Some("Edit"),
+                "a" => Some("Hyperlink"),
+                "h1" | "h2" | "h3" | "p" | "span" => Some("Text"),
+                _ if cur.on_click.is_some() || cur.on_click_nav.is_some() => Some("Button"),
+                _ => None,
+            },
+        };
+        if let Some(role) = role_opt {
+            let clickable = cur.on_click.is_some()
+                || cur.on_click_nav.is_some()
+                || cur.tag == "button"
+                || cur.tag == "a";
             let label = cur
                 .text
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .or(cur.placeholder.as_deref())
-                .unwrap_or(cur.tag.as_str())
-                .to_string();
-            out.push(UiaNode {
-                control_type: ct,
+                .or(cur.placeholder.as_deref().filter(|s| !s.trim().is_empty()))
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if let (Some(pos), Some(sz)) = (cur.a11y_pos_in_set, cur.a11y_set_size) {
+                        format!("{} ({} of {})", cur.tag, pos, sz)
+                    } else if let Some(sz) = cur.a11y_set_size {
+                        format!("{} ({} items)", cur.tag, sz)
+                    } else {
+                        cur.tag.clone()
+                    }
+                });
+            out.push(AccessibilityNode {
+                id: cur.id,
+                role,
                 name: label,
-                rect: cur.rect,
+                rect,
+                focused: focused_input_id == Some(cur.id),
+                clickable,
+                pos_in_set: cur.a11y_pos_in_set,
+                set_size: cur.a11y_set_size,
             });
         }
         for child in &cur.children {
-            walk(child, out);
+            walk(child, focused_input_id, eff_scroll, out);
         }
     }
     let mut nodes = Vec::new();
-    walk(node, &mut nodes);
+    walk(node, focused_input_id, scroll_y, &mut nodes);
     nodes
+}
+
+fn json_escape_a11y(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn accessibility_nodes_json(
+    node: &LayoutNode,
+    focused_input_id: Option<u32>,
+    scroll_y: f32,
+) -> String {
+    use std::fmt::Write;
+    let nodes = collect_accessibility_nodes(node, focused_input_id, scroll_y);
+    let mut out = String::from("[");
+    for (idx, n) in nodes.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let pos = n.pos_in_set.unwrap_or(0);
+        let sz = n.set_size.unwrap_or(0);
+        let _ = write!(
+            out,
+            "{{\"id\":{},\"role\":{},\"name\":{},\"x\":{:.2},\"y\":{:.2},\"w\":{:.2},\"h\":{:.2},\"focused\":{},\"clickable\":{},\"posInSet\":{},\"setSize\":{}}}",
+            n.id,
+            json_escape_a11y(n.role),
+            json_escape_a11y(&n.name),
+            n.rect.x,
+            n.rect.y,
+            n.rect.width,
+            n.rect.height,
+            n.focused,
+            n.clickable,
+            pos,
+            sz
+        );
+    }
+    out.push(']');
+    out
+}
+
+/// Extracts Windows UI Automation (`UIA`) semantic nodes cleanly from a computed `LayoutNode` tree.
+pub fn collect_uia_nodes(node: &LayoutNode) -> Vec<UiaNode> {
+    collect_accessibility_nodes(node, None, 0.0)
+        .into_iter()
+        .map(|n| UiaNode {
+            control_type: n.role,
+            name: n.name,
+            rect: n.rect,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +248,16 @@ pub fn build_display_list_with_state(
     cursor_char_idx: usize,
     scroll_y: f32,
 ) -> Vec<DrawCommand> {
+    build_display_list_with_viewport(layout, focused_input_id, cursor_char_idx, scroll_y, None)
+}
+
+pub fn build_display_list_with_viewport(
+    layout: &LayoutNode,
+    focused_input_id: Option<u32>,
+    cursor_char_idx: usize,
+    scroll_y: f32,
+    viewport_h: Option<f32>,
+) -> Vec<DrawCommand> {
     let mut commands = Vec::new();
     let mut overlays = Vec::new();
     collect_commands(
@@ -134,6 +269,7 @@ pub fn build_display_list_with_state(
         cursor_char_idx,
         scroll_y,
         None,
+        viewport_h,
     );
     overlays.sort_by_key(|n| n.style.z_index);
     for overlay in overlays {
@@ -146,6 +282,7 @@ pub fn build_display_list_with_state(
             cursor_char_idx,
             0.0,
             None,
+            viewport_h,
         );
     }
     commands
@@ -155,33 +292,38 @@ fn is_overlay_node(node: &LayoutNode) -> bool {
     node.style.position_fixed || node.style.position_absolute
 }
 
-fn emit_border_commands(node: &LayoutNode, opacity: f32, out: &mut Vec<DrawCommand>) {
-    let Some(bc) = node.style.border_color else {
+fn emit_border_commands(
+    style: &pingnative_css::Style,
+    rect: LayoutRect,
+    opacity: f32,
+    out: &mut Vec<DrawCommand>,
+) {
+    let Some(bc) = style.border_color else {
         return;
     };
     let color = bc.with_opacity(opacity);
     if color.a == 0 {
         return;
     }
-    let edges = if node.style.border_edges.max_edge() > 0.0 {
-        node.style.border_edges
-    } else if node.style.border_width > 0.0 {
-        Edges::all(node.style.border_width)
+    let edges = if style.border_edges.max_edge() > 0.0 {
+        style.border_edges
+    } else if style.border_width > 0.0 {
+        Edges::all(style.border_width)
     } else {
         return;
     };
 
     if edges.is_uniform_positive() {
         out.push(DrawCommand::StrokeRect {
-            rect: node.rect,
+            rect,
             color,
             border_width: edges.top,
-            border_radius: node.style.border_radius,
+            border_radius: style.border_radius,
         });
         return;
     }
 
-    let r = node.rect;
+    let r = rect;
     if edges.top > 0.0 {
         out.push(DrawCommand::FillRect {
             rect: LayoutRect {
@@ -259,6 +401,7 @@ fn collect_commands<'a>(
     cursor_char_idx: usize,
     scroll_y: f32,
     clip_rect: Option<LayoutRect>,
+    viewport_h: Option<f32>,
 ) {
     if node.style.display_none {
         return;
@@ -294,7 +437,17 @@ fn collect_commands<'a>(
         }
     }
 
-    if node.style.shadow_level > 0 && rect.width > 0.0 && rect.height > 0.0 {
+    let self_offscreen = viewport_h
+        .map(|vh| rect.y + rect.height < -64.0 || rect.y > vh + 64.0)
+        .unwrap_or(false)
+        && !in_overlay
+        && !node.style.position_fixed;
+
+    if self_offscreen && node.children.is_empty() {
+        return;
+    }
+
+    if !self_offscreen && node.style.shadow_level > 0 && rect.width > 0.0 && rect.height > 0.0 {
         let (y_off, spread, alpha) = match node.style.shadow_level {
             1 => (1.5, 0.5, 14),
             2 => (2.5, 1.0, 22),
@@ -313,44 +466,44 @@ fn collect_commands<'a>(
         });
     }
 
-    if let Some(bg) = node.style.background_color {
-        let fill = bg.with_opacity(opacity);
-        if fill.a > 0 {
-            let clipped = clip_rect.map_or(Some(rect), |c| intersect_rect(rect, c));
-            if let Some(draw_r) = clipped {
-                out.push(DrawCommand::FillRect {
-                    rect: draw_r,
-                    color: fill,
+    if !self_offscreen {
+        if let Some(bg) = node.style.background_color {
+            let fill = bg.with_opacity(opacity);
+            if fill.a > 0 {
+                let clipped = clip_rect.map_or(Some(rect), |c| intersect_rect(rect, c));
+                if let Some(draw_r) = clipped {
+                    out.push(DrawCommand::FillRect {
+                        rect: draw_r,
+                        color: fill,
+                        border_radius: node.style.border_radius,
+                    });
+                }
+            }
+        }
+
+        emit_border_commands(&node.style, rect, opacity, out);
+
+        if let Some(src) = &node.image_src {
+            if rect.width > 0.0 && rect.height > 0.0 {
+                out.push(DrawCommand::DrawImage {
+                    rect,
+                    src: src.clone(),
                     border_radius: node.style.border_radius,
+                });
+            }
+        }
+        if let Some(markup) = &node.svg_markup {
+            if rect.width > 0.0 && rect.height > 0.0 {
+                out.push(DrawCommand::DrawSvg {
+                    rect,
+                    markup: markup.clone(),
                 });
             }
         }
     }
 
-    let mut scrolled_node = node.clone();
-    scrolled_node.rect = rect;
-    emit_border_commands(&scrolled_node, opacity, out);
-
-    if let Some(src) = &node.image_src {
-        if rect.width > 0.0 && rect.height > 0.0 {
-            out.push(DrawCommand::DrawImage {
-                rect,
-                src: src.clone(),
-                border_radius: node.style.border_radius,
-            });
-        }
-    }
-    if let Some(markup) = &node.svg_markup {
-        if rect.width > 0.0 && rect.height > 0.0 {
-            out.push(DrawCommand::DrawSvg {
-                rect,
-                markup: markup.clone(),
-            });
-        }
-    }
-
     let is_focused = focused_input_id == Some(node.id);
-    if is_focused {
+    if !self_offscreen && is_focused {
         out.push(DrawCommand::StrokeRect {
             rect: LayoutRect {
                 x: rect.x - 1.0,
@@ -382,125 +535,139 @@ fn collect_commands<'a>(
     }
 
     let is_input_node = node.tag == "input";
-    let display_owned: Option<(String, bool)> = if is_input_node {
-        let raw_val = node.text.as_deref().unwrap_or("");
-        if raw_val.is_empty() {
-            node.placeholder.clone().map(|ph| (ph, true))
-        } else if node.is_password {
-            let len = raw_val.chars().count();
-            Some(("•".repeat(len), false))
+    if !self_offscreen {
+        let display_owned: Option<(String, bool)> = if is_input_node {
+            let raw_val = node.text.as_deref().unwrap_or("");
+            if raw_val.is_empty() {
+                node.placeholder.clone().map(|ph| (ph, true))
+            } else if node.is_password {
+                let len = raw_val.chars().count();
+                Some(("•".repeat(len), false))
+            } else {
+                Some((raw_val.to_string(), false))
+            }
         } else {
-            Some((raw_val.to_string(), false))
-        }
-    } else {
-        node.text.clone().map(|t| (t, false))
-    };
+            node.text.clone().map(|t| (t, false))
+        };
 
-    if let Some((raw_text, is_placeholder)) = display_owned {
-        let transformed = node.style.text_transform.apply(&raw_text);
-        let max_text_w = (rect.width - node.style.padding.horizontal()).max(0.0);
-        let font_family = node.style.font_family.as_draw_family();
-        let ff = font_family.as_deref();
-        let lines = if node.style.truncate || is_input_node {
-            vec![layout::truncate_text_to_width_for_font(
-                &transformed,
-                max_text_w,
-                node.style.font_size,
-                node.style.font_bold,
-                ff,
-            )]
-        } else if node.style.whitespace_nowrap {
-            vec![transformed.clone()]
-        } else {
-            let mut wrapped = layout::wrap_text_for_font(
-                &transformed,
-                max_text_w,
-                node.style.font_size,
-                node.style.font_bold,
-                ff,
-            );
-            if let Some(clamp) = node.style.line_clamp {
-                wrapped.truncate(clamp as usize);
-            }
-            wrapped
-        };
-        let line_count = lines.len();
-        let line_h = layout::effective_line_height(&node.style);
-        let total_h = line_h * line_count.max(1) as f32;
-        let center_x = node.style.justify_content == pingnative_css::JustifyContent::Center
-            || node.style.text_align == pingnative_css::TextAlign::Center;
-        let center_y =
-            node.style.align_items == pingnative_css::AlignItems::Center || is_input_node;
-        let base_y = if center_y {
-            rect.y + (rect.height - total_h).max(0.0) / 2.0
-        } else {
-            rect.y + node.style.padding.top
-        };
-        let text_color = if is_placeholder {
-            Color::rgb(148, 163, 184).with_opacity(opacity)
-        } else {
-            node.style.text_color.with_opacity(opacity)
-        };
-        let mut first_line_origin = None;
-        for (line_idx, line) in lines.into_iter().enumerate() {
-            let est_w = layout::estimate_text_size_for_font(
-                &line,
-                node.style.font_size,
-                node.style.font_bold,
-                ff,
-            )
-            .0;
-            let text_x = if center_x {
-                rect.x + (rect.width - est_w).max(0.0) / 2.0
-            } else if node.style.text_align == pingnative_css::TextAlign::Right {
-                (rect.x + rect.width - node.style.padding.right - est_w).max(rect.x)
+        if let Some((raw_text, is_placeholder)) = display_owned {
+            let transformed = node.style.text_transform.apply(&raw_text);
+            let max_text_w = (rect.width - node.style.padding.horizontal()).max(0.0);
+            let font_family = node.style.font_family.as_draw_family();
+            let ff = font_family.as_deref();
+            let lines = if node.style.truncate || is_input_node {
+                vec![layout::truncate_text_to_width_for_font(
+                    &transformed,
+                    max_text_w,
+                    node.style.font_size,
+                    node.style.font_bold,
+                    ff,
+                )]
+            } else if node.style.whitespace_nowrap {
+                vec![transformed.clone()]
             } else {
-                rect.x + node.style.padding.left
+                let mut wrapped = layout::wrap_text_for_font(
+                    &transformed,
+                    max_text_w,
+                    node.style.font_size,
+                    node.style.font_bold,
+                    ff,
+                );
+                if let Some(clamp) = node.style.line_clamp {
+                    wrapped.truncate(clamp as usize);
+                }
+                wrapped
             };
-            let text_y = base_y + (line_idx as f32) * line_h;
-            if first_line_origin.is_none() {
-                first_line_origin = Some((text_x, text_y));
-            }
-            let line_visible = clip_rect
-                .map(|c| text_y + line_h > c.y && text_y < c.y + c.height)
-                .unwrap_or(true);
-            if !line.is_empty() && line_visible {
-                out.push(DrawCommand::DrawText {
-                    x: text_x,
-                    y: text_y,
-                    box_rect: rect,
-                    center_x,
-                    center_y: center_y && line_count == 1,
-                    text: line,
-                    color: text_color,
-                    font_size: node.style.font_size,
-                    bold: node.style.font_bold,
-                    font_family: font_family.clone(),
-                });
-            }
-        }
-        if is_focused && is_input_node {
-            let (base_x, caret_y) = first_line_origin.unwrap_or((
-                rect.x + node.style.padding.left,
-                rect.y + (rect.height - line_h).max(0.0) / 2.0,
-            ));
-            let caret_offset = if is_placeholder || transformed.is_empty() {
-                0.0
+            let line_count = lines.len();
+            let line_h = layout::effective_line_height(&node.style);
+            let total_h = line_h * line_count.max(1) as f32;
+            let center_x = node.style.justify_content == pingnative_css::JustifyContent::Center
+                || node.style.text_align == pingnative_css::TextAlign::Center;
+            let center_y =
+                node.style.align_items == pingnative_css::AlignItems::Center || is_input_node;
+            let base_y = if center_y {
+                rect.y + (rect.height - total_h).max(0.0) / 2.0
             } else {
-                let clamped = cursor_char_idx.min(transformed.chars().count());
-                let prefix: String = transformed.chars().take(clamped).collect();
-                layout::estimate_text_size_for_font(
-                    &prefix,
+                rect.y + node.style.padding.top
+            };
+            let text_color = if is_placeholder {
+                Color::rgb(148, 163, 184).with_opacity(opacity)
+            } else {
+                node.style.text_color.with_opacity(opacity)
+            };
+            let mut first_line_origin = None;
+            for (line_idx, line) in lines.into_iter().enumerate() {
+                let est_w = layout::estimate_text_size_for_font(
+                    &line,
                     node.style.font_size,
                     node.style.font_bold,
                     ff,
                 )
-                .0
-            };
+                .0;
+                let text_x = if center_x {
+                    rect.x + (rect.width - est_w).max(0.0) / 2.0
+                } else if node.style.text_align == pingnative_css::TextAlign::Right {
+                    (rect.x + rect.width - node.style.padding.right - est_w).max(rect.x)
+                } else {
+                    rect.x + node.style.padding.left
+                };
+                let text_y = base_y + (line_idx as f32) * line_h;
+                if first_line_origin.is_none() {
+                    first_line_origin = Some((text_x, text_y));
+                }
+                let line_visible = clip_rect
+                    .map(|c| text_y + line_h > c.y && text_y < c.y + c.height)
+                    .unwrap_or(true);
+                if !line.is_empty() && line_visible {
+                    out.push(DrawCommand::DrawText {
+                        x: text_x,
+                        y: text_y,
+                        box_rect: rect,
+                        center_x,
+                        center_y: center_y && line_count == 1,
+                        text: line,
+                        color: text_color,
+                        font_size: node.style.font_size,
+                        bold: node.style.font_bold,
+                        font_family: font_family.clone(),
+                    });
+                }
+            }
+            if is_focused && is_input_node {
+                let (base_x, caret_y) = first_line_origin.unwrap_or((
+                    rect.x + node.style.padding.left,
+                    rect.y + (rect.height - line_h).max(0.0) / 2.0,
+                ));
+                let caret_offset = if is_placeholder || transformed.is_empty() {
+                    0.0
+                } else {
+                    let clamped = cursor_char_idx.min(transformed.chars().count());
+                    let prefix: String = transformed.chars().take(clamped).collect();
+                    layout::estimate_text_size_for_font(
+                        &prefix,
+                        node.style.font_size,
+                        node.style.font_bold,
+                        ff,
+                    )
+                    .0
+                };
+                out.push(DrawCommand::FillRect {
+                    rect: LayoutRect {
+                        x: (base_x + caret_offset).min(rect.x + rect.width - 3.0),
+                        y: caret_y + 1.0,
+                        width: 1.5,
+                        height: (line_h - 2.0).max(12.0),
+                    },
+                    color: Color::rgb(37, 99, 235),
+                    border_radius: 0.0,
+                });
+            }
+        } else if is_focused && is_input_node {
+            let line_h = layout::effective_line_height(&node.style);
             out.push(DrawCommand::FillRect {
                 rect: LayoutRect {
-                    x: (base_x + caret_offset).min(rect.x + rect.width - 3.0),
-                    y: caret_y + 1.0,
+                    x: rect.x + node.style.padding.left,
+                    y: rect.y + (rect.height - line_h).max(0.0) / 2.0 + 1.0,
                     width: 1.5,
                     height: (line_h - 2.0).max(12.0),
                 },
@@ -508,65 +675,58 @@ fn collect_commands<'a>(
                 border_radius: 0.0,
             });
         }
-    } else if is_focused && is_input_node {
-        let line_h = layout::effective_line_height(&node.style);
-        out.push(DrawCommand::FillRect {
-            rect: LayoutRect {
-                x: rect.x + node.style.padding.left,
-                y: rect.y + (rect.height - line_h).max(0.0) / 2.0 + 1.0,
-                width: 1.5,
-                height: (line_h - 2.0).max(12.0),
-            },
-            color: Color::rgb(37, 99, 235),
-            border_radius: 0.0,
-        });
     }
 
-    let flow_children: Vec<&LayoutNode> = node
-        .children
-        .iter()
-        .filter(|c| !c.style.display_none && !is_overlay_node(c))
-        .collect();
-    if node.style.divide_y > 0.0 && flow_children.len() > 1 {
-        let div_color = node
-            .style
-            .divide_color
-            .unwrap_or(Color::rgb(226, 232, 240))
-            .with_opacity(opacity);
-        let inner_w = (rect.width - node.style.padding.horizontal()).max(0.0);
-        let inner_x = rect.x + node.style.padding.left;
-        for child in flow_children.iter().skip(1) {
-            out.push(DrawCommand::FillRect {
-                rect: LayoutRect {
-                    x: inner_x,
-                    y: child.rect.y - eff_scroll,
-                    width: inner_w,
-                    height: node.style.divide_y,
-                },
-                color: div_color,
-                border_radius: 0.0,
-            });
+    if !self_offscreen
+        && (node.style.divide_y > 0.0 || node.style.divide_x > 0.0)
+        && node.children.len() > 1
+    {
+        let flow_children: Vec<&LayoutNode> = node
+            .children
+            .iter()
+            .filter(|c| !c.style.display_none && !is_overlay_node(c))
+            .collect();
+        if node.style.divide_y > 0.0 && flow_children.len() > 1 {
+            let div_color = node
+                .style
+                .divide_color
+                .unwrap_or(Color::rgb(226, 232, 240))
+                .with_opacity(opacity);
+            let inner_w = (rect.width - node.style.padding.horizontal()).max(0.0);
+            let inner_x = rect.x + node.style.padding.left;
+            for child in flow_children.iter().skip(1) {
+                out.push(DrawCommand::FillRect {
+                    rect: LayoutRect {
+                        x: inner_x,
+                        y: child.rect.y - eff_scroll,
+                        width: inner_w,
+                        height: node.style.divide_y,
+                    },
+                    color: div_color,
+                    border_radius: 0.0,
+                });
+            }
         }
-    }
-    if node.style.divide_x > 0.0 && flow_children.len() > 1 {
-        let div_color = node
-            .style
-            .divide_color
-            .unwrap_or(Color::rgb(226, 232, 240))
-            .with_opacity(opacity);
-        let inner_h = (rect.height - node.style.padding.vertical()).max(0.0);
-        let inner_y = rect.y + node.style.padding.top;
-        for child in flow_children.iter().skip(1) {
-            out.push(DrawCommand::FillRect {
-                rect: LayoutRect {
-                    x: child.rect.x,
-                    y: inner_y,
-                    width: node.style.divide_x,
-                    height: inner_h,
-                },
-                color: div_color,
-                border_radius: 0.0,
-            });
+        if node.style.divide_x > 0.0 && flow_children.len() > 1 {
+            let div_color = node
+                .style
+                .divide_color
+                .unwrap_or(Color::rgb(226, 232, 240))
+                .with_opacity(opacity);
+            let inner_h = (rect.height - node.style.padding.vertical()).max(0.0);
+            let inner_y = rect.y + node.style.padding.top;
+            for child in flow_children.iter().skip(1) {
+                out.push(DrawCommand::FillRect {
+                    rect: LayoutRect {
+                        x: child.rect.x,
+                        y: inner_y,
+                        width: node.style.divide_x,
+                        height: inner_h,
+                    },
+                    color: div_color,
+                    border_radius: 0.0,
+                });
+            }
         }
     }
 
@@ -593,6 +753,7 @@ fn collect_commands<'a>(
             cursor_char_idx,
             eff_scroll,
             child_clip,
+            viewport_h,
         );
     }
 
@@ -914,12 +1075,17 @@ pub struct PingEngine<A: NativeApp> {
     pub content_height: f32,
     pub focused_input_id: Option<u32>,
     pub cursor_char_idx: usize,
+    pub virtual_states: std::collections::HashMap<u32, virtualize::VirtualScrollState>,
+    pub focused_virtual_id: Option<u32>,
+    pub last_pointer_x: f32,
+    pub last_pointer_y: f32,
     last_layout: Option<LayoutNode>,
     last_commands: Vec<DrawCommand>,
     layout_cache: LayoutFrameCache,
     last_tree_sig: Option<u64>,
     last_viewport_quantized: (i32, i32),
     last_draw_state: (Option<u32>, usize, i32),
+    last_virtual_hash: u64,
 }
 
 impl<A: NativeApp> PingEngine<A> {
@@ -932,12 +1098,17 @@ impl<A: NativeApp> PingEngine<A> {
             content_height: height,
             focused_input_id: None,
             cursor_char_idx: 0,
+            virtual_states: std::collections::HashMap::new(),
+            focused_virtual_id: None,
+            last_pointer_x: width * 0.5,
+            last_pointer_y: height * 0.5,
             last_layout: None,
             last_commands: Vec::new(),
             layout_cache: LayoutFrameCache::new(),
             last_tree_sig: None,
             last_viewport_quantized: (0, 0),
             last_draw_state: (None, 0, 0),
+            last_virtual_hash: 0,
         };
         engine.host.state.os.width = width;
         engine.host.state.os.height = height;
@@ -968,10 +1139,17 @@ impl<A: NativeApp> PingEngine<A> {
         let vh = self.viewport_height;
         let vp_q = ((vw * 10.0).round() as i32, (vh * 10.0).round() as i32);
         let tree: &RenderNode = self.host.tree();
+        let has_virtual = virtualize::has_virtual_nodes(tree);
+        let v_hash = if has_virtual {
+            virtualize::hash_virtual_states(&self.virtual_states, self.focused_virtual_id)
+        } else {
+            0
+        };
         let tree_sig = subtree_signature(tree);
 
         if self.last_tree_sig == Some(tree_sig)
             && self.last_viewport_quantized == vp_q
+            && self.last_virtual_hash == v_hash
             && self.last_layout.is_some()
         {
             let draw_state = (
@@ -991,7 +1169,61 @@ impl<A: NativeApp> PingEngine<A> {
             }
         }
 
-        let layout = compute_layout_incremental(tree, vw, vh, &mut self.layout_cache);
+        let layout = if has_virtual {
+            let focused_pair = self.focused_virtual_id.and_then(|vid| {
+                self.virtual_states
+                    .get(&vid)
+                    .and_then(|st| st.focused_index.map(|i| (vid, i)))
+            });
+            let outcome = virtualize::materialize_virtual_tree(
+                tree,
+                vw,
+                vh,
+                &mut self.virtual_states,
+                focused_pair,
+            );
+            let laid_out =
+                compute_layout_incremental(&outcome.tree, vw, vh, &mut self.layout_cache);
+            virtualize::update_measured_heights_from_layout(&laid_out, &mut self.virtual_states);
+            if !outcome.end_reached_events.is_empty() {
+                let mut any_dirty = false;
+                for (_, _, ev) in outcome.end_reached_events {
+                    if self.host.trigger(ev) {
+                        any_dirty = true;
+                    }
+                }
+                if any_dirty {
+                    let next_tree = self.host.tree();
+                    let next_sig = subtree_signature(next_tree);
+                    let next_outcome = virtualize::materialize_virtual_tree(
+                        next_tree,
+                        vw,
+                        vh,
+                        &mut self.virtual_states,
+                        focused_pair,
+                    );
+                    let next_laid_out = compute_layout_incremental(
+                        &next_outcome.tree,
+                        vw,
+                        vh,
+                        &mut self.layout_cache,
+                    );
+                    virtualize::update_measured_heights_from_layout(
+                        &next_laid_out,
+                        &mut self.virtual_states,
+                    );
+                    self.finish_layout(next_laid_out, next_sig, vp_q, vh);
+                    return;
+                }
+            }
+            laid_out
+        } else {
+            compute_layout_incremental(tree, vw, vh, &mut self.layout_cache)
+        };
+        self.finish_layout(layout, tree_sig, vp_q, vh);
+    }
+
+    fn finish_layout(&mut self, layout: LayoutNode, tree_sig: u64, vp_q: (i32, i32), vh: f32) {
         self.content_height = compute_content_bottom(&layout).max(vh);
         let max_scroll = (self.content_height - vh).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
@@ -1007,6 +1239,12 @@ impl<A: NativeApp> PingEngine<A> {
         self.rebuild_commands_from_layout(&layout);
         self.last_tree_sig = Some(tree_sig);
         self.last_viewport_quantized = vp_q;
+        self.last_virtual_hash =
+            if self.virtual_states.is_empty() && self.focused_virtual_id.is_none() {
+                0
+            } else {
+                virtualize::hash_virtual_states(&self.virtual_states, self.focused_virtual_id)
+            };
         self.last_draw_state = (
             self.focused_input_id,
             self.cursor_char_idx,
@@ -1016,12 +1254,52 @@ impl<A: NativeApp> PingEngine<A> {
     }
 
     fn rebuild_commands_from_layout(&mut self, layout: &LayoutNode) {
-        let mut cmds = build_display_list_with_state(
+        let mut cmds = build_display_list_with_viewport(
             layout,
             self.focused_input_id,
             self.cursor_char_idx,
             self.scroll_y,
+            Some(self.viewport_height),
         );
+        for st in self.virtual_states.values() {
+            if st.total_content_extent > st.viewport_extent + 2.0 && st.last_rect.width > 12.0 {
+                let max_s = (st.total_content_extent - st.viewport_extent).max(1.0);
+                if st.horizontal {
+                    let thumb_w = (st.last_rect.width
+                        * (st.viewport_extent / st.total_content_extent))
+                        .clamp(24.0, st.last_rect.width);
+                    let track_w = (st.last_rect.width - thumb_w - 8.0).max(0.0);
+                    let thumb_x = st.last_rect.x + 4.0 + track_w * (st.scroll_offset / max_s);
+                    cmds.push(DrawCommand::FillRect {
+                        rect: LayoutRect {
+                            x: thumb_x,
+                            y: st.last_rect.y - self.scroll_y + st.last_rect.height - 5.0,
+                            width: thumb_w,
+                            height: 3.0,
+                        },
+                        color: Color::rgba(100, 116, 139, 140),
+                        border_radius: 1.5,
+                    });
+                } else {
+                    let thumb_h = (st.last_rect.height
+                        * (st.viewport_extent / st.total_content_extent))
+                        .clamp(24.0, st.last_rect.height);
+                    let track_h = (st.last_rect.height - thumb_h - 8.0).max(0.0);
+                    let thumb_y =
+                        st.last_rect.y - self.scroll_y + 4.0 + track_h * (st.scroll_offset / max_s);
+                    cmds.push(DrawCommand::FillRect {
+                        rect: LayoutRect {
+                            x: st.last_rect.x + st.last_rect.width - 5.0,
+                            y: thumb_y,
+                            width: 3.0,
+                            height: thumb_h,
+                        },
+                        color: Color::rgba(100, 116, 139, 140),
+                        border_radius: 1.5,
+                    });
+                }
+            }
+        }
         let max_scroll = (self.content_height - self.viewport_height).max(0.0);
         if max_scroll > 2.0 && self.viewport_height > 20.0 {
             let thumb_h =
@@ -1042,7 +1320,39 @@ impl<A: NativeApp> PingEngine<A> {
         self.last_commands = cmds;
     }
 
-    pub fn scroll_by(&mut self, delta_y: f32) -> bool {
+    pub fn scroll_virtual(&mut self, scroll_id: u32, delta: f32) -> bool {
+        let Some(vstate) = self.virtual_states.get_mut(&scroll_id) else {
+            return false;
+        };
+        let max_s = (vstate.total_content_extent - vstate.viewport_extent).max(0.0);
+        let next = (vstate.scroll_offset + delta).clamp(0.0, max_s);
+        if (next - vstate.scroll_offset).abs() < 0.25 {
+            return false;
+        }
+        vstate.scroll_offset = next;
+        self.relayout();
+        true
+    }
+
+    pub fn scroll_by_xy(&mut self, x: f32, y: f32, delta_x: f32, delta_y: f32) -> bool {
+        self.last_pointer_x = x;
+        self.last_pointer_y = y;
+        let mut target_ids = Vec::new();
+        if let Some(layout) = &self.last_layout {
+            virtualize::find_virtual_ids_at_point(layout, x, y, self.scroll_y, &mut target_ids);
+        }
+        for sid in target_ids {
+            if let Some(vstate) = self.virtual_states.get(&sid) {
+                let d = if vstate.horizontal && delta_x.abs() > 0.01 {
+                    delta_x
+                } else {
+                    delta_y
+                };
+                if d.abs() >= 0.25 && self.scroll_virtual(sid, d) {
+                    return true;
+                }
+            }
+        }
         let max_scroll = (self.content_height - self.viewport_height).max(0.0);
         let next = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
         if (next - self.scroll_y).abs() < 0.25 {
@@ -1056,8 +1366,27 @@ impl<A: NativeApp> PingEngine<A> {
         true
     }
 
+    pub fn scroll_by(&mut self, delta_y: f32) -> bool {
+        if self.scroll_by_xy(self.last_pointer_x, self.last_pointer_y, 0.0, delta_y) {
+            return true;
+        }
+        if let Some(&first_sid) = self
+            .focused_virtual_id
+            .as_ref()
+            .or_else(|| self.virtual_states.keys().next())
+        {
+            if self.scroll_virtual(first_sid, delta_y) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn touch_down(&mut self, x: f32, y: f32) -> bool {
+        self.last_pointer_x = x;
+        self.last_pointer_y = y;
         let prev_focus = self.focused_input_id;
+        let prev_vfocus = self.focused_virtual_id;
         let scroll_y = self.scroll_y;
         let hit_input = self
             .last_layout
@@ -1072,6 +1401,31 @@ impl<A: NativeApp> PingEngine<A> {
         } else if prev_focus.is_some() {
             self.focused_input_id = None;
             focus_changed = true;
+        }
+
+        let mut virtual_ids = Vec::new();
+        if let Some(layout) = &self.last_layout {
+            virtualize::find_virtual_ids_at_point(layout, x, y, scroll_y, &mut virtual_ids);
+        }
+        if let Some(&vid) = virtual_ids.first() {
+            self.focused_virtual_id = Some(vid);
+            if let (Some(layout), Some(vstate)) =
+                (self.last_layout.as_ref(), self.virtual_states.get(&vid))
+            {
+                if let Some(item_idx) =
+                    virtualize::find_clicked_virtual_item_index(layout, vid, vstate, x, y, scroll_y)
+                {
+                    if let Some(mut_st) = self.virtual_states.get_mut(&vid) {
+                        if mut_st.focused_index != Some(item_idx) {
+                            mut_st.focused_index = Some(item_idx);
+                            focus_changed = true;
+                        }
+                    }
+                }
+            }
+            if prev_vfocus != Some(vid) {
+                focus_changed = true;
+            }
         }
 
         let event = self
@@ -1132,7 +1486,7 @@ impl<A: NativeApp> PingEngine<A> {
 
     pub fn key_down(&mut self, key: &str) -> bool {
         let Some(fid) = self.focused_input_id else {
-            return false;
+            return self.handle_virtual_key_down(key);
         };
         let Some((slot, on_change, on_submit, current)) = self.last_layout.as_ref().and_then(|l| {
             find_node_by_id(l, fid).map(|n| {
@@ -1226,6 +1580,89 @@ impl<A: NativeApp> PingEngine<A> {
             }
             _ => false,
         }
+    }
+
+    fn handle_virtual_key_down(&mut self, key: &str) -> bool {
+        let vid = self
+            .focused_virtual_id
+            .or_else(|| self.virtual_states.keys().min().copied());
+        let Some(sid) = vid else {
+            return false;
+        };
+        let Some(st) = self.virtual_states.get(&sid) else {
+            return false;
+        };
+        if st.total_count == 0 {
+            return false;
+        }
+        let cols = if st.kind == pingnative_runtime::VirtualKind::Grid && !st.horizontal {
+            st.columns.max(1)
+        } else {
+            1
+        };
+        let total = st.total_count;
+        let est = st.estimated_item_size.max(8.0);
+        let gap = st.gap.max(0.0);
+        let page_items = ((st.viewport_extent / (est + gap)).floor().max(1.0) as usize) * cols;
+        let cur = st.focused_index.unwrap_or(st.last_visible_item_range.0);
+
+        let next_idx = match key {
+            "ArrowDown" => {
+                if st.horizontal {
+                    return false;
+                }
+                (cur + cols).min(total - 1)
+            }
+            "ArrowUp" => {
+                if st.horizontal {
+                    return false;
+                }
+                cur.saturating_sub(cols)
+            }
+            "ArrowRight" => (cur + 1).min(total - 1),
+            "ArrowLeft" => cur.saturating_sub(1),
+            "PageDown" => (cur + page_items).min(total - 1),
+            "PageUp" => cur.saturating_sub(page_items),
+            "Home" => 0,
+            "End" => total - 1,
+            "Enter" => {
+                if let Some(layout) = &self.last_layout {
+                    if let Some(ev) =
+                        virtualize::find_virtual_item_click_event(layout, sid, st, cur)
+                    {
+                        if self.host.trigger(ev) {
+                            self.relayout();
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            _ => return false,
+        };
+
+        self.focused_virtual_id = Some(sid);
+        if let Some(mut_st) = self.virtual_states.get_mut(&sid) {
+            mut_st.focused_index = Some(next_idx);
+            let max_s = (mut_st.total_content_extent - mut_st.viewport_extent).max(0.0);
+            if key == "End" {
+                mut_st.scroll_offset = max_s;
+            } else if key == "Home" {
+                mut_st.scroll_offset = 0.0;
+            } else {
+                let row = if cols > 1 { next_idx / cols } else { next_idx };
+                let stride = est + gap;
+                let item_top = (row as f32) * stride;
+                let item_bottom = item_top + est;
+                if item_top < mut_st.scroll_offset {
+                    mut_st.scroll_offset = item_top.max(0.0);
+                } else if item_bottom > mut_st.scroll_offset + mut_st.viewport_extent {
+                    mut_st.scroll_offset = (item_bottom - mut_st.viewport_extent).clamp(0.0, max_s);
+                }
+            }
+        }
+        self.relayout();
+        true
     }
 
     fn commit_input_value(
@@ -1899,5 +2336,156 @@ mod tests {
         assert!(uia
             .iter()
             .any(|n| n.control_type == "Button" && n.name == "Increment"));
+    }
+
+    #[test]
+    fn virtual_list_grid_section_lazy_construction_scroll_keys_infinite_and_nested_scroll() {
+        use pingnative_runtime::{VirtualItemBuilder, VirtualKind, VirtualSpec};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _guard = crate::layout_test_guard();
+        let build_calls = Arc::new(AtomicUsize::new(0));
+
+        struct SpyBuilder {
+            calls: Arc<AtomicUsize>,
+            offset: usize,
+        }
+        impl VirtualItemBuilder for SpyBuilder {
+            fn render_item(&self, index: usize) -> RenderNode {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let real_idx = index + self.offset;
+                let cls = if real_idx.is_multiple_of(2) {
+                    "p-3 border-b bg-white"
+                } else {
+                    "p-6 border-b bg-slate-50"
+                };
+                RenderNode::element(5000 + index as u32, "div", cls)
+                    .with_key(format!("item-{real_idx}"))
+                    .with_on_click(EventId(100 + index as u32))
+                    .with_text(format!("Virtual Row #{real_idx}"))
+            }
+
+            fn item_key(&self, index: usize) -> String {
+                format!("item-{}", index + self.offset)
+            }
+        }
+
+        struct VirtTestApp {
+            calls: Arc<AtomicUsize>,
+        }
+        impl NativeApp for VirtTestApp {
+            fn init_state(&self, state: &mut pingnative_runtime::StateStore) {
+                state.init_slot(0, pingnative_runtime::StateValue::Int(50_000)); // total count
+                state.init_slot(1, pingnative_runtime::StateValue::Int(0)); // end_reached hits
+                state.init_slot(2, pingnative_runtime::StateValue::Int(0)); // row offset (insert/remove)
+            }
+
+            fn render(&self, state: &pingnative_runtime::StateStore) -> RenderNode {
+                let count = state.get_i64(0) as usize;
+                let off = state.get_i64(2) as usize;
+                let mut root = RenderNode::element(1, "div", "flex flex-col p-2 gap-2");
+                let list_node = RenderNode::element(10, "VirtualList", "h-64 w-full").with_virtual(
+                    VirtualSpec {
+                        kind: VirtualKind::List,
+                        total_count: count,
+                        estimated_item_size: 48.0,
+                        overscan: 3,
+                        horizontal: false,
+                        columns: 1,
+                        gap: 4.0,
+                        end_reached_threshold: 0.2,
+                        on_end_reached: Some(EventId(900)),
+                        scroll_id: 1,
+                        builder_sig: (count as u64) ^ ((off as u64) << 32),
+                        sections: Vec::new(),
+                        builder: Arc::new(SpyBuilder {
+                            calls: self.calls.clone(),
+                            offset: off,
+                        }),
+                    },
+                );
+                let grid_node = RenderNode::element(20, "VirtualGrid", "h-40 w-full").with_virtual(
+                    VirtualSpec {
+                        kind: VirtualKind::Grid,
+                        total_count: 500,
+                        estimated_item_size: 60.0,
+                        overscan: 1,
+                        horizontal: false,
+                        columns: 3,
+                        gap: 8.0,
+                        end_reached_threshold: 0.2,
+                        on_end_reached: None,
+                        scroll_id: 2,
+                        builder_sig: 500,
+                        sections: Vec::new(),
+                        builder: Arc::new(SpyBuilder {
+                            calls: Arc::new(AtomicUsize::new(0)),
+                            offset: 0,
+                        }),
+                    },
+                );
+                root.children = vec![list_node, grid_node];
+                root
+            }
+
+            fn dispatch(&mut self, event: EventId, state: &mut pingnative_runtime::StateStore) {
+                if event == EventId(900) {
+                    state.set(1, pingnative_runtime::StateValue::Int(state.get_i64(1) + 1));
+                } else if event == EventId(901) {
+                    // Simulate dynamic insertion / shift:
+                    state.set(2, pingnative_runtime::StateValue::Int(1));
+                    state.set(0, pingnative_runtime::StateValue::Int(state.get_i64(0) + 1));
+                }
+            }
+        }
+
+        let mut engine = PingEngine::new(
+            VirtTestApp {
+                calls: build_calls.clone(),
+            },
+            640.0,
+            720.0,
+        );
+        let initial_built = build_calls.load(Ordering::Relaxed);
+        assert!(
+            initial_built > 0 && initial_built < 40,
+            "Expected lazy construction of only visible + overscan rows out of 50,000, built {initial_built}"
+        );
+
+        // Scroll preservation + nested scrolling targeting list scroll_id 1:
+        assert!(engine.scroll_virtual(1, 320.0));
+        let st1 = engine.virtual_states.get(&1).expect("vstate 1");
+        assert!(st1.scroll_offset >= 300.0);
+        // Variable heights were recorded for stable keys:
+        assert!(!st1.key_sizes.is_empty());
+
+        // Accessibility reports List + DataGrid + ListItem roles cleanly:
+        let uia = collect_uia_nodes(engine.layout().expect("layout"));
+        assert!(uia.iter().any(|n| n.control_type == "List"));
+        assert!(uia.iter().any(|n| n.control_type == "DataGrid"));
+        assert!(uia.iter().any(|n| n.control_type == "ListItem"));
+
+        // Dynamic insert preserves scroll_offset:
+        let before_insert_scroll = engine.virtual_states.get(&1).unwrap().scroll_offset;
+        assert!(engine.host.trigger(EventId(901)));
+        engine.relayout();
+        let after_insert_scroll = engine.virtual_states.get(&1).unwrap().scroll_offset;
+        assert!((after_insert_scroll - before_insert_scroll).abs() < 1.0);
+
+        // Click item to focus VirtualList, then Keyboard navigation (End) triggers onEndReached:
+        let list_rect = engine.virtual_states.get(&1).unwrap().last_rect;
+        let _ = engine.touch_down(list_rect.x + 12.0, list_rect.y + 12.0);
+        assert_eq!(engine.focused_virtual_id, Some(1));
+        assert!(engine.key_down("End"));
+        assert!(
+            engine.host.state.get_i64(1) >= 1,
+            "onEndReached should fire at End"
+        );
+
+        // Scroll nested grid separately by pointer coordinate without disturbing outer list:
+        let grid_rect = engine.virtual_states.get(&2).unwrap().last_rect;
+        assert!(engine.scroll_by_xy(grid_rect.x + 10.0, grid_rect.y + 10.0, 0.0, 120.0));
+        assert!(engine.virtual_states.get(&2).unwrap().scroll_offset > 0.0);
     }
 }

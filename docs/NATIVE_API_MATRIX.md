@@ -18,7 +18,7 @@
   - **Log Redaction**: `redact_sensitive_for_log` scrubs Bearer tokens, `Authorization`, JSON `token`/`secret`/`password`/`apiKey` fields, and session prefixes (`pn_tok_*`) from error strings.
 
 ## Generated Capability Matrix (`pingnative docs-matrix`)
-> Synced against `pingnative_runtime::{get_module_capabilities, is_method_implemented}` in `crates/pingnative-runtime/src/native.rs` (`pingnative docs-matrix`, `0.1.0-alpha.4`).
+> Synced against `pingnative_runtime::{get_module_capabilities, is_method_implemented}` in `crates/pingnative-runtime/src/native.rs` (`pingnative docs-matrix`, `0.1.0-alpha.5`). Note: Windows `notifications`, `biometrics.authenticate`, `bluetooth.scan`/`bluetoothLE.scan`, and Linux `camera.capture` remain `Pending` rather than overclaiming probes/fallbacks as full hardware capture.
 
 | Module (`native.<mod>`) | Web (`support`) | Android (`impl`) | iOS (`impl`) | Windows (`impl`) | macOS (`impl`) | Linux (`impl`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -30,17 +30,17 @@
 | **`native.secureStorage`** (Encrypted Key-Value Vault) | unavailable | Implemented | Implemented | Implemented | Implemented | Implemented |
 | **`native.clipboard`** (System Clipboard) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
 | **`native.dialog`** (Native Modal Dialogs) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
-| **`native.notifications`** (Local Desktop / Push Notifications) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.notifications`** (Local Desktop / Push Notifications) | limited | Implemented | Implemented | Pending | Implemented | Implemented |
 | **`native.filePicker`** (Native File Open / Save Picker) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
 | **`native.haptics`** (Haptic Feedback) | limited | Implemented | Implemented | Unavailable | Unavailable | Unavailable |
 | **`native.geolocation`** (GPS / Location Coordinates) | limited | Implemented | Implemented | Pending | Implemented | Pending |
-| **`native.biometrics`** (Biometric Auth (Fingerprint / Face)) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
-| **`native.camera`** (Camera Capture) | limited | Implemented | Implemented | Pending | Implemented | Implemented |
+| **`native.biometrics`** (Biometric Auth (Fingerprint / Face)) | limited | Implemented | Implemented | Pending | Implemented | Implemented |
+| **`native.camera`** (Camera Capture) | limited | Implemented | Implemented | Pending | Implemented | Pending |
 | **`native.videoRecorder`** (Video Capture Recorder) | limited | Implemented | Pending | Pending | Pending | Pending |
 | **`native.microphone`** (Audio / Microphone Recording) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
 | **`native.audioPlayer`** (Audio Playback (`play`, `pause`, `stop`, `seek`, `setVolume`)) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
-| **`native.bluetooth`** (Classic Bluetooth / Radio) | limited | Implemented | Pending | Implemented | Implemented | Implemented |
-| **`native.bluetoothLE`** (Bluetooth Low Energy (`isEnabled`, `scan`)) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.bluetooth`** (Classic Bluetooth / Radio) | limited | Implemented | Pending | Pending | Implemented | Implemented |
+| **`native.bluetoothLE`** (Bluetooth Low Energy (`isEnabled`, `scan`)) | limited | Implemented | Implemented | Pending | Implemented | Implemented |
 | **`native.contacts`** (OS Contacts Reader) | limited | Implemented | Implemented | Pending | Implemented | Pending |
 | **`native.share`** (Native Share Sheet / Intent) | limited | Implemented | Implemented | Pending | Implemented | Implemented |
 | **`native.backgroundTask`** (Background Task Lifecycle) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |

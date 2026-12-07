@@ -82,7 +82,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         "doctor" => scanner::run_doctor(),
         "info" => {
-            println!("PingNative CLI & Engine v0.1.0-alpha.4");
+            println!("PingNative CLI & Engine v0.1.0-alpha.5");
             println!(
                 "  Host OS / Arch : {} / {}",
                 env::consts::OS,
@@ -131,7 +131,21 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         "bench" => {
             let with_aot = std::env::args().any(|a| a == "--with-aot-build");
-            scanner::run_benchmark(&app_dir, json_flag, with_aot)
+            let sustained = std::env::args().any(|a| a == "--sustained");
+            let sustained_secs = std::env::args()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .find_map(|w| {
+                    (w[0] == "--sustained-secs")
+                        .then(|| w[1].parse::<u64>().ok())
+                        .flatten()
+                })
+                .unwrap_or(60);
+            if sustained {
+                scanner::run_sustained_benchmark(&app_dir, sustained_secs, json_flag)
+            } else {
+                scanner::run_benchmark(&app_dir, json_flag, with_aot)
+            }
         }
         "migrate" => {
             let apply = std::env::args().any(|a| a == "--apply");
@@ -3222,7 +3236,7 @@ fn generate_capability_matrix_markdown() -> String {
 
 fn print_help() {
     println!(
-        "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.4
+        "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.5
 Usage:
   pingnative info
   pingnative doctor

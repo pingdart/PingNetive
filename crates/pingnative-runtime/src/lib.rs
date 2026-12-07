@@ -262,6 +262,26 @@ impl StateStore {
         Self::default()
     }
 
+    pub fn snapshot_for_render(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            refs: self.refs.clone(),
+            effects: Vec::new(),
+            dirty: false,
+            batch_depth: 0,
+            pending_dirty: false,
+            batched_commits: 0,
+            event_text: self.event_text.clone(),
+            nav_history: self.nav_history.clone(),
+            nav_params: self.nav_params.clone(),
+            search_params: self.search_params.clone(),
+            pending_nav: None,
+            os: self.os.clone(),
+            stor: Stor::with_default_dir(),
+            native: NativeRuntime::default(),
+        }
+    }
+
     pub fn set_storage_dir(&mut self, dir: std::path::PathBuf) {
         self.native.files_root = Some(dir.join("files"));
         self.native.secure_root = Some(dir.join("secure"));
@@ -634,6 +654,93 @@ impl StateStore {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EventId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VirtualKind {
+    List,
+    Grid,
+    SectionList,
+}
+
+/// Lazy item factory invoked ONLY for visible rows/cells + overscan inside `PingEngine`.
+pub trait VirtualItemBuilder: Send + Sync {
+    fn render_item(&self, index: usize) -> RenderNode;
+
+    fn item_key(&self, index: usize) -> String {
+        index.to_string()
+    }
+
+    fn item_estimated_size(&self, _index: usize) -> Option<f32> {
+        None
+    }
+
+    fn section_header(&self, _section_idx: usize, title: &str) -> RenderNode {
+        RenderNode::element(
+            900_000,
+            "div",
+            "px-3 py-2 bg-slate-100 text-xs font-bold text-slate-700",
+        )
+        .with_text(title)
+    }
+
+    fn render_section_item(
+        &self,
+        _section_idx: usize,
+        _item_idx_in_section: usize,
+        flat_idx: usize,
+    ) -> RenderNode {
+        self.render_item(flat_idx)
+    }
+}
+
+#[derive(Clone)]
+pub struct VirtualSpec {
+    pub kind: VirtualKind,
+    pub total_count: usize,
+    pub estimated_item_size: f32,
+    pub overscan: usize,
+    pub horizontal: bool,
+    pub columns: usize,
+    pub gap: f32,
+    pub end_reached_threshold: f32,
+    pub on_end_reached: Option<EventId>,
+    pub scroll_id: u32,
+    pub builder_sig: u64,
+    pub sections: Vec<(String, usize, usize)>,
+    pub builder: std::sync::Arc<dyn VirtualItemBuilder>,
+}
+
+impl std::fmt::Debug for VirtualSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VirtualSpec")
+            .field("kind", &self.kind)
+            .field("total_count", &self.total_count)
+            .field("estimated_item_size", &self.estimated_item_size)
+            .field("overscan", &self.overscan)
+            .field("horizontal", &self.horizontal)
+            .field("columns", &self.columns)
+            .field("scroll_id", &self.scroll_id)
+            .field("builder_sig", &self.builder_sig)
+            .finish()
+    }
+}
+
+impl PartialEq for VirtualSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.total_count == other.total_count
+            && self.estimated_item_size.to_bits() == other.estimated_item_size.to_bits()
+            && self.overscan == other.overscan
+            && self.horizontal == other.horizontal
+            && self.columns == other.columns
+            && self.gap.to_bits() == other.gap.to_bits()
+            && self.end_reached_threshold.to_bits() == other.end_reached_threshold.to_bits()
+            && self.on_end_reached == other.on_end_reached
+            && self.scroll_id == other.scroll_id
+            && self.builder_sig == other.builder_sig
+            && self.sections == other.sections
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderNode {
     pub id: u32,
@@ -651,6 +758,7 @@ pub struct RenderNode {
     pub is_password: bool,
     pub placeholder: Option<String>,
     pub system_bar: Option<SystemBarStyle>,
+    pub virtual_spec: Option<VirtualSpec>,
     pub children: Vec<RenderNode>,
 }
 
@@ -672,6 +780,7 @@ impl RenderNode {
             is_password: false,
             placeholder: None,
             system_bar: None,
+            virtual_spec: None,
             children: Vec::new(),
         }
     }
@@ -733,6 +842,11 @@ impl RenderNode {
 
     pub fn with_system_bar(mut self, bar: SystemBarStyle) -> Self {
         self.system_bar = Some(bar);
+        self
+    }
+
+    pub fn with_virtual(mut self, spec: VirtualSpec) -> Self {
+        self.virtual_spec = Some(spec);
         self
     }
 

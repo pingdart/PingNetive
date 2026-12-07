@@ -78,6 +78,8 @@ extern void pingnative_engine_set_native_telemetry(
 extern bool pingnative_engine_has_focused_input(const EngineHandle *handle);
 extern bool pingnative_engine_text_input(EngineHandle *handle, const char *text);
 extern bool pingnative_engine_key_down(EngineHandle *handle, const char *key);
+extern char *pingnative_engine_accessibility_json(const EngineHandle *handle);
+extern void pingnative_free_string(char *ptr);
 extern void pingnative_engine_destroy(EngineHandle *handle);
 
 JNIEXPORT jlong JNICALL
@@ -364,6 +366,15 @@ Java_dev_pingnative_PingNativeBridge_nativeKeyDown(JNIEnv *env, jclass clazz, jl
     bool changed = cstr ? pingnative_engine_key_down((EngineHandle *)(intptr_t)handle, cstr) : false;
     if (cstr) (*env)->ReleaseStringUTFChars(env, key, cstr);
     return changed ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_pingnative_PingNativeBridge_nativeAccessibilityJson(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)clazz;
+    char *json = pingnative_engine_accessibility_json((const EngineHandle *)(intptr_t)handle);
+    jstring out = json ? (*env)->NewStringUTF(env, json) : (*env)->NewStringUTF(env, "[]");
+    if (json) pingnative_free_string(json);
+    return out;
 }
 
 JNIEXPORT void JNICALL

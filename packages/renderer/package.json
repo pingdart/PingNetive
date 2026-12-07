@@ -1,6 +1,6 @@
 {
   "name": "@pingnative/renderer",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "license": "MIT",
   "description": "Display-command renderer interfaces for Skia, Metal, Win32, Cairo, and Web",
   "type": "module",

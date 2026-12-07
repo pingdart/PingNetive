@@ -355,6 +355,7 @@ pub trait ErasedEngine {
     fn key_down(&mut self, key: &str) -> bool;
     fn has_focused_input(&self) -> bool;
     fn snapshot(&self) -> CFrameBuffer;
+    fn accessibility_json(&self) -> String;
     fn system_bar(&mut self) -> CSystemBarStyle;
     fn set_device_info(
         &mut self,
@@ -411,6 +412,12 @@ impl<A: NativeApp> ErasedEngine for PingEngine<A> {
 
     fn snapshot(&self) -> CFrameBuffer {
         CFrameBuffer::from_commands(self.commands())
+    }
+
+    fn accessibility_json(&self) -> String {
+        self.layout()
+            .map(|l| crate::accessibility_nodes_json(l, self.focused_input_id, self.scroll_y))
+            .unwrap_or_else(|| "[]".into())
     }
 
     fn system_bar(&mut self) -> CSystemBarStyle {
@@ -945,6 +952,35 @@ pub unsafe extern "C" fn pingnative_engine_key_down(
         .unwrap_or(false);
     }
     false
+}
+
+/// Returns newly allocated JSON string describing current semantic accessibility nodes;
+/// caller must free with `pingnative_free_string`.
+///
+/// # Safety
+/// `handle` must be a valid `EngineHandle` pointer (or null).
+#[no_mangle]
+pub unsafe extern "C" fn pingnative_engine_accessibility_json(
+    handle: *const EngineHandle,
+) -> *mut c_char {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let json = h.engine.accessibility_json();
+    CString::new(json)
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Frees a C string allocated by PingNative C ABI (e.g. `pingnative_engine_accessibility_json`).
+///
+/// # Safety
+/// `ptr` must be null or previously returned by `pingnative_engine_accessibility_json`.
+#[no_mangle]
+pub unsafe extern "C" fn pingnative_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(unsafe { CString::from_raw(ptr) });
+    }
 }
 
 /// Destroys and frees an `EngineHandle` created by `EngineHandle::new`.

@@ -38,6 +38,7 @@ export interface NativeModuleBase {
 export interface PingNativeBridgeHandler {
     isAvailable?: (module: string) => Promise<boolean> | boolean;
     invoke?: <T = unknown>(module: string, method: string, args?: Record<string, unknown>) => Promise<T> | T;
+    cancel?: (requestId: string, module: string, method: string) => Promise<void> | void;
 }
 declare global {
     var __PINGNATIVE_NATIVE__: PingNativeBridgeHandler | undefined;

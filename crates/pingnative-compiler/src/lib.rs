@@ -1102,4 +1102,93 @@ export default function SemanticStress() {
             assert_eq!(host.state.get_text(1), "cleaned");
         }
     }
+
+    #[test]
+    fn compiles_virtual_list_grid_and_section_list_lazily_without_preinstantiation() {
+        let tsx = r#"
+import { useState } from "react";
+import { VirtualList, VirtualGrid, SectionList } from "@pingnative/core";
+
+export default function DirectoryPage() {
+  const [rows, setRows] = useState([
+    { id: "c1", name: "Alice", email: "alice@ping.dev" },
+    { id: "c2", name: "Bob", email: "bob@ping.dev" },
+    { id: "c3", name: "Cara", email: "cara@ping.dev" },
+  ]);
+  const [sections, setSections] = useState([
+    { title: "A", data: [{ id: "s1", name: "Alpha" }] },
+    { title: "B", data: [{ id: "s2", name: "Beta" }] },
+  ]);
+
+  const loadMore = () => {
+    setRows((prev) => [...prev, { id: "c4", name: "Dan", email: "dan@ping.dev" }]);
+  };
+
+  return (
+    <div className="p-4 flex flex-col gap-3">
+      <VirtualList
+        data={rows}
+        estimatedItemHeight={64}
+        overscan={5}
+        keyExtractor={(item) => item.id}
+        onEndReached={loadMore}
+        renderItem={(item) => (
+          <div className="p-4 border-b">
+            <h3>{item.name}</h3>
+            <p>{item.email}</p>
+          </div>
+        )}
+      />
+      <VirtualGrid
+        data={rows}
+        columns={2}
+        estimatedItemHeight={80}
+        gap={10}
+        keyExtractor={(item) => item.id}
+        renderItem={(item) => <div className="p-2">{item.name}</div>}
+      />
+      <SectionList
+        sections={sections}
+        estimatedItemHeight={48}
+        keyExtractor={(item) => item.id}
+        renderSectionHeader={(sec) => <div className="bg-slate-100">{sec.title}</div>}
+        renderItem={(item) => <div>{item.name}</div>}
+      />
+    </div>
+  );
+}
+"#;
+        let ir = compile_tsx_for_target(tsx, pingnative_runtime::CompileTarget::MacOS)
+            .expect("VirtualList/VirtualGrid/SectionList TSX compiles");
+        let rust = emit_rust_module(&ir);
+        assert!(rust.contains("impl pingnative_runtime::VirtualItemBuilder for"));
+        assert!(rust.contains("pingnative_runtime::VirtualSpec"));
+        assert!(rust.contains("VirtualKind::List"));
+        assert!(rust.contains("VirtualKind::Grid"));
+        assert!(rust.contains("VirtualKind::SectionList"));
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let tree = host.tree();
+        // Native RenderNode must have 0 pre-instantiated child nodes; items live lazily inside VirtualSpec:
+        let vlist = &tree.children[0];
+        assert!(
+            vlist.children.is_empty(),
+            "VirtualList must not pre-instantiate children"
+        );
+        let spec = vlist.virtual_spec.as_ref().expect("VirtualSpec present");
+        assert_eq!(spec.total_count, 3);
+        assert_eq!(spec.estimated_item_size, 64.0);
+        assert_eq!(spec.overscan, 5);
+        assert_eq!(spec.builder.item_key(1), "c2");
+        let rendered_row = spec.builder.render_item(1);
+        assert_eq!(rendered_row.children[0].text.as_deref(), Some("Bob"));
+
+        let vsec = tree.children[2]
+            .virtual_spec
+            .as_ref()
+            .expect("SectionList spec");
+        assert_eq!(vsec.sections.len(), 2);
+        let hdr = vsec.builder.section_header(1, "B");
+        assert_eq!(hdr.text.as_deref(), Some("B"));
+    }
 }

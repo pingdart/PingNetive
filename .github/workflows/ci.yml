@@ -38,6 +38,7 @@ jobs:
           cargo run -p pingnative-cli -- check --app examples/my-app
           cargo run -p pingnative-cli -- migrate --app examples/my-app --dry-run
           cargo run -p pingnative-cli -- bench --app examples/my-app --json > linux-bench.json
+          cargo run -p pingnative-cli -- bench --app examples/my-app --sustained --sustained-secs 1 --json > linux-sustained-bench.json
 
       - name: Build standalone Linux binary + DEB + RPM + AppDir and run X11 + Wayland smoke test
         run: |
@@ -62,6 +63,7 @@ jobs:
           path: |
             examples/my-app/.pingnative/linux/
             linux-bench.json
+            linux-sustained-bench.json
 
       - name: Setup pnpm & Node.js
         uses: pnpm/action-setup@v4
@@ -105,6 +107,7 @@ jobs:
         run: |
           cargo run -p pingnative-cli -- build macos --app examples/my-app --release --arch universal --dmg
           PINGNATIVE_SMOKE_TEST=1 PINGNATIVE_SMOKE_EXIT_MS=800 PINGNATIVE_PERF_LOG=1 PINGNATIVE_PERF_FPS=1 ./examples/my-app/.pingnative/macos/PingNative.app/Contents/MacOS/PingNative
+          cargo run -p pingnative-cli -- bench --app examples/my-app --sustained --sustained-secs 1 --json > macos-sustained-bench.json
 
       - name: Build iOS Simulator & Device and run PingNativeTests XCTests
         run: |

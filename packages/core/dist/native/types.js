@@ -12,6 +12,7 @@ export class NativeApiError extends Error {
         this.platform = platform;
     }
 }
+let bridgeReqSeq = 1;
 export function getNativeBridge() {
     return typeof globalThis !== "undefined" ? globalThis.__PINGNATIVE_NATIVE__ : undefined;
 }
@@ -27,10 +28,12 @@ export async function callBridgeOrFallback(module, method, args, webFallback) {
     if (signal?.aborted) {
         throw new NativeApiError("CANCELLED", module, `Operation native.${module}.${method} aborted.`);
     }
+    const reqId = `pn_req_${bridgeReqSeq++}`;
+    const forwardedArgs = args && typeof args === "object" ? { ...args, _requestId: reqId } : { _requestId: reqId };
     const execPromise = (async () => {
         const bridge = getNativeBridge();
         if (bridge?.invoke) {
-            return await bridge.invoke(module, method, args);
+            return await bridge.invoke(module, method, forwardedArgs);
         }
         return await webFallback();
     })();
@@ -40,12 +43,27 @@ export async function callBridgeOrFallback(module, method, args, webFallback) {
     return await new Promise((resolve, reject) => {
         let settled = false;
         let timer;
+        const cancelNative = () => {
+            const bridge = getNativeBridge();
+            try {
+                if (bridge?.cancel) {
+                    void Promise.resolve(bridge.cancel(reqId, module, method)).catch(() => { });
+                }
+                else if (bridge?.invoke && method !== "cancel") {
+                    void Promise.resolve(bridge.invoke(module, "cancel", { requestId: reqId })).catch(() => { });
+                }
+            }
+            catch {
+                // Ignore bridge cleanup error after cancellation
+            }
+        };
         const onAbort = () => {
             if (settled)
                 return;
             settled = true;
             if (timer)
                 clearTimeout(timer);
+            cancelNative();
             reject(new NativeApiError("CANCELLED", module, `Operation native.${module}.${method} aborted.`));
         };
         signal?.addEventListener("abort", onAbort, { once: true });
@@ -55,6 +73,7 @@ export async function callBridgeOrFallback(module, method, args, webFallback) {
                     return;
                 settled = true;
                 signal?.removeEventListener("abort", onAbort);
+                cancelNative();
                 reject(new NativeApiError("TIMEOUT", module, `Operation native.${module}.${method} timed out after ${timeoutMs}ms.`));
             }, timeoutMs);
         }

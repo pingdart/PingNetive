@@ -1006,6 +1006,148 @@ fn emit_node_builder(
         );
     }
 
+    if let Some(virt) = &node.virtual_list {
+        let builder_struct = format!("__VirtualBuilder_{}", node.id);
+        let data_expr_rs = emit_expr_value(&virt.data_expr, ir);
+        let item_ident = sanitize_local_ident(&virt.item_var);
+        let idx_ident = virt
+            .index_var
+            .as_deref()
+            .map(sanitize_local_ident)
+            .unwrap_or_else(|| "__v_idx_sv".into());
+        let key_expr_rs = virt
+            .key_extractor
+            .as_ref()
+            .map(|ke| format!("({}).to_string()", emit_expr_display(ke, ir)))
+            .unwrap_or_else(|| "__v_idx.to_string()".into());
+        let on_end_rs = virt
+            .on_end_reached
+            .map(|ev| format!("Some(EventId({ev}))"))
+            .unwrap_or_else(|| "None".into());
+        let kind_rs = format!("pingnative_runtime::VirtualKind::{:?}", virt.kind);
+        let mut item_render_buf = String::new();
+        emit_node_builder(
+            &mut item_render_buf,
+            &virt.render_item,
+            4,
+            ir,
+            nav_routes,
+            Some("__v_idx"),
+        );
+        let section_render_rs = if let Some(hdr) = &virt.render_section_header {
+            let sec_ident = virt
+                .section_var
+                .as_deref()
+                .map(sanitize_local_ident)
+                .unwrap_or_else(|| "section".into());
+            let mut hdr_buf = String::new();
+            emit_node_builder(&mut hdr_buf, hdr, 4, ir, nav_routes, None);
+            format!(
+                "fn section_header(&self, _section_idx: usize, _title: &str) -> RenderNode {{\n                let state = &self.state;\n                let {sec_ident} = self.sections.get(_section_idx).cloned().unwrap_or(StateValue::Null);\n{hdr_buf}            }}"
+            )
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "{pad}    .with_virtual({{");
+        let _ = writeln!(out, "{pad}        use std::hash::{{Hash, Hasher}};");
+        let _ = writeln!(out, "{pad}        let __raw_data = {data_expr_rs};");
+        let _ = writeln!(
+            out,
+            "{pad}        let mut __items: Vec<StateValue> = Vec::new();"
+        );
+        let _ = writeln!(
+            out,
+            "{pad}        let mut __sec_meta: Vec<(String, usize, usize)> = Vec::new();"
+        );
+        let _ = writeln!(
+            out,
+            "{pad}        let mut __sec_objs: Vec<StateValue> = Vec::new();"
+        );
+        if virt.kind == pingnative_runtime::VirtualKind::SectionList {
+            let _ = writeln!(out, "{pad}        for __sec in __raw_data.items() {{");
+            let _ = writeln!(out, "{pad}            let __start = __items.len();");
+            let _ = writeln!(
+                out,
+                "{pad}            let __sec_items = __sec.get_prop(\"data\");"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}            let __title = __sec.get_prop(\"title\").display();"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}            let __cnt = __sec_items.items().len();"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}            __items.extend_from_slice(__sec_items.items());"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}            __sec_meta.push((__title, __start, __cnt));"
+            );
+            let _ = writeln!(out, "{pad}            __sec_objs.push(__sec.clone());");
+            let _ = writeln!(out, "{pad}        }}");
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad}        __items.extend_from_slice(__raw_data.items());"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "{pad}        let mut __bh = std::collections::hash_map::DefaultHasher::new();"
+        );
+        let _ = writeln!(out, "{pad}        __items.len().hash(&mut __bh);");
+        let _ = writeln!(out, "{pad}        for __sample in __items.iter().take(4).chain(__items.iter().rev().take(4)) {{ __sample.display().hash(&mut __bh); }}");
+        let _ = writeln!(out, "{pad}        let __total_count = __items.len();");
+        let _ = writeln!(out, "{pad}        struct {builder_struct} {{ items: Vec<StateValue>, sections: Vec<StateValue>, state: pingnative_runtime::StateStore }}");
+        let _ = writeln!(
+            out,
+            "{pad}        impl pingnative_runtime::VirtualItemBuilder for {builder_struct} {{"
+        );
+        let _ = writeln!(
+            out,
+            "{pad}            fn render_item(&self, __v_idx: usize) -> RenderNode {{"
+        );
+        let _ = writeln!(out, "{pad}                let state = &self.state;");
+        let _ = writeln!(out, "{pad}                let {item_ident} = self.items.get(__v_idx).cloned().unwrap_or(StateValue::Null);");
+        let _ = writeln!(
+            out,
+            "{pad}                let {idx_ident} = StateValue::Int(__v_idx as i64);"
+        );
+        let _ = write!(out, "{item_render_buf}");
+        let _ = writeln!(out, "{pad}            }}");
+        let _ = writeln!(
+            out,
+            "{pad}            fn item_key(&self, __v_idx: usize) -> String {{"
+        );
+        let _ = writeln!(out, "{pad}                let state = &self.state;");
+        let _ = writeln!(out, "{pad}                let {item_ident} = self.items.get(__v_idx).cloned().unwrap_or(StateValue::Null);");
+        let _ = writeln!(
+            out,
+            "{pad}                let {idx_ident} = StateValue::Int(__v_idx as i64);"
+        );
+        let _ = writeln!(out, "{pad}                {key_expr_rs}");
+        let _ = writeln!(out, "{pad}            }}");
+        if !section_render_rs.is_empty() {
+            let _ = writeln!(out, "{pad}            {section_render_rs}");
+        }
+        let _ = writeln!(out, "{pad}        }}");
+        let _ = writeln!(
+            out,
+            "{pad}        pingnative_runtime::VirtualSpec {{ kind: {kind_rs}, total_count: __total_count, estimated_item_size: {:?}, overscan: {}, horizontal: {}, columns: {}, gap: {:?}, end_reached_threshold: {:?}, on_end_reached: {on_end_rs}, scroll_id: {}, builder_sig: __bh.finish(), sections: __sec_meta, builder: std::sync::Arc::new({builder_struct} {{ items: __items, sections: __sec_objs, state: state.snapshot_for_render() }}) }}",
+            virt.estimated_item_size,
+            virt.overscan,
+            virt.horizontal,
+            virt.columns,
+            virt.gap,
+            virt.end_reached_threshold,
+            node.id,
+        );
+        let _ = writeln!(out, "{pad}    }})");
+    }
+
     if !node.children.is_empty() {
         let has_runtime_dynamic = node
             .children

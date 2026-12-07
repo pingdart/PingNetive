@@ -2,6 +2,19 @@
 
 All notable changes to **PingNative** are documented in this file.
 
+## [`0.1.0-alpha.5`] — Virtualized Rendering, Sustained 60s Benchmarks & Six-Platform Accessibility
+
+### Lazy Virtualized Rendering & Layout Optimization (`packages/core`, `crates/pingnative-compiler`, `crates/pingnative-runtime`, `crates/pingnative-renderer`, `crates/pingnative-css`)
+- **Cache Thrashing & Clone Elimination (`layout.rs`, `lib.rs`, `pingnative-css`)**: Replaced clear-all thrashing at `TEXT_MEASURE_CACHE` (`4096`) / `WRAP_TEXT_CACHE` (`2048`) capacity with zero-alloc lookup + FIFO ring eviction, removed recursive `LayoutNode::clone()` inside `collect_commands` paired with leaf viewport culling, and added bounded thread-local `STYLE_PARSE_CACHE` (`512` cap).
+- **Universal `VirtualList`, `VirtualGrid` & `SectionList`**: Added semantic Web virtual components + pure `computeVirtualWindow` in `@pingnative/core` (`8/8` tests), lazy IR lowering without pre-instantiation in `pingnative-compiler` (`20/20` tests), and `O(1)`/`O(#deltas)` variable-height materialization, overscan, coordinate-targeted nested scrolling, `onEndReached`, and keyboard navigation in `pingnative-renderer` (`14/14` tests).
+- **Scaling & 60s Sustained Telemetry (`crates/pingnative-cli`, `macos_host.m`)**: `VirtualList` `500`/`5,000`/`50,000`/`100,000` items measure `0.418`/`0.373`/`0.387`/`0.367 ms` warm mean (`~353×` speedup on `5,000` items vs `131.518 ms` flat) and `VirtualGrid` `50,000` measures `1.799 ms`; live `60s` Cocoa presentation ran **`59.70 FPS`** (`3,582` frames, `avg_draw_ms=0.62`, `p95=2.40 ms`, `max_rss_kib=108000`); `pingnative bench --sustained --sustained-secs 60` verified `60s` each across 6 workloads (`0–5` dropped frames).
+
+### Native SDK Honesty, Cancellation, Lock Regression & Six-Platform Accessibility
+- **Request Cancellation & Probe vs Capture Audit (`packages/core`, `crates/pingnative-runtime`, `docs/NATIVE_API_MATRIX.md`)**: Propagated `_requestId` cancellation to native bridges on `AbortSignal`/`TIMEOUT`, handled `method == "cancel"` inside `NativeRuntime::call_module`, made `win32::notify` fail closed (`UNSUPPORTED`) rather than calling modal `alert()`, and marked probe-only / partial capabilities honestly (`Pending`: Windows `notifications`, `biometrics.authenticate`, `bluetooth.scan`/`bluetoothLE.scan`, Linux `camera.capture`).
+- **iOS Re-Entrancy Test & Cross-Target Accessibility**: Verified **`7/7` iOS Simulator XCTests (`0` skipped, `2.408s`)** incl. `testMediaLockReentrancyRegression`, wired unified `AccessibilityNode` / `pingnative_engine_accessibility_json` across macOS `NSAccessibilityChildren`, iOS `UIAccessibilityElement`, Android `AccessibilityNodeProvider` (`PingNativeSurfaceView.kt` / `pingnative_jni.c`), Win32 `UiaNode`, Linux `collect_atspi_tree` (`list`/`table`/`list-item`/`heading`), and `.github/workflows/ci.yml` `--sustained --sustained-secs 1` check.
+
+---
+
 ## [`0.1.0-alpha.4`] — Universal Hardware SDK Parity, FPS Telemetry & Atomic Migration
 
 ### Native Hardware SDK & Lock Safety (`packages/android`, `packages/ios`, `crates/pingnative-runtime`, `crates/pingnative-renderer`, `packages/core`)

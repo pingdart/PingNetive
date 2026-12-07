@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 typedef void (*PnResizeCb)(void *ctx, float width, float height, float scale);
 typedef bool (*PnClickCb)(void *ctx, float x, float y);
@@ -528,11 +529,29 @@ void pn_macos_cg_draw_polyline(
 @property (nonatomic, assign) CFAbsoluteTime startSec;
 @property (nonatomic, assign) BOOL loggedFirstFrame;
 @property (nonatomic, assign) int fpsFramesRemaining;
+@property (nonatomic, assign) double fpsTargetEndSec;
 @property (nonatomic, assign) CFAbsoluteTime fpsStartSec;
+@property (nonatomic, assign) CFAbsoluteTime fpsLastFrameSec;
 @property (nonatomic, assign) double fpsAccumDrawMs;
+@property (nonatomic, assign) int fpsPresentedCount;
+@property (nonatomic, assign) int fpsDroppedCount;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *fpsDrawSamples;
+@property (nonatomic, strong) NSArray<NSDictionary *> *accessibilityItems;
 @property (nonatomic, strong) NSTimer *reloadTimer;
 @property (nonatomic, strong) NSTimer *smokeTimer;
+@property (nonatomic, strong) NSTimer *fpsTickTimer;
 @end
+
+void pn_macos_set_accessibility_json(void *ns_view_ptr, const char *json_utf8) {
+    PingNativeMacView *view = (__bridge PingNativeMacView *)ns_view_ptr;
+    if (!view || !json_utf8) return;
+    NSData *data = [NSData dataWithBytes:json_utf8 length:strlen(json_utf8)];
+    if (!data) return;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if ([parsed isKindOfClass:[NSArray class]]) {
+        view.accessibilityItems = (NSArray<NSDictionary *> *)parsed;
+    }
+}
 
 static NSImage *pn_resolve_image(PingNativeMacView *view, NSString *src) {
     if (!src.length) return nil;
@@ -733,23 +752,75 @@ void pn_macos_cg_draw_image(
             fprintf(stderr, "[pingnative-perf] ttff_ms=%.2f first_draw_ms=%.2f\n", ttffMs, drawMs);
         }
         const char *fpsEnv = getenv("PINGNATIVE_PERF_FPS");
+        const char *sustainedEnv = getenv("PINGNATIVE_SUSTAINED_SECS");
+        int sustainedSecs = sustainedEnv ? atoi(sustainedEnv) : 0;
         if (fpsEnv && strcmp(fpsEnv, "1") == 0) {
-            self.fpsFramesRemaining = 20;
             self.fpsStartSec = drawStart;
+            self.fpsLastFrameSec = drawEnd;
             self.fpsAccumDrawMs = drawMs;
+            self.fpsPresentedCount = 1;
+            self.fpsDroppedCount = 0;
+            self.fpsDrawSamples = [NSMutableArray arrayWithObject:@(drawMs)];
+            if (sustainedSecs > 0) {
+                self.fpsTargetEndSec = drawStart + (double)sustainedSecs;
+                self.fpsFramesRemaining = -1; // time-bounded sustained run
+                __weak PingNativeMacView *weakSelf = self;
+                self.fpsTickTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0) repeats:YES block:^(NSTimer *timer) {
+                    (void)timer;
+                    PingNativeMacView *s = weakSelf;
+                    if (s) [s setNeedsDisplay:YES];
+                }];
+            } else {
+                self.fpsFramesRemaining = 20;
+            }
         }
-    } else if (self.fpsFramesRemaining > 0) {
+    } else if (self.fpsFramesRemaining != 0) {
+        double intervalMs = (drawEnd - self.fpsLastFrameSec) * 1000.0;
+        self.fpsLastFrameSec = drawEnd;
         self.fpsAccumDrawMs += drawMs;
-        self.fpsFramesRemaining -= 1;
-        if (self.fpsFramesRemaining == 0) {
+        self.fpsPresentedCount += 1;
+        [self.fpsDrawSamples addObject:@(drawMs)];
+        if (drawMs > 16.67 || (self.fpsFramesRemaining < 0 && intervalMs > 25.0)) {
+            self.fpsDroppedCount += 1;
+        }
+        BOOL done = NO;
+        if (self.fpsFramesRemaining > 0) {
+            self.fpsFramesRemaining -= 1;
+            done = (self.fpsFramesRemaining == 0);
+        } else if (self.fpsFramesRemaining < 0 && drawEnd >= self.fpsTargetEndSec) {
+            self.fpsFramesRemaining = 0;
+            done = YES;
+        }
+        if (done) {
+            [self.fpsTickTimer invalidate];
+            self.fpsTickTimer = nil;
             double elapsedMs = (drawEnd - self.fpsStartSec) * 1000.0;
-            double fps = elapsedMs > 0.01 ? (20.0 * 1000.0 / elapsedMs) : 0.0;
+            double count = (double)self.fpsPresentedCount;
+            double fps = elapsedMs > 0.01 ? (count * 1000.0 / elapsedMs) : 0.0;
+            NSArray<NSNumber *> *sorted = [self.fpsDrawSamples sortedArrayUsingSelector:@selector(compare:)];
+            NSUInteger sc = sorted.count;
+            double p50 = sc > 0 ? sorted[(sc - 1) * 50 / 100].doubleValue : drawMs;
+            double p95 = sc > 0 ? sorted[(sc - 1) * 95 / 100].doubleValue : drawMs;
+            double p99 = sc > 0 ? sorted[(sc - 1) * 99 / 100].doubleValue : drawMs;
+            struct rusage ru;
+            memset(&ru, 0, sizeof(ru));
+            getrusage(RUSAGE_SELF, &ru);
+            double cpuMs = ((double)ru.ru_utime.tv_sec + (double)ru.ru_stime.tv_sec) * 1000.0 +
+                           ((double)ru.ru_utime.tv_usec + (double)ru.ru_stime.tv_usec) / 1000.0;
+            long rssKib = (long)(ru.ru_maxrss / 1024L);
             fprintf(
                 stderr,
-                "[pingnative-perf] presented_frames=20 elapsed_ms=%.2f actual_fps=%.2f avg_draw_ms=%.2f\n",
+                "[pingnative-perf] presented_frames=%d elapsed_ms=%.2f actual_fps=%.2f avg_draw_ms=%.2f p50_draw_ms=%.2f p95_draw_ms=%.2f p99_draw_ms=%.2f dropped_frames=%d cpu_ms=%.2f max_rss_kib=%ld\n",
+                self.fpsPresentedCount,
                 elapsedMs,
                 fps,
-                self.fpsAccumDrawMs / 21.0
+                self.fpsAccumDrawMs / fmax(1.0, count),
+                p50,
+                p95,
+                p99,
+                self.fpsDroppedCount,
+                cpuMs,
+                rssKib
             );
             if (self.window) {
                 [self.window close];
@@ -892,7 +963,7 @@ void pn_macos_cg_draw_image(
 }
 
 - (BOOL)isAccessibilityElement {
-    return YES;
+    return NO;
 }
 
 - (NSAccessibilityRole)accessibilityRole {
@@ -901,6 +972,42 @@ void pn_macos_cg_draw_image(
 
 - (nullable NSString *)accessibilityLabel {
     return self.window.title ?: @"PingNative";
+}
+
+- (nullable NSArray *)accessibilityChildren {
+    if (!self.accessibilityItems.count) return @[];
+    NSMutableArray *children = [NSMutableArray arrayWithCapacity:self.accessibilityItems.count];
+    for (NSDictionary *item in self.accessibilityItems) {
+        NSString *name = [item[@"name"] isKindOfClass:[NSString class]] ? item[@"name"] : @"";
+        if (!name.length) continue;
+        NSString *roleName = [item[@"role"] isKindOfClass:[NSString class]] ? item[@"role"] : @"Text";
+        NSAccessibilityRole role = NSAccessibilityStaticTextRole;
+        if ([roleName isEqualToString:@"Button"] || [roleName isEqualToString:@"Hyperlink"]) {
+            role = NSAccessibilityButtonRole;
+        } else if ([roleName isEqualToString:@"Edit"]) {
+            role = NSAccessibilityTextFieldRole;
+        } else if ([roleName isEqualToString:@"List"]) {
+            role = NSAccessibilityListRole;
+        } else if ([roleName isEqualToString:@"DataGrid"]) {
+            role = NSAccessibilityGridRole;
+        } else if ([roleName isEqualToString:@"ListItem"]) {
+            role = NSAccessibilityRowRole;
+        }
+        NSRect local = NSMakeRect(
+            [item[@"x"] doubleValue],
+            [item[@"y"] doubleValue],
+            fmax(1.0, [item[@"w"] doubleValue]),
+            fmax(1.0, [item[@"h"] doubleValue])
+        );
+        NSRect winRect = [self convertRect:local toView:nil];
+        NSRect screenRect = self.window ? [self.window convertRectToScreen:winRect] : winRect;
+        NSAccessibilityElement *elem = [NSAccessibilityElement accessibilityElementWithRole:role
+                                                                                       frame:screenRect
+                                                                                       label:name
+                                                                                      parent:self];
+        [children addObject:elem];
+    }
+    return children;
 }
 
 @end

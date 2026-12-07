@@ -78,6 +78,7 @@ extern "C" {
     );
     fn pn_macos_cg_push_clip(cg_ctx: *mut c_void, x: f32, y: f32, w: f32, h: f32);
     fn pn_macos_cg_pop_clip(cg_ctx: *mut c_void);
+    fn pn_macos_set_accessibility_json(ns_view: *mut c_void, json: *const c_char);
     fn pn_macos_cg_draw_image(
         ns_view: *mut c_void,
         cg_ctx: *mut c_void,
@@ -418,6 +419,15 @@ impl<A: NativeApp> MacPreviewBridge for PingEngine<A> {
             unsafe { pn_macos_cg_pop_clip(cg_ctx) };
             clip_depth -= 1;
         }
+        if !ns_view.is_null() {
+            if let Some(layout) = self.layout() {
+                let json =
+                    crate::accessibility_nodes_json(layout, self.focused_input_id, self.scroll_y);
+                if let Ok(cstr) = CString::new(json) {
+                    unsafe { pn_macos_set_accessibility_json(ns_view, cstr.as_ptr()) };
+                }
+            }
+        }
     }
 }
 
@@ -605,5 +615,12 @@ mod tests {
             c,
             crate::DrawCommand::DrawText { text, .. } if text == "Mac: 1"
         )));
+        let a11y_json = crate::accessibility_nodes_json(
+            engine.layout().expect("layout"),
+            engine.focused_input_id,
+            engine.scroll_y,
+        );
+        assert!(a11y_json.contains("\"role\":\"Button\""));
+        assert!(a11y_json.contains("\"name\":\"Tap\""));
     }
 }

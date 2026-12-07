@@ -30,18 +30,19 @@ pub struct AtSpiAccessibilityNode {
 /// Extracts AT-SPI accessible node metadata from a laid-out UI tree for Linux screen readers.
 pub fn collect_atspi_tree(layout: &LayoutNode) -> Vec<AtSpiAccessibilityNode> {
     fn walk(node: &LayoutNode, out: &mut Vec<AtSpiAccessibilityNode>) {
-        let role = if node.input_slot.is_some() {
-            "text"
-        } else if node.on_click.is_some() || node.on_click_nav.is_some() || node.tag == "button" {
-            "push-button"
-        } else if node.tag == "h1" || node.tag == "h2" {
-            "heading"
-        } else if node.image_src.is_some() {
-            "image"
-        } else if node.text.is_some() {
-            "label"
-        } else {
-            "panel"
+        let role = match node.a11y_role.as_deref() {
+            Some("list") => "list",
+            Some("grid") => "table",
+            Some("listitem") => "list-item",
+            Some("sectionheader") | Some("heading") => "heading",
+            _ if node.input_slot.is_some() => "text",
+            _ if node.on_click.is_some() || node.on_click_nav.is_some() || node.tag == "button" => {
+                "push-button"
+            }
+            _ if node.tag == "h1" || node.tag == "h2" => "heading",
+            _ if node.image_src.is_some() => "image",
+            _ if node.text.is_some() => "label",
+            _ => "panel",
         };
         let label = node
             .text
@@ -49,7 +50,16 @@ pub fn collect_atspi_tree(layout: &LayoutNode) -> Vec<AtSpiAccessibilityNode> {
             .filter(|s| !s.trim().is_empty())
             .or(node.placeholder.as_deref().filter(|s| !s.trim().is_empty()))
             .or(node.image_src.as_deref().filter(|s| !s.trim().is_empty()))
-            .unwrap_or("")
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if let (Some(pos), Some(sz)) = (node.a11y_pos_in_set, node.a11y_set_size) {
+                    format!("{} ({} of {})", node.tag, pos, sz)
+                } else if let Some(sz) = node.a11y_set_size {
+                    format!("{} ({} items)", node.tag, sz)
+                } else {
+                    String::new()
+                }
+            })
             .trim()
             .to_string();
         if !label.is_empty() || role != "panel" {

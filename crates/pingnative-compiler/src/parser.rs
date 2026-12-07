@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use pingnative_css::parse_color;
 use pingnative_runtime::{
     eval_compile_time_bool, eval_compile_time_string, is_compile_time_unavailable, CompileTarget,
-    IconStyle, StateValue, SystemBarStyle,
+    IconStyle, StateValue, SystemBarStyle, VirtualKind,
 };
 
 use crate::ir::{
     offset_expr_slots, ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, EffectIr, EventHandlerIr,
-    ExprIr, HandlerActionIr, JsxNodeIr, JsxRepeatIr, ObjectEntryIr, RefHookIr, RouterPropKind,
-    StateHookIr, StringMethodKind, TextSegmentIr,
+    ExprIr, HandlerActionIr, JsxNodeIr, JsxRepeatIr, JsxVirtualIr, ObjectEntryIr, RefHookIr,
+    RouterPropKind, StateHookIr, StringMethodKind, TextSegmentIr,
 };
 use crate::lexer::{tokenize, CompileError, Token, TokenKind};
 
@@ -1123,6 +1123,7 @@ impl<'a> Parser<'a> {
                         condition: None,
                         repeat: None,
                         system_bar: None,
+                        virtual_list: None,
                         text_segments: Vec::new(),
                         children: Vec::new(),
                     });
@@ -1199,6 +1200,7 @@ impl<'a> Parser<'a> {
                     condition: None,
                     repeat: None,
                     system_bar: None,
+                    virtual_list: None,
                     text_segments: Vec::new(),
                     children: Vec::new(),
                 });
@@ -1241,6 +1243,34 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let virt_kind = match raw_tag.as_str() {
+            "VirtualList" => Some(VirtualKind::List),
+            "VirtualGrid" => Some(VirtualKind::Grid),
+            "SectionList" => Some(VirtualKind::SectionList),
+            _ => None,
+        };
+        let mut virt_data: Option<ExprIr> = None;
+        let mut virt_item_var = String::from("item");
+        let mut virt_index_var: Option<String> = None;
+        let mut virt_render_item: Option<JsxNodeIr> = None;
+        let mut virt_key_extractor: Option<ExprIr> = None;
+        let mut virt_est_size = 64.0f32;
+        let mut virt_overscan = 5usize;
+        let mut virt_horizontal = false;
+        let mut virt_columns = if virt_kind == Some(VirtualKind::Grid) {
+            2usize
+        } else {
+            1usize
+        };
+        let mut virt_gap = if virt_kind == Some(VirtualKind::Grid) {
+            8.0f32
+        } else {
+            0.0f32
+        };
+        let mut virt_end_threshold = 0.2f32;
+        let mut virt_on_end_reached: Option<u32> = None;
+        let mut virt_section_var: Option<String> = None;
+        let mut virt_section_header: Option<JsxNodeIr> = None;
 
         while self.peek().kind != TokenKind::RAngle
             && !(self.peek().kind == TokenKind::Slash && self.peek_n(1).kind == TokenKind::RAngle)
@@ -1472,6 +1502,178 @@ impl<'a> Parser<'a> {
                             }
                             self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
                             continue;
+                        } else if virt_kind.is_some()
+                            && matches!(
+                                attr_name.as_str(),
+                                "data"
+                                    | "sections"
+                                    | "estimatedItemHeight"
+                                    | "itemHeight"
+                                    | "estimatedItemSize"
+                                    | "overscan"
+                                    | "columns"
+                                    | "numColumns"
+                                    | "gap"
+                                    | "horizontal"
+                                    | "onEndReachedThreshold"
+                                    | "onEndReached"
+                                    | "keyExtractor"
+                                    | "renderItem"
+                                    | "renderSectionHeader"
+                            )
+                        {
+                            match attr_name.as_str() {
+                                "data" | "sections" => {
+                                    if let Ok(e) = self.parse_expr() {
+                                        virt_data = Some(e);
+                                    }
+                                }
+                                "estimatedItemHeight" | "itemHeight" | "estimatedItemSize" => {
+                                    if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                                        let f = v.as_f64() as f32;
+                                        if f > 4.0 {
+                                            virt_est_size = f;
+                                        }
+                                    }
+                                }
+                                "overscan" => {
+                                    if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                                        virt_overscan = v.as_i64().max(0) as usize;
+                                    }
+                                }
+                                "columns" | "numColumns" => {
+                                    if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                                        virt_columns = (v.as_i64().max(1)) as usize;
+                                    }
+                                }
+                                "gap" => {
+                                    if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                                        virt_gap = (v.as_f64() as f32).max(0.0);
+                                    }
+                                }
+                                "horizontal" => {
+                                    if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                                        virt_horizontal = v.as_bool();
+                                    }
+                                }
+                                "onEndReachedThreshold" => {
+                                    if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                                        virt_end_threshold = (v.as_f64() as f32).clamp(0.0, 0.95);
+                                    }
+                                }
+                                "onEndReached" => {
+                                    virt_on_end_reached = Some(self.parse_event_handler_attr()?);
+                                }
+                                "keyExtractor" => {
+                                    if let Ok((params, _)) = self.parse_lambda_params() {
+                                        if self.peek().kind == TokenKind::Arrow {
+                                            self.bump();
+                                            let iv = params
+                                                .first()
+                                                .cloned()
+                                                .unwrap_or_else(|| "item".into());
+                                            let idxv = params.get(1).cloned();
+                                            let had_iv = self.local_vars.contains(&iv);
+                                            self.local_vars.insert(iv.clone());
+                                            let had_idx = idxv
+                                                .as_ref()
+                                                .map(|x| self.local_vars.contains(x))
+                                                .unwrap_or(false);
+                                            if let Some(x) = &idxv {
+                                                self.local_vars.insert(x.clone());
+                                            }
+                                            if let Ok(expr) = self.parse_expr() {
+                                                virt_key_extractor = Some(expr);
+                                            }
+                                            if !had_iv {
+                                                self.local_vars.remove(&iv);
+                                            }
+                                            if let Some(x) = &idxv {
+                                                if !had_idx {
+                                                    self.local_vars.remove(x);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                "renderItem" | "renderSectionHeader" => {
+                                    if let Ok((params, _)) = self.parse_lambda_params() {
+                                        if self.peek().kind == TokenKind::Arrow {
+                                            self.bump();
+                                            let p0 = params
+                                                .first()
+                                                .cloned()
+                                                .unwrap_or_else(|| "item".into());
+                                            let p1 = params.get(1).cloned();
+                                            let had_p0 = self.local_vars.contains(&p0);
+                                            self.local_vars.insert(p0.clone());
+                                            let had_p1 = p1
+                                                .as_ref()
+                                                .map(|x| self.local_vars.contains(x))
+                                                .unwrap_or(false);
+                                            if let Some(x) = &p1 {
+                                                self.local_vars.insert(x.clone());
+                                            }
+                                            let parsed = if self.peek().kind == TokenKind::LBrace {
+                                                self.bump();
+                                                let mut found = None;
+                                                while self.peek().kind != TokenKind::RBrace
+                                                    && self.peek().kind != TokenKind::Eof
+                                                {
+                                                    if self.eat_ident("return") {
+                                                        let hp =
+                                                            self.peek().kind == TokenKind::LParen;
+                                                        if hp {
+                                                            self.bump();
+                                                        }
+                                                        found = Some(self.parse_jsx_element()?);
+                                                        if hp {
+                                                            self.expect_kind(&TokenKind::RParen)?;
+                                                        }
+                                                        if self.peek().kind == TokenKind::Semicolon
+                                                        {
+                                                            self.bump();
+                                                        }
+                                                    } else {
+                                                        self.skip_statement();
+                                                    }
+                                                }
+                                                let _ = self.expect_kind(&TokenKind::RBrace);
+                                                found
+                                            } else {
+                                                let hp = self.peek().kind == TokenKind::LParen;
+                                                if hp {
+                                                    self.bump();
+                                                }
+                                                let node = self.parse_jsx_element()?;
+                                                if hp {
+                                                    self.expect_kind(&TokenKind::RParen)?;
+                                                }
+                                                Some(node)
+                                            };
+                                            if !had_p0 {
+                                                self.local_vars.remove(&p0);
+                                            }
+                                            if let Some(x) = &p1 {
+                                                if !had_p1 {
+                                                    self.local_vars.remove(x);
+                                                }
+                                            }
+                                            if attr_name == "renderItem" {
+                                                virt_item_var = p0;
+                                                virt_index_var = p1;
+                                                virt_render_item = parsed;
+                                            } else {
+                                                virt_section_var = Some(p0);
+                                                virt_section_header = parsed;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                            continue;
                         } else {
                             self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
                             continue;
@@ -1480,6 +1682,8 @@ impl<'a> Parser<'a> {
                     }
                     _ => return Err(self.err("Expected string or `{...}` JSX attribute value")),
                 }
+            } else if virt_kind.is_some() && attr_name == "horizontal" {
+                virt_horizontal = true;
             } else if let Some(bar) = sys_bar.as_mut() {
                 match attr_name.as_str() {
                     "top" => bar.top_enabled = Some(true),
@@ -1512,6 +1716,25 @@ impl<'a> Parser<'a> {
                     text_segments.push(TextSegmentIr::Expr(expr));
                 }
             }
+            let virtual_list = virt_kind.and_then(|kind| {
+                Some(JsxVirtualIr {
+                    kind,
+                    data_expr: virt_data.clone()?,
+                    item_var: virt_item_var.clone(),
+                    index_var: virt_index_var.clone(),
+                    render_item: Box::new(virt_render_item.clone()?),
+                    key_extractor: virt_key_extractor.clone(),
+                    estimated_item_size: virt_est_size,
+                    overscan: virt_overscan,
+                    horizontal: virt_horizontal,
+                    columns: virt_columns,
+                    gap: virt_gap,
+                    end_reached_threshold: virt_end_threshold,
+                    on_end_reached: virt_on_end_reached,
+                    section_var: virt_section_var.clone(),
+                    render_section_header: virt_section_header.clone().map(Box::new),
+                })
+            });
             return Ok(JsxNodeIr {
                 id: node_id,
                 key_expr,
@@ -1535,6 +1758,7 @@ impl<'a> Parser<'a> {
                 condition: None,
                 repeat: None,
                 system_bar: sys_bar,
+                virtual_list,
                 text_segments,
                 children: Vec::new(),
             });
@@ -1737,6 +1961,26 @@ impl<'a> Parser<'a> {
             TextSegmentIr::Expr(_) => true,
         });
 
+        let virtual_list = virt_kind.and_then(|kind| {
+            Some(JsxVirtualIr {
+                kind,
+                data_expr: virt_data?,
+                item_var: virt_item_var,
+                index_var: virt_index_var,
+                render_item: Box::new(virt_render_item?),
+                key_extractor: virt_key_extractor,
+                estimated_item_size: virt_est_size,
+                overscan: virt_overscan,
+                horizontal: virt_horizontal,
+                columns: virt_columns,
+                gap: virt_gap,
+                end_reached_threshold: virt_end_threshold,
+                on_end_reached: virt_on_end_reached,
+                section_var: virt_section_var,
+                render_section_header: virt_section_header.map(Box::new),
+            })
+        });
+
         Ok(JsxNodeIr {
             id: node_id,
             key_expr,
@@ -1756,6 +2000,7 @@ impl<'a> Parser<'a> {
             condition: None,
             repeat: None,
             system_bar: sys_bar,
+            virtual_list,
             text_segments,
             children,
         })
@@ -1940,6 +2185,7 @@ impl<'a> Parser<'a> {
                     index_var,
                 }),
                 system_bar: None,
+                virtual_list: None,
                 text_segments: Vec::new(),
                 children: inner_children,
             });

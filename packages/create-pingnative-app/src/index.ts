@@ -200,14 +200,14 @@ fs.writeFileSync(
         typecheck: "tsc --noEmit",
       },
       dependencies: {
-        "@pingnative/core": "0.1.0-alpha.4",
-        "@pingnative/next": "0.1.0-alpha.4",
+        "@pingnative/core": "0.1.0-alpha.5",
+        "@pingnative/next": "0.1.0-alpha.5",
         next: "^16.5.0",
         react: "^19.0.0",
         "react-dom": "^19.0.0",
       },
       devDependencies: {
-        "@pingnative/cli": "0.1.0-alpha.4",
+        "@pingnative/cli": "0.1.0-alpha.5",
         "@tailwindcss/postcss": "^4.0.0",
         "@types/node": "^22.10.0",
         "@types/react": "^19.0.0",

@@ -1,5 +1,10 @@
 //! PingCSS: Tailwind CSS utility parser for native PingEngine layout and styling.
 
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Color {
     pub r: u8,
@@ -615,15 +620,88 @@ fn breakpoint_min_width(variant: &str) -> Option<u16> {
     }
 }
 
+const STYLE_CACHE_CAP: usize = 512;
+
+struct StyleCacheEntry {
+    tag: String,
+    classes: String,
+    style: Style,
+}
+
+struct BoundedStyleCache {
+    buckets: HashMap<u64, Vec<StyleCacheEntry>>,
+    order: VecDeque<u64>,
+    len: usize,
+}
+
+impl BoundedStyleCache {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::with_capacity(64),
+            order: VecDeque::with_capacity(64),
+            len: 0,
+        }
+    }
+
+    fn get(&self, hash: u64, tag: &str, classes: &str) -> Option<Style> {
+        let bucket = self.buckets.get(&hash)?;
+        bucket
+            .iter()
+            .find(|e| e.tag == tag && e.classes == classes)
+            .map(|e| e.style.clone())
+    }
+
+    fn insert(&mut self, hash: u64, tag: &str, classes: &str, style: Style) {
+        if self.len >= STYLE_CACHE_CAP {
+            if let Some(old_h) = self.order.pop_front() {
+                if let Some(bucket) = self.buckets.get_mut(&old_h) {
+                    if !bucket.is_empty() {
+                        bucket.remove(0);
+                        self.len = self.len.saturating_sub(1);
+                    }
+                    if bucket.is_empty() {
+                        self.buckets.remove(&old_h);
+                    }
+                }
+            }
+        }
+        self.buckets.entry(hash).or_default().push(StyleCacheEntry {
+            tag: tag.to_string(),
+            classes: classes.to_string(),
+            style,
+        });
+        self.order.push_back(hash);
+        self.len += 1;
+    }
+}
+
+thread_local! {
+    static STYLE_PARSE_CACHE: RefCell<BoundedStyleCache> = RefCell::new(BoundedStyleCache::new());
+}
+
+fn hash_tag_classes(tag: &str, classes: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    tag.hash(&mut h);
+    classes.hash(&mut h);
+    h.finish()
+}
+
 pub fn parse_class_list(class_list: &str) -> Style {
-    let mut style = Style::default();
-    style.apply_classes(class_list);
-    style
+    parse_tag_with_classes("", class_list)
 }
 
 pub fn parse_tag_with_classes(tag: &str, class_list: &str) -> Style {
-    let mut style = Style::for_tag(tag);
+    let h = hash_tag_classes(tag, class_list);
+    if let Some(hit) = STYLE_PARSE_CACHE.with(|c| c.borrow().get(h, tag, class_list)) {
+        return hit;
+    }
+    let mut style = if tag.is_empty() {
+        Style::default()
+    } else {
+        Style::for_tag(tag)
+    };
     style.apply_classes(class_list);
+    STYLE_PARSE_CACHE.with(|c| c.borrow_mut().insert(h, tag, class_list, style.clone()));
     style
 }
 

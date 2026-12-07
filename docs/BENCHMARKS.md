@@ -1,53 +1,75 @@
 # PingNative Benchmarks (`docs/BENCHMARKS.md`)
 
-All `0.1.0-alpha.4` timings below were measured directly on this Apple Silicon (`arm64`) macOS host against `examples/my-app` (5 routes, `31,765 bytes` TSX source, `158,237 bytes` generated Rust IR) using the release CLI benchmark harness (`./target/release/pingnative bench --app examples/my-app --with-aot-build --json`), clean `env -i` launches with `PINGNATIVE_PERF_LOG=1` / `PINGNATIVE_PERF_FPS=1` AppKit CoreGraphics instrumentation, and expanded synthetic stress suites inside `pingnative bench`.
+All `0.1.0-alpha.5` timings below were measured directly on this Apple Silicon (`arm64`) macOS host against `examples/my-app` (5 routes, `31,765 B` TSX source, `158,237 B` generated Rust IR) using the release CLI harness (`./target/release/pingnative bench --app examples/my-app --with-aot-build --json`), the sustained multi-workload runner (`./target/release/pingnative bench --app examples/my-app --sustained --sustained-secs 60 --json`), clean `env -i` AppKit launches (`PINGNATIVE_PERF_LOG=1` / `PINGNATIVE_PERF_FPS=1`), and synthetic scaling suites inside `pingnative bench`.
 
 ## 1. Reproducing Locally
 
 ```bash
 cargo run --release -p pingnative-cli -- bench --app examples/my-app --with-aot-build
+cargo run --release -p pingnative-cli -- bench --app examples/my-app --sustained --sustained-secs 60
 cargo run --release -p pingnative-cli -- build macos --app examples/my-app --release --arch universal --dmg
 env -i HOME="$HOME" PATH=/usr/bin:/bin PINGNATIVE_SMOKE_TEST=1 PINGNATIVE_SMOKE_EXIT_MS=800 \
   PINGNATIVE_PERF_LOG=1 PINGNATIVE_PERF_FPS=1 \
   ./examples/my-app/.pingnative/macos/PingNative.app/Contents/MacOS/PingNative
 ```
 
-## 2. Compilation, Initialization, Layout & Stress Benchmarks (`0.1.0-alpha.4`, Release)
+## 2. Compilation, Initialization, Layout & Virtualized Scaling (`0.1.0-alpha.5`, Release)
 
-> TSX-to-IR lowering, Rust codegen, complete `cargo build --release` compilation, identical-workload uncached layout (`identicalUncachedUs`), cached `compute_layout`, incremental `state->frame` (`warmFrameUs`), real window first-frame presentation (`ttff_ms`), and presented CoreGraphics FPS (`PINGNATIVE_PERF_FPS=1`) are reported separately so no metric is conflated.
+> TSX-to-IR lowering, Rust codegen, complete `cargo build --release` compilation, identical-workload uncached layout (`identicalUncachedUs`), cached `compute_layout`, incremental `state->frame` (`warmFrameUs`), flat non-virtualized vs lazy virtualized lists (`VirtualList` / `VirtualGrid`), real window `ttff_ms`, and presented CoreGraphics FPS are reported separately so no metric is conflated.
 
-| Phase / Metric | `0.1.0-alpha.4` Measured | Reference / Baseline | Measurement Scope |
+| Phase / Metric | `0.1.0-alpha.5` Measured | Reference / Baseline | Measurement Scope |
 | :--- | :---: | :---: | :--- |
-| **Route Scan + TSX-to-IR Lowering** | **8.661 ms** | `8.240 ms` (`alpha.3`) | All 5 TSX routes (`31,765 B` source) parsed & lowered for `MacOS` |
-| **Rust AOT Code Generation** | **0.786 ms** | `0.663 ms` (`alpha.3`) | Emits `158,237 B` of Rust `NativeApp` & router code |
-| **Complete Native AOT Build** (`cargo build --release`) | **8,194.591 ms** (`8.19 s`) | `6,743.133 ms` (`alpha.3`) | Full incremental release compilation & linking of `PingNative` |
-| **Shell Initialization** (`DesktopShellApp`) | **11.031 ms** | `7.617 ms` (`alpha.3`) | Multi-route AOT IR + PingCSS style resolution |
-| **First Frame Layout** (`PingEngine::new`) | **85.990 ms** (`46` cmds) | `36.070 ms` (`alpha.3`) | Cold CoreText font resolution + initial flexbox layout + draw list |
-| **Warm State/Resize -> Frame (`100x`)** | **0.430 ms** mean / **0.374 ms** P95 | `31.68 ms` (`alpha.1` relayout) | Min `94.0 us`, P50 `339.3 us`, P99 `404.3 us` |
-| **Warm `compute_layout` (`100x`)** | **0.224 ms** mean / **0.232 ms** P95 | **0.554 ms** (`identicalUncachedUs`) | Min `208.7 us`, P50 `223.9 us`, P99 `266.5 us` (**2.47×** cache speedup on identical tree) |
-| **Synthetic 500-Row List** (`first` / `warm`) | **9.540 ms** / **3.839 ms** mean (`3.987 ms` P95) | `9.688 ms` / `3.966 ms` (`alpha.3`) | 500-row flex list (`20x` dynamic tick mutations via `PingEngine`) |
-| **Synthetic 5,000-Row Flat List** (`first` / `warm`) | **185.527 ms** / **174.187 ms** mean (`181.866 ms` P95) | — | Non-virtualized flat flex tree; exceeds 60 Hz budget and confirms list virtualization as a next priority |
-| **Synthetic 12×16 Grid (192 Cards)** (`first` / `warm`) | **5.448 ms** / **1.657 ms** mean (`1.942 ms` P95) | `3.974 ms` / `1.506 ms` (`alpha.3`) | 192 nested wrapped cards (`20x` dynamic mutations) |
-| **Synthetic 200-Node Animated Tick (`60x`)** | **0.615 ms** mean / **0.686 ms** P95 | `0.567 ms` (`alpha.3`) | Consecutive counter frame ticks inside `PingEngine` |
-| **Synthetic Text Input + Viewport Scroll** | **0.225 ms** mean / **0.423 ms** P95 | — | Rapid text edits & scroll offset mutations inside `PingEngine` |
-| **Synthetic 120-Image/SVG Heavy Tree** (`first` / `warm`) | **1.948 ms** / **0.832 ms** mean | — | 120 vector image/SVG draw command frames |
-| **1,000-Cycle Session RSS Growth** (`session1000RssDeltaKiB`) | **`-864 KiB`** (`<= 0` net growth) | — | Process RSS delta over 1,000 consecutive `PingEngine` state+frame ticks |
+| **Route Scan + TSX-to-IR Lowering** | **23.601 ms** | `8.661 ms` (`alpha.4`) | All 5 TSX routes (`31,765 B` source) parsed & lowered for `MacOS` |
+| **Rust AOT Code Generation** | **1.132 ms** | `0.786 ms` (`alpha.4`) | Emits `158,237 B` of Rust `NativeApp` & router code |
+| **Complete Native AOT Build** (`cargo build --release`) | **8,288.511 ms** (`8.29 s`) | `8,194.591 ms` (`alpha.4`) | Full incremental release compilation & linking of `PingNative` |
+| **Shell Initialization** (`DesktopShellApp`) | **10.540 ms** | `11.031 ms` (`alpha.4`) | Multi-route AOT IR + PingCSS style resolution |
+| **First Frame Layout** (`PingEngine::new`) | **60.457 ms** (`46` cmds) | `85.990 ms` (`alpha.4`) | Cold CoreText font resolution + initial flexbox layout + draw list |
+| **Warm State/Resize -> Frame (`100x`)** | **0.441 ms** mean / **0.369 ms** P95 | `0.430 ms` (`alpha.4`), `31.68 ms` (`alpha.1`) | Min `91.7 us`, P50 `304.1 us`, P99 `481.5 us` |
+| **Warm `compute_layout` (`100x`)** | **0.242 ms** mean / **0.261 ms** P95 | **0.656 ms** (`identicalUncachedUs`) | Min `214.4 us`, P50 `242.3 us`, P99 `330.7 us` (**2.71×** cache speedup on identical tree) |
+| **Flat Non-Virtualized 500-Row List** | **10.381 ms** / **3.712 ms** warm (`4.207 ms` P95) | `9.540 ms` / `3.839 ms` (`alpha.4`) | Full 500-row flex tree without virtualization |
+| **Flat Non-Virtualized 5,000-Row List** | **169.317 ms** / **131.518 ms** warm (`169.447 ms` P95) | `185.527 ms` / `174.187 ms` (`alpha.4`) | Bounded FIFO caches + clone removal cut `alpha.4` warm latency; remains superlinear without virtualization |
+| **`VirtualList` (`500` items)** (`first` / `warm`) | **0.464 ms** / **0.418 ms** mean (`0.491 ms` P95) | — | Lazy viewport materialization + overscan window |
+| **`VirtualList` (`5,000` items)** (`first` / `warm`) | **0.255 ms** / **0.373 ms** mean (`0.398 ms` P95) | `131.518 ms` flat | **`~353×` faster** than non-virtualized `5,000`-row flat list |
+| **`VirtualList` (`50,000` items)** (`first` / `warm`) | **0.201 ms** / **0.387 ms** mean (`0.440 ms` P95) | — | Constant `O(1)`/`O(#deltas)` viewport window |
+| **`VirtualList` (`100,000` items)** (`first` / `warm`) | **0.305 ms** / **0.367 ms** mean (`0.394 ms` P95) | — | Sub-0.4 ms warm frame processing even at `100,000` items |
+| **`VirtualGrid` (`50,000` tiles)** (`first` / `warm`) | **0.949 ms** / **1.799 ms** mean (`1.940 ms` P95) | — | Multi-column virtualized grid viewport window |
+| **Synthetic 12×16 Grid (192 Cards)** (`first` / `warm`) | **4.575 ms** / **1.523 ms** mean (`1.607 ms` P95) | `5.448 ms` / `1.657 ms` (`alpha.4`) | 192 nested wrapped cards (`20x` dynamic mutations) |
+| **Synthetic 200-Node Animated Tick (`60x`)** | **0.543 ms** mean / **0.588 ms** P95 | `0.615 ms` (`alpha.4`) | Consecutive counter frame ticks inside `PingEngine` |
+| **Synthetic Text Input + Viewport Scroll** | **0.169 ms** mean / **0.371 ms** P95 | `0.225 ms` (`alpha.4`) | Rapid text edits & scroll offset mutations inside `PingEngine` |
+| **Synthetic 120-Image/SVG Heavy Tree** (`first` / `warm`) | **2.211 ms** / **0.780 ms** mean | `1.948 ms` / `0.832 ms` (`alpha.4`) | 120 vector image/SVG draw command frames |
+| **1,000-Cycle Session RSS Growth** (`session1000RssDeltaKiB`) | **`+96 KiB`** | `-864 KiB` (`alpha.4`) | Process RSS delta over 1,000 consecutive `PingEngine` state+frame ticks |
 
-### AppKit Startup & Real Displayed CoreGraphics FPS (`0.1.0-alpha.4`, `env -i`)
-Measured on clean `env -i` launches of universal `PingNative.app` (`PINGNATIVE_PERF_LOG=1` & `PINGNATIVE_PERF_FPS=1`):
-- **Cold Launch #1 (First post-build run)**: **`531.24 ms` `ttff_ms`**, **`48.00 ms` `first_draw_ms`** (macOS dyld/AMFI/WindowServer initialization).
-- **Warm Launches (5 runs: #2–#5 + FPS run)**: `ttff_ms` = `[162.10, 186.61, 169.83, 150.18, 143.01] ms` (**mean `162.35 ms`**); `first_draw_ms` = `[13.44, 13.83, 13.30, 13.71, 12.74] ms` (**mean `13.40 ms`**).
-- **Actual Presented CoreGraphics Repaints (`PINGNATIVE_PERF_FPS=1`)**: **`presented_frames=20`**, **`elapsed_ms=363.38 ms`**, **`actual_fps=55.04 FPS`**, **`avg_draw_ms=0.96 ms`** across 20 consecutive AppKit `drawRect:` presentations on the live Cocoa window.
+## 3. Sustained 60-Second Benchmarks (`0.1.0-alpha.5`)
 
-## 3. Standalone Artifact & Bundle Sizes (`0.1.0-alpha.4`)
+### Live Cocoa / CoreGraphics Window (`60s` Presentation Run, `PINGNATIVE_PERF_FPS=1`)
+Measured on the Phase 10 `PingNative.app` cocoa host with `PINGNATIVE_SUSTAINED_SECS=60`:
+- **First Presentation**: `ttff_ms=664.00 ms`, `first_draw_ms=50.22 ms`
+- **Sustained `60.004 s` Window**: **`3,582` presented frames**, **`actual_fps=59.70 FPS`**, `avg_draw_ms=0.62 ms`, `p50_draw_ms=0.36 ms`, `p95_draw_ms=2.40 ms`, `p99_draw_ms=2.63 ms`, `dropped_frames=8`, `cpu_ms=3408.31 ms`, `max_rss_kib=108000 KiB` (`~105.5 MiB`).
+- **Clean `800ms` `env -i` Smoke Runs (`0.1.0-alpha.5`)**:
+  - Cold post-build #1: `ttff_ms=862.46 ms`, `first_draw_ms=53.63 ms`, `p50_draw_ms=0.50 ms`, `p95_draw_ms=0.55 ms`, `0` dropped frames (`max_rss_kib=107488`).
+  - Warm #2: `ttff_ms=611.28 ms`, `first_draw_ms=52.08 ms`, `p50_draw_ms=0.48 ms`, `p95_draw_ms=0.69 ms`, `0` dropped frames (`max_rss_kib=107792`).
+
+### Six-Workload `pingnative bench --sustained --sustained-secs 60` (`60s` per Workload)
+| Workload (`60s` each) | Frames | Elapsed (ms) | Mean Pace (FPS) | Mean Compute | P50 Compute | P95 Compute | P99 Compute | Dropped Frames | CPU Time (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`large_list_scroll`** | `3,068` | `60,011.16` | `51.12` | **`111.7 us`** | `96.4 us` | `150.8 us` | `297.6 us` | **`0`** | `347.18` |
+| **`complex_dashboard`** | `3,083` | `60,003.05` | `51.38` | **`224.1 us`** | `199.3 us` | `295.5 us` | `575.6 us` | **`1`** | `675.07` |
+| **`text_editing`** | `3,119` | `60,017.33` | `51.97` | **`1,996.4 us`** | `1,433.3 us` | `4,975.5 us` | `7,335.4 us` | **`5`** | `5,997.53` |
+| **`animation`** | `3,095` | `60,012.60` | `51.57` | **`946.1 us`** | `723.2 us` | `1,893.7 us` | `3,401.2 us` | **`3`** | `2,620.10` |
+| **`image_heavy`** | `3,054` | `60,016.99` | `50.89` | **`244.8 us`** | `156.8 us` | `412.6 us` | `889.6 us` | **`3`** | `608.43` |
+| **`navigation_transitions`** | `3,073` | `60,013.57` | `51.21` | **`343.6 us`** | `375.1 us` | `569.5 us` | `749.1 us` | **`1`** | `1,046.12` |
+
+*(Note: CLI sustained pacing uses fixed-interval sleep between ticks, reporting engine compute + dropped frame count; live Cocoa display presentation runs on `CVDisplayLink`/`NSTimer` at `59.70 FPS`.)*
+
+## 4. Standalone Artifact & Bundle Sizes (`0.1.0-alpha.5`)
 
 | Platform / Artifact | Size / Timing | Status & Source |
 | :--- | :---: | :--- |
-| **macOS Universal Executable** (`arm64` + `x86_64`) | **3.13 MiB** (`3,280,256 B`) | Built & verified in `0.1.0-alpha.4` (`PingNative.app/Contents/MacOS/PingNative`) |
-| **macOS Universal `.app` Bundle** (`PingNative.app/`) | **3.89 MiB** (`4,082,567 B`) | Includes `Info.plist` (TCC privacy keys), `AppIcon.icns`, fonts, `public/` assets |
-| **macOS Universal DMG** (`PingNative.dmg`) | **2.13 MiB** (`2,228,414 B`) | Built & verified via `hdiutil` in `0.1.0-alpha.4` |
-| **External `.tgz` App (`/tmp/pn_alpha4_ext/app`, `arm64`)** | **0.95 MiB** (`993,936 B`) | Built cleanly outside repo via packed `0.1.0-alpha.4` tarballs (`PINGNATIVE_IGNORE_REPO_CARGO_DIR=1`) |
-| **iOS Simulator XCTest Suite** (`PingNativeIosTests`, `6/6`) | **1.801 s** | Re-verified in `0.1.0-alpha.4` on `iPhone Duo`, `iOS 27.1` (includes live HTTPS POST + real PCM WAV `AVAudioPlayer` lifecycle test) |
-| **Windows Native EXE** (excluding external assets) | **1.52 MiB** | Reported from preceding Windows host build (`4068f3a`); `windows-latest` CI verifies Phase 9 updates |
-| **Android Release APK / AAB** (`arm64-v8a`, `x86_64`, `armeabi-v7a`) | **4.92 MiB** / **4.84 MiB** | Reported from preceding Android emulator-verified build (`36ce7e5`); `ubuntu-latest` CI compiles Phase 9 Kotlin hardware modules |
-| **Linux Native Binary / `.deb` / `.rpm`** | **CI verification pending** | Configured on `ubuntu-latest` CI (`xvfb-run` + headless `weston`); Linux ELF execution unavailable on this macOS host |
+| **macOS Universal Executable** (`arm64` + `x86_64`) | **3.36 MiB** (`3,519,760 B`) | Built & verified in `0.1.0-alpha.5` (`PingNative.app/Contents/MacOS/PingNative`) |
+| **macOS Universal `.app` Bundle** (`PingNative.app/`) | **4.12 MiB** (`4,322,071 B`) | Includes `Info.plist` (TCC privacy keys), `AppIcon.icns`, fonts, `public/` assets |
+| **macOS Universal DMG** (`PingNative.dmg`) | **2.24 MiB** (`2,344,144 B`) | Built & verified via `hdiutil` in `0.1.0-alpha.5` |
+| **External `.tgz` App (`/tmp/pn_alpha5_ext/app`, `arm64`)** | **1.05 MiB** (`1,100,672 B`) | Built cleanly outside repo via packed `0.1.0-alpha.5` tarballs (`PINGNATIVE_IGNORE_REPO_CARGO_DIR=1`, includes `<VirtualList>` `/virtual` route) |
+| **iOS Simulator XCTest Suite** (`PingNativeIosTests`, `7/7`) | **2.408 s** | Verified in `0.1.0-alpha.5` on `iPhone Duo`, `iOS 27.1` (`0` failures, `0` skipped; includes live HTTPS POST, WAV `AVAudioPlayer` lifecycle, `testMediaLockReentrancyRegression` & `UIAccessibilityElement`) |
+| **Windows Native EXE** (excluding external assets) | **1.52 MiB** | Reported from preceding Windows host build (`4068f3a`); `windows-latest` CI verifies Phase 9/10 updates |
+| **Android Release APK / AAB** (`arm64-v8a`, `x86_64`, `armeabi-v7a`) | **4.92 MiB** / **4.84 MiB** | Reported from preceding Android emulator-verified build (`36ce7e5`); `ubuntu-latest` CI compiles Phase 10 Android host & instrumentation tests |
+| **Linux Native Binary / `.deb` / `.rpm`** | **CI verification pending** | Configured on `ubuntu-latest` CI (`xvfb-run` + headless `weston` + `--sustained --sustained-secs 1`); Linux ELF execution unavailable on this macOS host |

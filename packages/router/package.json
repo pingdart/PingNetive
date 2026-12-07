@@ -1,6 +1,6 @@
 {
   "name": "@pingnative/router",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "license": "MIT",
   "description": "Next.js app/ directory scanner for Web and Native route manifests",
   "type": "module",

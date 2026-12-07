@@ -225,6 +225,10 @@ class PingNativeInstrumentedTest {
             assertTrue("biometryType must be valid", bioType.get() in listOf("fingerprint", "none"))
             assertTrue("Missing audio must yield INVALID_ARGUMENT", audioErr.get()?.startsWith("INVALID_ARGUMENT:") == true)
             assertTrue("backgroundTask register/finish must succeed", bgOk.get())
+            val a11yProvider = view.accessibilityNodeProvider
+            assertNotNull("Android AccessibilityNodeProvider must be active", a11yProvider)
+            val rootA11y = a11yProvider?.createAccessibilityNodeInfo(-1)
+            assertTrue("Root accessibility node must expose children", (rootA11y?.childCount ?: 0) > 0)
         }
     }
 }

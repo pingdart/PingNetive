@@ -309,7 +309,7 @@ export default defineConfig({
 
 if (command === "info") {
   runNativeOrFallback(["info"], () => {
-    console.log("PingNative CLI v0.1.0-alpha.4 (Node SDK)");
+    console.log("PingNative CLI v0.1.0-alpha.5 (Node SDK)");
     console.log(`  Platform : ${process.platform} (${process.arch})`);
     console.log(`  Node.js  : ${process.version}`);
   });
@@ -463,7 +463,7 @@ if (command === "build") {
   }
 }
 
-console.log(`PingNative CLI v0.1.0-alpha.4
+console.log(`PingNative CLI v0.1.0-alpha.5
 Usage:
   pingnative init
   pingnative info

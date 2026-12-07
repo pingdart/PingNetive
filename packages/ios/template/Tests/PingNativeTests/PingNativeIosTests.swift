@@ -239,4 +239,27 @@ final class PingNativeIosTests: XCTestCase {
         }
         waitForExpectations(timeout: 3.0)
     }
+
+    func testMediaLockReentrancyRegression() {
+        let view = PingNativeView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        view.layoutSubviews()
+        // Repeatedly dispatch microphone.stop & audioPlayer.pause/stop from synchronous callbacks
+        // to prove mediaLock is always released prior to invoking onResult (no deadlock).
+        for round in 0..<5 {
+            let exp = expectation(description: "Re-entrant media dispatch round \(round)")
+            PingNativeNative.dispatch(from: view, module: "microphone", method: "stop", arg: "") { ok, _, err in
+                XCTAssertFalse(ok)
+                XCTAssertTrue((err ?? "").hasPrefix("INVALID_ARGUMENT:"))
+                PingNativeNative.dispatch(from: view, module: "audioPlayer", method: "pause", arg: "") { pOk, _, _ in
+                    XCTAssertTrue(pOk)
+                    PingNativeNative.dispatch(from: view, module: "audioPlayer", method: "stop", arg: "") { sOk, _, _ in
+                        XCTAssertTrue(sOk)
+                        exp.fulfill()
+                    }
+                }
+            }
+            waitForExpectations(timeout: 2.0)
+        }
+        XCTAssertTrue(((view.accessibilityElements?.count ?? 0) > 0), "Expected live UIAccessibility elements from PingNativeView")
+    }
 }

@@ -3,6 +3,17 @@ import type { ReactNode } from "react";
 export { os, type PingOS } from "./os.js";
 export { stor, storage, type PingStorage, type StorPrimitive } from "./stor.js";
 export {
+  computeVirtualWindow,
+  VirtualList,
+  VirtualGrid,
+  SectionList,
+  type VirtualListProps,
+  type VirtualGridProps,
+  type SectionListProps,
+  type VirtualSection,
+  type VirtualWindowSlice,
+} from "./virtual.js";
+export {
   native,
   NativeApiError,
   type NativeCapabilities,

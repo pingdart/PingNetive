@@ -832,10 +832,19 @@ pub fn run_benchmark(
     let mean_identical_uncached_us: f64 =
         identical_uncached_us.iter().sum::<f64>() / (identical_uncached_us.len() as f64);
 
-    // 5. Synthetic stress suites: 500-list, 5000-list, 12x16 grid (192 cards), 60x anim, text+scroll, image-heavy, 1000-frame RSS delta
+    // 5. Synthetic stress & virtualized scaling suites: 500/5000 flat + 500/5000/50000/100000 VirtualList + 50000 VirtualGrid
     let (list_first_ms, list_warm_mean_us, list_warm_p95_us) = bench_synthetic_list_500();
     let (list5000_first_ms, list5000_warm_mean_us, list5000_warm_p95_us) =
         bench_synthetic_list_5000();
+    let (vlist500_first_ms, vlist500_warm_mean_us, vlist500_warm_p95_us) = bench_virtual_list(500);
+    let (vlist5000_first_ms, vlist5000_warm_mean_us, vlist5000_warm_p95_us) =
+        bench_virtual_list(5_000);
+    let (vlist50000_first_ms, vlist50000_warm_mean_us, vlist50000_warm_p95_us) =
+        bench_virtual_list(50_000);
+    let (vlist100000_first_ms, vlist100000_warm_mean_us, vlist100000_warm_p95_us) =
+        bench_virtual_list(100_000);
+    let (vgrid50000_first_ms, vgrid50000_warm_mean_us, vgrid50000_warm_p95_us) =
+        bench_virtual_grid(50_000);
     let (grid_first_ms, grid_warm_mean_us, grid_warm_p95_us) = bench_synthetic_grid_192();
     let (anim_mean_us, anim_p95_us) = bench_synthetic_animated_60fps();
     let (input_scroll_mean_us, input_scroll_p95_us) = bench_synthetic_text_input_and_scroll();
@@ -896,7 +905,7 @@ pub fn run_benchmark(
             artifacts_json.push("\"macosBundle\":null".into());
         }
         println!(
-            "{{\"app\":{},\"target\":\"{:?}\",\"routes\":{},\"tsxBytes\":{},\"rustGeneratedBytes\":{},\"tsxToIrMs\":{:.3},\"rustCodegenMs\":{:.3},\"completeAotBuildMs\":{},\"shellInitMs\":{:.3},\"firstFrameMs\":{:.3},\"initialDrawCommands\":{},\"warmFrameUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"warmColdTreeLayoutUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"identicalUncachedUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"max\":{:.1}}},\"syntheticStress\":{{\"list500FirstMs\":{:.3},\"list500WarmMeanUs\":{:.1},\"list500WarmP95Us\":{:.1},\"list5000FirstMs\":{:.3},\"list5000WarmMeanUs\":{:.1},\"list5000WarmP95Us\":{:.1},\"grid192FirstMs\":{:.3},\"grid192WarmMeanUs\":{:.1},\"grid192WarmP95Us\":{:.1},\"anim60MeanUs\":{:.1},\"anim60P95Us\":{:.1},\"textInputScrollMeanUs\":{:.1},\"textInputScrollP95Us\":{:.1},\"imageHeavyFirstMs\":{:.3},\"imageHeavyWarmMeanUs\":{:.1},\"session1000RssDeltaKiB\":{}}},\"cacheMetrics\":{{\"textHits\":{},\"textMisses\":{},\"wrapHits\":{},\"wrapMisses\":{},\"intrinsicHits\":{},\"intrinsicMisses\":{},\"subtreeHits\":{},\"subtreeMisses\":{},\"displayListReuses\":{},\"textCacheLen\":{},\"wrapCacheLen\":{}}},\"artifactsBytes\":{{{}}}}}",
+            "{{\"app\":{},\"target\":\"{:?}\",\"routes\":{},\"tsxBytes\":{},\"rustGeneratedBytes\":{},\"tsxToIrMs\":{:.3},\"rustCodegenMs\":{:.3},\"completeAotBuildMs\":{},\"shellInitMs\":{:.3},\"firstFrameMs\":{:.3},\"initialDrawCommands\":{},\"warmFrameUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"warmColdTreeLayoutUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"identicalUncachedUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"max\":{:.1}}},\"syntheticStress\":{{\"list500FirstMs\":{:.3},\"list500WarmMeanUs\":{:.1},\"list500WarmP95Us\":{:.1},\"list5000FirstMs\":{:.3},\"list5000WarmMeanUs\":{:.1},\"list5000WarmP95Us\":{:.1},\"virtList500FirstMs\":{:.3},\"virtList500WarmMeanUs\":{:.1},\"virtList500WarmP95Us\":{:.1},\"virtList5000FirstMs\":{:.3},\"virtList5000WarmMeanUs\":{:.1},\"virtList5000WarmP95Us\":{:.1},\"virtList50000FirstMs\":{:.3},\"virtList50000WarmMeanUs\":{:.1},\"virtList50000WarmP95Us\":{:.1},\"virtList100000FirstMs\":{:.3},\"virtList100000WarmMeanUs\":{:.1},\"virtList100000WarmP95Us\":{:.1},\"virtGrid50000FirstMs\":{:.3},\"virtGrid50000WarmMeanUs\":{:.1},\"virtGrid50000WarmP95Us\":{:.1},\"grid192FirstMs\":{:.3},\"grid192WarmMeanUs\":{:.1},\"grid192WarmP95Us\":{:.1},\"anim60MeanUs\":{:.1},\"anim60P95Us\":{:.1},\"textInputScrollMeanUs\":{:.1},\"textInputScrollP95Us\":{:.1},\"imageHeavyFirstMs\":{:.3},\"imageHeavyWarmMeanUs\":{:.1},\"session1000RssDeltaKiB\":{}}},\"cacheMetrics\":{{\"textHits\":{},\"textMisses\":{},\"wrapHits\":{},\"wrapMisses\":{},\"intrinsicHits\":{},\"intrinsicMisses\":{},\"subtreeHits\":{},\"subtreeMisses\":{},\"displayListReuses\":{},\"textCacheLen\":{},\"wrapCacheLen\":{}}},\"artifactsBytes\":{{{}}}}}",
             json_escape_str(&cfg.app_name),
             target,
             compiled_irs.len(),
@@ -933,6 +942,21 @@ pub fn run_benchmark(
             list5000_first_ms,
             list5000_warm_mean_us,
             list5000_warm_p95_us,
+            vlist500_first_ms,
+            vlist500_warm_mean_us,
+            vlist500_warm_p95_us,
+            vlist5000_first_ms,
+            vlist5000_warm_mean_us,
+            vlist5000_warm_p95_us,
+            vlist50000_first_ms,
+            vlist50000_warm_mean_us,
+            vlist50000_warm_p95_us,
+            vlist100000_first_ms,
+            vlist100000_warm_mean_us,
+            vlist100000_warm_p95_us,
+            vgrid50000_first_ms,
+            vgrid50000_warm_mean_us,
+            vgrid50000_warm_p95_us,
             grid_first_ms,
             grid_warm_mean_us,
             grid_warm_p95_us,
@@ -1020,6 +1044,26 @@ pub fn run_benchmark(
     println!(
         "  Synthetic 5000-list    : first={:.3} ms | warm mean={:.1} us | p95={:.1} us",
         list5000_first_ms, list5000_warm_mean_us, list5000_warm_p95_us
+    );
+    println!(
+        "  VirtualList  (500)     : first={:.3} ms | warm mean={:.1} us | p95={:.1} us",
+        vlist500_first_ms, vlist500_warm_mean_us, vlist500_warm_p95_us
+    );
+    println!(
+        "  VirtualList  (5,000)   : first={:.3} ms | warm mean={:.1} us | p95={:.1} us",
+        vlist5000_first_ms, vlist5000_warm_mean_us, vlist5000_warm_p95_us
+    );
+    println!(
+        "  VirtualList  (50,000)  : first={:.3} ms | warm mean={:.1} us | p95={:.1} us",
+        vlist50000_first_ms, vlist50000_warm_mean_us, vlist50000_warm_p95_us
+    );
+    println!(
+        "  VirtualList  (100,000) : first={:.3} ms | warm mean={:.1} us | p95={:.1} us",
+        vlist100000_first_ms, vlist100000_warm_mean_us, vlist100000_warm_p95_us
+    );
+    println!(
+        "  VirtualGrid  (50,000)  : first={:.3} ms | warm mean={:.1} us | p95={:.1} us",
+        vgrid50000_first_ms, vgrid50000_warm_mean_us, vgrid50000_warm_p95_us
     );
     println!(
         "  Synthetic 192-grid     : first={:.3} ms | warm mean={:.1} us | p95={:.1} us",
@@ -1298,6 +1342,458 @@ fn bench_synthetic_list_5000() -> (f64, f64, f64) {
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
     (first_ms, mean, percentile_us(&samples, 95))
+}
+
+fn bench_virtual_container(count: usize, columns: usize) -> (f64, f64, f64) {
+    use pingnative_renderer::PingEngine;
+    use pingnative_runtime::{
+        EventId, NativeApp, RenderNode, StateStore, StateValue, VirtualItemBuilder, VirtualKind,
+        VirtualSpec,
+    };
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    struct RowBuilder;
+    impl VirtualItemBuilder for RowBuilder {
+        fn render_item(&self, idx: usize) -> RenderNode {
+            RenderNode::element(
+                100_000 + (idx as u32),
+                "div",
+                "flex flex-row justify-between p-3 border-b bg-white",
+            )
+            .with_key(format!("vkey-{idx}"))
+            .with_children(vec![
+                RenderNode::element(200_000 + (idx as u32), "span", "text-sm font-medium")
+                    .with_text(format!("CRM Record #{idx}")),
+                RenderNode::element(300_000 + (idx as u32), "span", "text-xs text-slate-500")
+                    .with_text("Active"),
+            ])
+        }
+
+        fn item_key(&self, idx: usize) -> String {
+            format!("vkey-{idx}")
+        }
+    }
+
+    struct VirtApp {
+        count: usize,
+        columns: usize,
+        builder: Arc<RowBuilder>,
+    }
+    impl NativeApp for VirtApp {
+        fn init_state(&self, state: &mut StateStore) {
+            state.init_slot(0, StateValue::Int(0));
+        }
+
+        fn render(&self, state: &StateStore) -> RenderNode {
+            let tick = state.get_i64(0);
+            let kind = if self.columns > 1 {
+                VirtualKind::Grid
+            } else {
+                VirtualKind::List
+            };
+            let vnode =
+                RenderNode::element(10, "VirtualList", "h-96 w-full").with_virtual(VirtualSpec {
+                    kind,
+                    total_count: self.count,
+                    estimated_item_size: 56.0,
+                    overscan: 5,
+                    horizontal: false,
+                    columns: self.columns,
+                    gap: 4.0,
+                    end_reached_threshold: 0.2,
+                    on_end_reached: None,
+                    scroll_id: 1,
+                    builder_sig: (self.count as u64) ^ ((self.columns as u64) << 32),
+                    sections: Vec::new(),
+                    builder: self.builder.clone(),
+                });
+            RenderNode::element(1, "div", "flex flex-col p-4 gap-2").with_children(vec![
+                RenderNode::element(2, "button", "bg-blue-600 text-white p-2 rounded")
+                    .with_text(format!("Tick {tick}"))
+                    .with_on_click(EventId(1)),
+                vnode,
+            ])
+        }
+
+        fn dispatch(&mut self, event: EventId, state: &mut StateStore) {
+            if event == EventId(1) {
+                state.set(0, StateValue::Int(state.get_i64(0) + 1));
+            }
+        }
+    }
+
+    let app = VirtApp {
+        count,
+        columns,
+        builder: Arc::new(RowBuilder),
+    };
+    let t0 = Instant::now();
+    let mut engine = PingEngine::new(app, 960.0, 680.0);
+    let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut samples = Vec::with_capacity(20);
+    for i in 0..20usize {
+        let t = Instant::now();
+        let delta = if i % 2 == 0 { 168.0 } else { 112.0 };
+        let _ = engine.scroll_virtual(1, delta);
+        let _ = engine.touch_down(32.0, 20.0);
+        samples.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
+    (first_ms, mean, percentile_us(&samples, 95))
+}
+
+fn bench_virtual_list(count: usize) -> (f64, f64, f64) {
+    bench_virtual_container(count, 1)
+}
+
+fn bench_virtual_grid(count: usize) -> (f64, f64, f64) {
+    bench_virtual_container(count, 4)
+}
+
+fn process_cpu_time_ms() -> f64 {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct TimeVal {
+            tv_sec: LibcLong,
+            tv_usec: LibcSuseconds,
+        }
+        #[cfg(target_os = "macos")]
+        type LibcLong = i64;
+        #[cfg(target_os = "macos")]
+        type LibcSuseconds = i32;
+        #[cfg(target_os = "linux")]
+        type LibcLong = i64;
+        #[cfg(target_os = "linux")]
+        type LibcSuseconds = i64;
+        #[repr(C)]
+        struct RUsage {
+            ru_utime: TimeVal,
+            ru_stime: TimeVal,
+            ru_pad: [i64; 14],
+        }
+        extern "C" {
+            fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+        }
+        let mut ru = RUsage {
+            ru_utime: TimeVal {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            ru_stime: TimeVal {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            ru_pad: [0; 14],
+        };
+        if unsafe { getrusage(0, &mut ru) } == 0 {
+            let u = (ru.ru_utime.tv_sec as f64) * 1000.0 + (ru.ru_utime.tv_usec as f64) / 1000.0;
+            let s = (ru.ru_stime.tv_sec as f64) * 1000.0 + (ru.ru_stime.tv_usec as f64) / 1000.0;
+            return u + s;
+        }
+    }
+    0.0
+}
+
+pub fn run_sustained_benchmark(
+    app_dir: &Path,
+    secs_per_workload: u64,
+    json_output: bool,
+) -> Result<(), String> {
+    use pingnative_renderer::PingEngine;
+    use pingnative_runtime::{
+        EventId, NativeApp, RenderNode, StateStore, StateValue, VirtualItemBuilder, VirtualKind,
+        VirtualSpec,
+    };
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let abs_app = app_dir
+        .canonicalize()
+        .unwrap_or_else(|_| app_dir.to_path_buf());
+    let app_subdir = abs_app.join("app");
+    if !app_subdir.is_dir() {
+        return Err(format!(
+            "No app/ directory found under {}",
+            abs_app.display()
+        ));
+    }
+    let target = CompileTarget::current_host();
+    let manifest = scan_app_dir(&app_subdir).map_err(|e| e.to_string())?;
+    let shell_for_routes = crate::desktop_shell::DesktopShellApp::from_app_dir_for_target(
+        abs_app.clone(),
+        &manifest,
+        target,
+    )?;
+    let shell_for_dash = crate::desktop_shell::DesktopShellApp::from_app_dir_for_target(
+        abs_app.clone(),
+        &manifest,
+        target,
+    )?;
+
+    struct WorkloadReport {
+        name: &'static str,
+        frames: u64,
+        elapsed_ms: f64,
+        fps: f64,
+        mean_us: f64,
+        p50_us: f64,
+        p95_us: f64,
+        p99_us: f64,
+        dropped_frames: u64,
+        cpu_ms: f64,
+        rss_kib: i64,
+    }
+
+    fn measure_loop(name: &'static str, secs: u64, mut step_fn: impl FnMut(u64)) -> WorkloadReport {
+        let dur = Duration::from_secs(secs.max(1));
+        let frame_budget = Duration::from_micros(16_667);
+        let start = Instant::now();
+        let cpu_start = process_cpu_time_ms();
+        let mut frame_us = Vec::with_capacity((secs as usize).saturating_mul(65));
+        let mut dropped = 0u64;
+        let mut idx = 0u64;
+        while start.elapsed() < dur {
+            let f_start = Instant::now();
+            step_fn(idx);
+            let work_elapsed = f_start.elapsed();
+            let work_us = work_elapsed.as_secs_f64() * 1_000_000.0;
+            if work_us > 16_670.0 {
+                dropped += 1;
+            }
+            frame_us.push(work_us);
+            idx += 1;
+            if work_elapsed < frame_budget {
+                let rem = frame_budget - work_elapsed;
+                if rem > Duration::from_millis(1) {
+                    std::thread::sleep(rem - Duration::from_micros(500));
+                }
+            }
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let cpu_ms = (process_cpu_time_ms() - cpu_start).max(0.0);
+        let rss_kib = read_process_rss_kib();
+        frame_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mean_us = if frame_us.is_empty() {
+            0.0
+        } else {
+            frame_us.iter().sum::<f64>() / (frame_us.len() as f64)
+        };
+        let fps = if elapsed_ms > 1.0 {
+            (idx as f64) * 1000.0 / elapsed_ms
+        } else {
+            0.0
+        };
+        WorkloadReport {
+            name,
+            frames: idx,
+            elapsed_ms,
+            fps,
+            mean_us,
+            p50_us: percentile_us(&frame_us, 50),
+            p95_us: percentile_us(&frame_us, 95),
+            p99_us: percentile_us(&frame_us, 99),
+            dropped_frames: dropped,
+            cpu_ms,
+            rss_kib,
+        }
+    }
+
+    let mut reports = Vec::with_capacity(6);
+
+    struct SustListBuilder;
+    impl VirtualItemBuilder for SustListBuilder {
+        fn render_item(&self, i: usize) -> RenderNode {
+            RenderNode::element(10_000 + i as u32, "div", "p-3 border-b bg-white")
+                .with_key(format!("sl-{i}"))
+                .with_text(format!("Sustained CRM Row #{i}"))
+        }
+        fn item_key(&self, i: usize) -> String {
+            format!("sl-{i}")
+        }
+    }
+    struct SustListApp(Arc<SustListBuilder>);
+    impl NativeApp for SustListApp {
+        fn init_state(&self, _: &mut StateStore) {}
+        fn render(&self, _: &StateStore) -> RenderNode {
+            RenderNode::element(1, "div", "p-2").with_children(vec![RenderNode::element(
+                2,
+                "VirtualList",
+                "h-96 w-full",
+            )
+            .with_virtual(VirtualSpec {
+                kind: VirtualKind::List,
+                total_count: 50_000,
+                estimated_item_size: 48.0,
+                overscan: 5,
+                horizontal: false,
+                columns: 1,
+                gap: 4.0,
+                end_reached_threshold: 0.2,
+                on_end_reached: None,
+                scroll_id: 1,
+                builder_sig: 50_000,
+                sections: Vec::new(),
+                builder: self.0.clone(),
+            })])
+        }
+        fn dispatch(&mut self, _: EventId, _: &mut StateStore) {}
+    }
+    let mut eng_list = PingEngine::new(SustListApp(Arc::new(SustListBuilder)), 960.0, 680.0);
+    reports.push(measure_loop("large_list_scroll", secs_per_workload, |i| {
+        let dir = if (i / 120).is_multiple_of(2) {
+            42.0
+        } else {
+            -42.0
+        };
+        let _ = eng_list.scroll_virtual(1, dir);
+    }));
+
+    let mut eng_dash = PingEngine::new(shell_for_dash, 960.0, 680.0);
+    reports.push(measure_loop("complex_dashboard", secs_per_workload, |i| {
+        eng_dash.resize(960.0 + ((i % 4) as f32), 680.0);
+    }));
+
+    struct EditApp;
+    impl NativeApp for EditApp {
+        fn init_state(&self, s: &mut StateStore) {
+            s.init_slot(0, StateValue::Text("Search".into()));
+        }
+        fn render(&self, s: &StateStore) -> RenderNode {
+            RenderNode::element(1, "div", "p-4").with_children(vec![RenderNode::element(
+                2,
+                "input",
+                "p-2 border rounded",
+            )
+            .with_input_slot(0)
+            .with_text(s.get_text(0))])
+        }
+        fn dispatch(&mut self, _: EventId, _: &mut StateStore) {}
+    }
+    let mut eng_edit = PingEngine::new(EditApp, 800.0, 600.0);
+    let _ = eng_edit.touch_down(30.0, 30.0);
+    reports.push(measure_loop("text_editing", secs_per_workload, |i| {
+        if i % 10 == 9 {
+            let _ = eng_edit.key_down("Backspace");
+        } else {
+            let _ = eng_edit.text_input("x");
+        }
+    }));
+
+    struct SustAnimApp;
+    impl NativeApp for SustAnimApp {
+        fn init_state(&self, s: &mut StateStore) {
+            s.init_slot(0, StateValue::Int(0));
+        }
+        fn render(&self, s: &StateStore) -> RenderNode {
+            let v = s.get_i64(0);
+            let mut kids = Vec::with_capacity(200);
+            kids.push(
+                RenderNode::element(2, "button", "p-2 bg-emerald-600 text-white rounded")
+                    .with_text(format!("Tick {v}"))
+                    .with_on_click(EventId(1)),
+            );
+            for k in 0..199u32 {
+                kids.push(
+                    RenderNode::element(100 + k, "p", "text-xs").with_text(format!("Item {k}")),
+                );
+            }
+            RenderNode::element(1, "div", "flex flex-col p-3").with_children(kids)
+        }
+        fn dispatch(&mut self, ev: EventId, s: &mut StateStore) {
+            if ev == EventId(1) {
+                s.set(0, StateValue::Int(s.get_i64(0) + 1));
+            }
+        }
+    }
+    let mut eng_anim = PingEngine::new(SustAnimApp, 960.0, 680.0);
+    reports.push(measure_loop("animation", secs_per_workload, |_| {
+        let _ = eng_anim.touch_down(24.0, 20.0);
+    }));
+
+    struct SustImgApp;
+    impl NativeApp for SustImgApp {
+        fn init_state(&self, s: &mut StateStore) {
+            s.init_slot(0, StateValue::Int(0));
+        }
+        fn render(&self, s: &StateStore) -> RenderNode {
+            let v = s.get_i64(0);
+            let mut kids = Vec::with_capacity(61);
+            kids.push(
+                RenderNode::element(2, "button", "p-2 bg-slate-800 text-white")
+                    .with_text(format!("Gallery {v}"))
+                    .with_on_click(EventId(1)),
+            );
+            for k in 0..60u32 {
+                kids.push(
+                    RenderNode::element(100 + k, "img", "w-12 h-12")
+                        .with_image_src("/pingnative-badge.png"),
+                );
+            }
+            RenderNode::element(1, "div", "flex flex-col p-2").with_children(kids)
+        }
+        fn dispatch(&mut self, ev: EventId, s: &mut StateStore) {
+            if ev == EventId(1) {
+                s.set(0, StateValue::Int(s.get_i64(0) + 1));
+            }
+        }
+    }
+    let mut eng_img = PingEngine::new(SustImgApp, 960.0, 680.0);
+    reports.push(measure_loop("image_heavy", secs_per_workload, |_| {
+        let _ = eng_img.touch_down(20.0, 20.0);
+    }));
+
+    let mut eng_nav = PingEngine::new(shell_for_routes, 960.0, 680.0);
+    let routes = ["/", "/customers", "/dashboard", "/login"];
+    reports.push(measure_loop(
+        "navigation_transitions",
+        secs_per_workload,
+        |i| {
+            eng_nav
+                .host
+                .state
+                .nav_push(routes[(i as usize) % routes.len()].to_string());
+            eng_nav.relayout();
+        },
+    ));
+
+    if json_output {
+        let entries: Vec<String> = reports
+            .iter()
+            .map(|r| {
+                format!(
+                    "{{\"workload\":{},\"frames\":{},\"elapsedMs\":{:.2},\"fps\":{:.2},\"meanUs\":{:.1},\"p50Us\":{:.1},\"p95Us\":{:.1},\"p99Us\":{:.1},\"droppedFrames\":{},\"cpuMs\":{:.2},\"rssKib\":{}}}",
+                    json_escape_str(r.name),
+                    r.frames,
+                    r.elapsed_ms,
+                    r.fps,
+                    r.mean_us,
+                    r.p50_us,
+                    r.p95_us,
+                    r.p99_us,
+                    r.dropped_frames,
+                    r.cpu_ms,
+                    r.rss_kib
+                )
+            })
+            .collect();
+        println!(
+            "{{\"secsPerWorkload\":{},\"workloads\":[{}]}}",
+            secs_per_workload,
+            entries.join(",")
+        );
+    } else {
+        println!("PingNative Sustained Benchmark Report ({secs_per_workload}s per workload):");
+        for r in &reports {
+            println!(
+                "  {:<22} frames={:<5} fps={:.2} mean={:.1}us p50={:.1}us p95={:.1}us p99={:.1}us dropped={} cpu={:.1}ms rss={}KiB",
+                r.name, r.frames, r.fps, r.mean_us, r.p50_us, r.p95_us, r.p99_us, r.dropped_frames, r.cpu_ms, r.rss_kib
+            );
+        }
+    }
+    Ok(())
 }
 
 fn bench_synthetic_text_input_and_scroll() -> (f64, f64) {
@@ -1935,6 +2431,47 @@ mod tests {
         let json = rep.format_json();
         assert!(json.contains("\"routes\":"));
         assert!(json.contains("\"unsupported\":0"));
+    }
+
+    #[test]
+    fn scans_virtualized_components_as_supported_aot_route() {
+        let tmp = std::env::temp_dir().join(format!("pingnative_scan_virt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("app")).unwrap();
+        let src = r#""use client";
+import { VirtualList, VirtualGrid, SectionList } from "@pingnative/core";
+
+export default function VirtualDemo() {
+  return (
+    <main className="flex flex-col gap-3 p-4">
+      <VirtualList
+        itemCount={5000}
+        estimatedItemSize={44}
+        renderItem={(i) => <div className="p-2">{`Row ${i}`}</div>}
+      />
+      <VirtualGrid
+        itemCount={1000}
+        columns={3}
+        estimatedItemSize={80}
+        renderItem={(i) => <div className="p-2">{`Tile ${i}`}</div>}
+      />
+      <SectionList
+        sections={[{ title: "Group", count: 5 }]}
+        estimatedItemSize={40}
+        renderSectionHeader={(s) => <h2>{s.title}</h2>}
+        renderItem={(s, i) => <div>{`${s.title} #${i}`}</div>}
+      />
+    </main>
+  );
+}
+"#;
+        fs::write(tmp.join("app").join("page.tsx"), src).unwrap();
+        let rep = scan_nextjs_app_compatibility(&tmp);
+        assert_eq!(rep.routes_count, 1);
+        assert_eq!(rep.count_by(CompatCategory::Unsupported), 0);
+        assert_eq!(rep.count_by(CompatCategory::RequiresAdapter), 0);
+        assert_eq!(rep.count_by(CompatCategory::Supported), 1);
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

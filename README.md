@@ -1,4 +1,4 @@
-# PingNative (`v0.1.0-alpha.4` Developer Preview)
+# PingNative (`v0.1.0-alpha.5` Developer Preview)
 
 **Compile the supported React / Next.js TypeScript subset directly into standalone native desktop & mobile binaries — zero WebView, zero embedded V8/Hermes/Node VM — while keeping standard Next.js for Web.**
 
@@ -7,28 +7,28 @@
 ## Architecture Overview
 
 ```text
-React + Next.js App Router (TS / TSX) + @pingnative/core (`native.*`)
+React + Next.js App Router (TS / TSX) + @pingnative/core (`native.*`, `VirtualList`/`VirtualGrid`/`SectionList`)
    ├──► Web Target     ──► Next.js 16.5 + React DOM + SSR / SEO + /api/* routes
    └──► Native Targets ──► pingnative-compiler (Mandatory TS pre-check ─► TSX ─► IR ─► Rust AOT ─► LLVM)
-                             ├── Android : JNI C ABI + Canvas/Paint + AndroidKeyStore (APK/AAB)
-                             ├── iOS     : Swift/UIKit + CoreGraphics + Keychain + Apple Frameworks (.app/.ipa)
-                             ├── macOS   : AppKit + CoreGraphics/CoreText + Keychain + Apple Frameworks (.app/.dmg)
-                             ├── Windows : Win32/GDI+/ClearType + DPAPI + WinHTTP (.exe)
-                             └── Linux   : Wayland (wl_shm/xdg-shell) & X11 + Cairo/Pango + Secret Service (.deb/.rpm/AppDir)
+                             ├── Android : JNI C ABI + Canvas/Paint + AccessibilityNodeProvider + AndroidKeyStore (APK/AAB)
+                             ├── iOS     : Swift/UIKit + CoreGraphics + UIAccessibility + Keychain (.app/.ipa)
+                             ├── macOS   : AppKit + CoreGraphics/CoreText + NSAccessibility + Keychain (.app/.dmg)
+                             ├── Windows : Win32/GDI+/ClearType + UIA + DPAPI + WinHTTP (.exe)
+                             └── Linux   : Wayland & X11 + Cairo/Pango + AT-SPI + Secret Service (.deb/.rpm/AppDir)
 ```
 
 ---
 
-## Platform Status Summary (`0.1.0-alpha.4`)
+## Platform Status Summary (`0.1.0-alpha.5`)
 
-| Platform | Verification Level (`0.1.0-alpha.4`) | Notes |
+| Platform | Verification Level (`0.1.0-alpha.5`) | Notes |
 | :--- | :--- | :--- |
-| **Web (Next.js 16.5)** | **Build & Test Verified** | `@pingnative/core` (`7/7`), `@pingnative/compiler` (`2/2`), `tsc --noEmit`, `next build` (`9/9` routes), and outside-repo `.tgz` Web build (`5/5`) verified. |
-| **macOS (Universal `arm64` + `x86_64`)** | **Standalone & External-`.tgz` Verified** | `3.13 MiB` (`3,280,256 B`) universal binary (`3.89 MiB` `.app` bundle) + `2.13 MiB` `.dmg`, SHA-256 Keychain vault, Apple framework hardware adapters, live `NSURLSession` TLS POST, **`55.04 FPS`** presented CoreGraphics (`0.96 ms` `avg_draw_ms`); external `.tgz` app (`993,936 B`) built & launched outside repo. |
-| **iOS (Xcode / Simulator)** | **Simulator & External-`.tgz` Verified (`6/6` XCTests)** | `PingNativeIosTests` XCTest suite passing in **`1.801s`** on `iPhone Duo` (`iOS 27.1`), including real PCM WAV `AVAudioPlayer` lifecycle test (`mediaLock` deadlock fixed), plus external `.tgz` `xcodebuild` Simulator & Device build passing; physical device & `.ipa` require Apple Team ID. |
-| **Android (Multi-ABI)** | **Phase 9 Hardware SDK & External Sync Implemented; Prior Emulator Verified (`36ce7e5`)** | Added `PingNativeNativeFeatures.kt` camera/video/audio/location/BLE/biometrics/contacts/SAF/notifications/sensors + `MainActivity.kt` result delegation; external `.tgz` template sync verified cleanly (NDK/SDK missing on local macOS host; `ubuntu-latest` CI configured). |
-| **Windows (Win32 x64)** | **Phase 9 Hardware DLL/UIA Added; Prior Host Verified (`4068f3a`)** | Added Win32 hardware DLL bindings (`winmm`/`comdlg32`/`bthprops`/`winbio`/`SetThreadExecutionState`) + `UiaNode` (`WM_GETOBJECT`), portable tests verified; standalone `1.52 MiB` EXE regression targets `windows-latest` CI. |
-| **Linux (Wayland & X11)** | **Phase 9 V4L2/D-Bus + Wayland/X11 Portable Tests Verified (`ubuntu-latest` CI Pending)** | Added V4L2 camera probe + BlueZ/fprintd D-Bus probes alongside native Wayland/X11 XIM/AT-SPI + `.deb`/`.rpm`/`AppDir`. ELF binaries cannot execute locally on macOS host (`docker`/`podman`/`lima` absent). |
+| **Web (Next.js 16.5)** | **Build & Test Verified** | `@pingnative/core` (`8/8` incl. `VirtualList`/`VirtualGrid`/`SectionList`), `@pingnative/compiler` (`2/2`), `tsc --noEmit`, `next build` (`9/9` routes), and outside-repo `.tgz` Web build (`6/6` incl. `/virtual`) verified. |
+| **macOS (Universal `arm64` + `x86_64`)** | **Standalone & External-`.tgz` Verified** | `3.36 MiB` (`3,519,760 B`) universal binary (`4.12 MiB` `.app` bundle) + `2.24 MiB` `.dmg`, SHA-256 Keychain vault, live `NSURLSession` TLS POST, **`59.70 FPS` over `60s`** live Cocoa presentation (`0.62 ms` `avg_draw_ms`), `0.373 ms` `VirtualList 5K` / `0.367 ms` `VirtualList 100K`; external `.tgz` app (`1,100,672 B`) built & launched outside repo. |
+| **iOS (Xcode / Simulator)** | **Simulator & External-`.tgz` Verified (`7/7` XCTests)** | `PingNativeIosTests` passing **`7/7` (`0` skipped) in `2.408s`** on `iPhone Duo` (`iOS 27.1`), including live HTTPS POST, WAV `AVAudioPlayer` lifecycle, and `testMediaLockReentrancyRegression` + `UIAccessibilityElement`; external `.tgz` `xcodebuild` Simulator & Device build passed. |
+| **Android (Multi-ABI)** | **Phase 10 Accessibility JNI + External Sync Implemented; Prior Emulator Verified (`36ce7e5`)** | Added `nativeAccessibilityJson` + `AccessibilityNodeProvider` (`PingNativeSurfaceView.kt`) alongside Phase 9 hardware SDK (`PingNativeNativeFeatures.kt`); external `.tgz` template sync verified (`ubuntu-latest` CI configured for Gradle/instrumentation). |
+| **Windows (Win32 x64)** | **Phase 10 Honest Capability Audit + Win32 Notify/UIA Updated; Prior Host Verified (`4068f3a`)** | Updated `win32::notify` to fail honestly (`UNSUPPORTED`), separated probe-only vs capture methods (`Pending`), portable `UiaNode`/capability tests pass on macOS; Win32 compilation targets `windows-latest` CI. |
+| **Linux (Wayland & X11)** | **Phase 10 Honest Probes + AT-SPI Semantic Roles + Portable Tests Verified (`ubuntu-latest` CI Pending)** | Linux `camera` marked probe-only (`Pending`), AT-SPI `list`/`table`/`list-item`/`heading` roles tested, CI `--sustained --sustained-secs 1` added. ELF execution targets `ubuntu-latest` CI. |
 
 ---
 
@@ -36,28 +36,31 @@ React + Next.js App Router (TS / TSX) + @pingnative/core (`native.*`)
 
 | Command | Purpose |
 | :--- | :--- |
-| `pingnative info` | Display CLI version (`0.1.0-alpha.4`), host platform/arch, and toolchain summary |
+| `pingnative info` | Display CLI version (`0.1.0-alpha.5`), host platform/arch, and toolchain summary |
 | `pingnative doctor` | Audit Rust toolchains, targets, Xcode/Android SDKs, and Linux GUI shared libs |
 | `pingnative routes --app <dir>` | List discovered Next.js App Router pages and nested layouts |
 | `pingnative check --app <dir> [--json] [--skip-typecheck]` | Run mandatory TS semantic check + AOT compatibility scan (non-destructive) |
 | `pingnative inspect --app <dir> [--json]` | Detailed classification (`supported`, `requires-adapter`, `web-only`, `unsupported`) |
 | `pingnative migrate --app <dir> [--dry-run] [--apply --yes] [--revert [--force]]` | Atomic SHA-256 Next.js migration advisor with backup conflict guard (`.pingnative/migrate-backup/`) |
-| `pingnative bench --app <dir> [--json] [--with-aot-build]` | Measure TSX->IR, Rust codegen, optional full build, engine boot, layout P50/P95/P99, uncached delta & synthetic stress benchmarks |
+| `pingnative bench --app <dir> [--json] [--with-aot-build] [--sustained --sustained-secs <n>]` | Measure TSX->IR, codegen, full AOT build, layout P50/P95/P99, `VirtualList` `500..100K`, `VirtualGrid` `50K`, and sustained multi-workload FPS |
 | `pingnative clean --app <dir>` | Remove `.pingnative` build artifacts |
 | `pingnative compile --app <dir>` | Run TS semantic pre-check + compile TSX routes into native Rust AOT crate |
 | `pingnative build <target> --app <dir>` | Build standalone native `.app`/`.dmg`, `.exe`, `.deb`/`.rpm`, `.apk`/`.aab`, Xcode project, or Next.js web bundle |
 
 ---
 
-## Measured Numbers (`examples/my-app` on macOS `arm64`, Release `0.1.0-alpha.4`)
+## Measured Numbers (`examples/my-app` on macOS `arm64`, Release `0.1.0-alpha.5`)
 
-- **TSX-to-IR Lowering / Rust Codegen**: **`8.661 ms`** / **`0.786 ms`** (5 routes, `31,765 B` TSX -> `158,237 B` Rust IR)
-- **Complete Native AOT Build (`cargo build --release`)**: **`8,194.591 ms` (`8.19 s`)**
-- **Warm Frame (`100x` state/resize -> layout -> drawlist)**: **`0.430 ms` mean / `0.374 ms` P95** *(vs `31.68 ms` alpha.1 relayout baseline)*
-- **Warm `compute_layout` (`100x`) vs Identical Uncached Baseline**: **`0.224 ms` mean** vs **`0.554 ms`** (`identicalUncachedUs` clearing text/wrap caches every run — **2.47×** cache delta)
-- **Synthetic Stress Benchmarks (`PingEngine`)**: `500`-row list (**`3.839 ms`** warm), `5,000`-row flat list (**`174.187 ms`** warm — non-virtualized), `12×16` (`192`-card) grid (**`1.657 ms`** warm), `60x` animated tick (**`0.615 ms`** mean), text input/scroll (**`0.225 ms`** mean), `120`-image/SVG tree (**`0.832 ms`** warm), `1,000`-cycle RSS delta (**`-864 KiB`**)
-- **Presented CoreGraphics FPS (`PINGNATIVE_PERF_FPS=1`)**: **`55.04 FPS`** (`20` frames in `363.38 ms`, **`0.96 ms` `avg_draw_ms`**; warm launch TTFF **`162.35 ms` mean** across 5 runs)
-- **macOS Universal Binary / `.app` Bundle / `.dmg`**: **`3.13 MiB`** (`3,280,256 B`) / **`3.89 MiB`** (`4,082,567 B`) / **`2.13 MiB`** (`2,228,414 B`)
+- **TSX-to-IR Lowering / Rust Codegen / Full AOT Build**: **`23.601 ms`** / **`1.132 ms`** / **`8,288.511 ms` (`8.29 s`)** (`5` routes, `31,765 B` TSX -> `158,237 B` Rust IR)
+- **Warm Frame (`100x` state/resize -> layout -> drawlist)**: **`0.441 ms` mean / `0.369 ms` P95** *(vs `31.68 ms` alpha.1 relayout baseline)*
+- **Warm `compute_layout` (`100x`) vs Identical Uncached Baseline**: **`0.242 ms` mean** vs **`0.656 ms`** (`identicalUncachedUs` — **2.71×** cache delta)
+- **Virtualized List & Grid Scaling (`PingEngine`)**:
+  - `VirtualList` `500` / `5,000` / `50,000` / `100,000` items: **`0.418 ms`** / **`0.373 ms`** / **`0.387 ms`** / **`0.367 ms`** warm mean (`~353×` speedup on `5,000` items vs `131.518 ms` flat non-virtualized list)
+  - `VirtualGrid` `50,000` tiles: **`1.799 ms`** warm mean (`1.940 ms` P95)
+- **Sustained `60s` Telemetry (`PINGNATIVE_PERF_FPS=1` & `--sustained --sustained-secs 60`)**:
+  - **Live Cocoa / CoreGraphics Window (`60.004 s`)**: **`59.70 FPS`** (`3,582` presented frames, `avg_draw_ms=0.62`, `p95_draw_ms=2.40`, `8` dropped, `max_rss_kib=108000`)
+  - **6-Workload CLI Sustained (`60s` each)**: `50.89–51.97 FPS`, `111.7 us` (`large_list_scroll`, `0` dropped) to `1,996.4 us` (`text_editing`, `5` dropped)
+- **macOS Universal Binary / `.app` Bundle / `.dmg`**: **`3.36 MiB`** (`3,519,760 B`) / **`4.12 MiB`** (`4,322,071 B`) / **`2.24 MiB`** (`2,344,144 B`)
 
 Full methodology and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -66,12 +69,12 @@ Full methodology and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 ## Documentation
 
 - [QUICKSTART.md](QUICKSTART.md) — Install, stage/pack, inspect, migrate, and build your first app
-- [COMPATIBILITY.md](COMPATIBILITY.md) — Supported React/Next.js subset, callback props, `<Context.Provider>`, & `check`/`migrate` guide
+- [COMPATIBILITY.md](COMPATIBILITY.md) — Supported React/Next.js subset, `<VirtualList>`/`<VirtualGrid>`/`<SectionList>`, callback props, `<Context.Provider>`, & `check`/`migrate` guide
 - [docs/NATIVE_API_MATRIX.md](docs/NATIVE_API_MATRIX.md) — Cross-platform `native.*` hardware/OS module status (27 modules)
 - [docs/COMPILER_SUPPORT.md](docs/COMPILER_SUPPORT.md) — TSX compiler pipeline (`PING-E*` & `PING-TS*`)
-- [docs/RENDERER_ARCHITECTURE.md](docs/RENDERER_ARCHITECTURE.md) — Flexbox solver, bounded caches, SVG engine, and OS backends
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Reproducible compile, launch/TTFF/FPS, layout P50/P95/P99, synthetic stress & bundle benchmarks
-- [docs/RELEASE_NOTES_v0.1.0-alpha.4.md](docs/RELEASE_NOTES_v0.1.0-alpha.4.md) — `v0.1.0-alpha.4` hardware SDK parity & verification release notes
+- [docs/RENDERER_ARCHITECTURE.md](docs/RENDERER_ARCHITECTURE.md) — Flexbox solver, bounded caches, virtualization, SVG engine, and OS backends
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Reproducible compile, launch/TTFF/FPS, layout P50/P95/P99, `VirtualList`/`VirtualGrid` scaling, `60s` sustained & bundle benchmarks
+- [docs/RELEASE_NOTES_v0.1.0-alpha.5.md](docs/RELEASE_NOTES_v0.1.0-alpha.5.md) — `v0.1.0-alpha.5` virtualized rendering, `60s` FPS & 6-platform verification release notes
 - [SECURITY.md](SECURITY.md) — Vault isolation, log redaction, sandbox rules & checksum verification
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Workspace setup, tests, and architectural rules
 - [CHANGELOG.md](CHANGELOG.md) & [LICENSE](LICENSE) (MIT)

@@ -541,6 +541,50 @@ public final class PingNativeView: UIView, UIKeyInput {
         return changed
     }
 
+    public override var isAccessibilityElement: Bool {
+        get { false }
+        set {}
+    }
+
+    public override var accessibilityElements: [Any]? {
+        get {
+            guard let handle = engineHandle,
+                  let ptr = pingnative_engine_accessibility_json(handle) else { return nil }
+            defer { pingnative_free_string(ptr) }
+            let jsonStr = String(cString: ptr)
+            guard let data = jsonStr.data(using: .utf8),
+                  let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                return nil
+            }
+            let insets = activeInsets()
+            return items.compactMap { item -> UIAccessibilityElement? in
+                let name = (item["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if name.isEmpty { return nil }
+                let elem = UIAccessibilityElement(accessibilityContainer: self)
+                elem.accessibilityLabel = name
+                let rx = CGFloat((item["x"] as? NSNumber)?.doubleValue ?? 0)
+                let ry = CGFloat((item["y"] as? NSNumber)?.doubleValue ?? 0) + insets.top
+                let rw = CGFloat((item["w"] as? NSNumber)?.doubleValue ?? 0)
+                let rh = CGFloat((item["h"] as? NSNumber)?.doubleValue ?? 0)
+                elem.accessibilityFrameInContainerSpace = CGRect(x: rx, y: ry, width: max(1, rw), height: max(1, rh))
+                let role = item["role"] as? String ?? "Text"
+                switch role {
+                case "Button", "Hyperlink":
+                    elem.accessibilityTraits = .button
+                case "Heading":
+                    elem.accessibilityTraits = .header
+                case "Edit":
+                    elem.accessibilityTraits = .none
+                    elem.accessibilityHint = "Double-tap to edit text"
+                default:
+                    elem.accessibilityTraits = .staticText
+                }
+                return elem
+            }
+        }
+        set {}
+    }
+
     deinit {
         isDetached = true
         if let handle = engineHandle {

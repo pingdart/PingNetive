@@ -1,5 +1,6 @@
 export { os } from "./os.js";
 export { stor, storage } from "./stor.js";
+export { computeVirtualWindow, VirtualList, VirtualGrid, SectionList, } from "./virtual.js";
 export { native, NativeApiError, } from "./native/index.js";
 export function defineConfig(config) {
     const safeArea = typeof config.native?.safeArea === "boolean"

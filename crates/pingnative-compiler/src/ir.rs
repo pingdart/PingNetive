@@ -1,6 +1,6 @@
 //! Intermediate Representation (IR) for AOT-compilable TSX components.
 
-use pingnative_runtime::{StateValue, SystemBarStyle};
+use pingnative_runtime::{StateValue, SystemBarStyle, VirtualKind};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArrayItemIr {
@@ -227,6 +227,25 @@ pub struct JsxRepeatIr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct JsxVirtualIr {
+    pub kind: VirtualKind,
+    pub data_expr: ExprIr,
+    pub item_var: String,
+    pub index_var: Option<String>,
+    pub render_item: Box<JsxNodeIr>,
+    pub key_extractor: Option<ExprIr>,
+    pub estimated_item_size: f32,
+    pub overscan: usize,
+    pub horizontal: bool,
+    pub columns: usize,
+    pub gap: f32,
+    pub end_reached_threshold: f32,
+    pub on_end_reached: Option<u32>,
+    pub section_var: Option<String>,
+    pub render_section_header: Option<Box<JsxNodeIr>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct JsxNodeIr {
     pub id: u32,
     pub key_expr: Option<ExprIr>,
@@ -246,6 +265,7 @@ pub struct JsxNodeIr {
     pub condition: Option<ExprIr>,
     pub repeat: Option<JsxRepeatIr>,
     pub system_bar: Option<SystemBarStyle>,
+    pub virtual_list: Option<JsxVirtualIr>,
     pub text_segments: Vec<TextSegmentIr>,
     pub children: Vec<JsxNodeIr>,
 }
@@ -356,12 +376,31 @@ fn offset_node_events(node: &mut JsxNodeIr, event_offset: u32) {
     if let Some(ev) = &mut node.on_submit {
         *ev += event_offset;
     }
+    if let Some(v) = &mut node.virtual_list {
+        if let Some(ev) = &mut v.on_end_reached {
+            *ev += event_offset;
+        }
+        offset_node_events(&mut v.render_item, event_offset);
+        if let Some(hdr) = &mut v.render_section_header {
+            offset_node_events(hdr, event_offset);
+        }
+    }
     for child in &mut node.children {
         offset_node_events(child, event_offset);
     }
 }
 
 fn offset_node_slots(node: &mut JsxNodeIr, offset: usize) {
+    if let Some(v) = &mut node.virtual_list {
+        offset_expr_slots(&mut v.data_expr, offset);
+        if let Some(k) = &mut v.key_extractor {
+            offset_expr_slots(k, offset);
+        }
+        offset_node_slots(&mut v.render_item, offset);
+        if let Some(hdr) = &mut v.render_section_header {
+            offset_node_slots(hdr, offset);
+        }
+    }
     if let Some(slot) = &mut node.input_slot {
         *slot += offset;
     }

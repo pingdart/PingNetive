@@ -104,6 +104,7 @@ object PingNativeBridge {
     external fun nativeHasFocusedInput(handle: Long): Boolean
     external fun nativeTextInput(handle: Long, text: String): Boolean
     external fun nativeKeyDown(handle: Long, key: String): Boolean
+    external fun nativeAccessibilityJson(handle: Long): String
     external fun nativeDestroy(handle: Long)
 }
 
@@ -1598,6 +1599,128 @@ class PingNativeSurfaceView(context: Context) : View(context) {
 
     internal fun hasFocusedInputForTest(): Boolean =
         engineHandle != 0L && PingNativeBridge.nativeHasFocusedInput(engineHandle)
+
+    private var cachedA11yProvider: android.view.accessibility.AccessibilityNodeProvider? = null
+
+    override fun getAccessibilityNodeProvider(): android.view.accessibility.AccessibilityNodeProvider {
+        val existing = cachedA11yProvider
+        if (existing != null) return existing
+        val provider = object : android.view.accessibility.AccessibilityNodeProvider() {
+            override fun createAccessibilityNodeInfo(virtualViewId: Int): android.view.accessibility.AccessibilityNodeInfo? {
+                val handle = engineHandle
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                val items = parseAccessibilityNodes(handle)
+                if (virtualViewId == HOST_VIEW_ID) {
+                    val info = android.view.accessibility.AccessibilityNodeInfo.obtain(this@PingNativeSurfaceView)
+                    info.className = "dev.pingnative.PingNativeSurfaceView"
+                    info.packageName = context.packageName
+                    for (idx in items.indices) {
+                        info.addChild(this@PingNativeSurfaceView, idx + 1)
+                    }
+                    return info
+                }
+                val idx = virtualViewId - 1
+                if (idx < 0 || idx >= items.size) return null
+                val item = items[idx]
+                val info = android.view.accessibility.AccessibilityNodeInfo.obtain()
+                info.setSource(this@PingNativeSurfaceView, virtualViewId)
+                info.setParent(this@PingNativeSurfaceView)
+                info.packageName = context.packageName
+                info.className = when (item.role) {
+                    "Button", "Hyperlink" -> "android.widget.Button"
+                    "Edit" -> "android.widget.EditText"
+                    "List" -> "android.widget.ListView"
+                    "DataGrid" -> "android.widget.GridView"
+                    else -> "android.widget.TextView"
+                }
+                info.contentDescription = item.name
+                info.text = item.name
+                info.isClickable = item.clickable
+                info.isFocusable = item.clickable || item.role == "Edit" || item.role == "ListItem"
+                info.isFocused = item.focused
+                if (item.clickable) {
+                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
+                }
+                if (item.role == "List" && item.setSize > 0) {
+                    info.collectionInfo = android.view.accessibility.AccessibilityNodeInfo.CollectionInfo.obtain(item.setSize, 1, false)
+                } else if (item.role == "ListItem" && item.posInSet > 0) {
+                    info.collectionItemInfo = android.view.accessibility.AccessibilityNodeInfo.CollectionItemInfo.obtain(item.posInSet - 1, 1, 0, 1, false)
+                }
+                val bounds = android.graphics.Rect(
+                    (item.x * density).toInt(),
+                    (item.y * density).toInt(),
+                    ((item.x + item.w) * density).toInt(),
+                    ((item.y + item.h) * density).toInt()
+                )
+                info.setBoundsInParent(bounds)
+                val loc = IntArray(2)
+                getLocationOnScreen(loc)
+                info.setBoundsInScreen(android.graphics.Rect(bounds.left + loc[0], bounds.top + loc[1], bounds.right + loc[0], bounds.bottom + loc[1]))
+                return info
+            }
+
+            override fun performAction(virtualViewId: Int, action: Int, arguments: android.os.Bundle?): Boolean {
+                if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK && virtualViewId > 0) {
+                    val items = parseAccessibilityNodes(engineHandle)
+                    val idx = virtualViewId - 1
+                    if (idx in items.indices) {
+                        val item = items[idx]
+                        if (PingNativeBridge.nativeTouchDown(engineHandle, item.x + item.w / 2f, item.y + item.h / 2f)) {
+                            invalidate()
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+        }
+        cachedA11yProvider = provider
+        return provider
+    }
+
+    private data class A11yItem(
+        val id: Int,
+        val role: String,
+        val name: String,
+        val x: Float,
+        val y: Float,
+        val w: Float,
+        val h: Float,
+        val focused: Boolean,
+        val clickable: Boolean,
+        val posInSet: Int,
+        val setSize: Int,
+    )
+
+    private fun parseAccessibilityNodes(handle: Long): List<A11yItem> {
+        if (handle == 0L) return emptyList()
+        return try {
+            val raw = PingNativeBridge.nativeAccessibilityJson(handle)
+            val arr = org.json.JSONArray(raw)
+            val out = ArrayList<A11yItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                out.add(
+                    A11yItem(
+                        id = obj.optInt("id"),
+                        role = obj.optString("role", "Text"),
+                        name = obj.optString("name", ""),
+                        x = obj.optDouble("x", 0.0).toFloat(),
+                        y = obj.optDouble("y", 0.0).toFloat(),
+                        w = obj.optDouble("w", 0.0).toFloat(),
+                        h = obj.optDouble("h", 0.0).toFloat(),
+                        focused = obj.optBoolean("focused", false),
+                        clickable = obj.optBoolean("clickable", false),
+                        posInSet = obj.optInt("posInSet", 0),
+                        setSize = obj.optInt("setSize", 0),
+                    )
+                )
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()

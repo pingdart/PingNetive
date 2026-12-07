@@ -1,14 +1,14 @@
 # PingNative Quickstart (`QUICKSTART.md`)
 
-Get started with **PingNative `v0.1.0-alpha.4` (Developer Preview)** in under five minutes.
+Get started with **PingNative `v0.1.0-alpha.5` (Developer Preview)** in under five minutes.
 
 ## 1. Scaffold or Inspect an App
 
-From the PingNative monorepo (or using `@pingnative/cli` & `create-pingnative-app` `0.1.0-alpha.4` tarballs/packages):
+From the PingNative monorepo (or using `@pingnative/cli` & `create-pingnative-app` `0.1.0-alpha.5` tarballs/packages):
 
 ```bash
 # Option A: Scaffold a new project
-npx create-pingnative-app@0.1.0-alpha.4 my-app
+npx create-pingnative-app@0.1.0-alpha.5 my-app
 cd my-app
 pnpm install
 
@@ -89,4 +89,5 @@ cargo run --release -p pingnative-cli -- build android --app examples/my-app --a
 
 ```bash
 cargo run --release -p pingnative-cli -- bench --app examples/my-app
+cargo run --release -p pingnative-cli -- bench --app examples/my-app --sustained --sustained-secs 60
 ```

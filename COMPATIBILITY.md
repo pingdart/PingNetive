@@ -1,6 +1,6 @@
 # Next.js Compatibility & Migration Guide (`COMPATIBILITY.md`)
 
-PingNative compiles a structured **TypeScript / React / Next.js App Router** subset into standalone native binaries while running standard **Next.js (`next build`)** for Web. Complete 100% React DOM / Next.js parity is **not claimed** in `v0.1.0-alpha.4`.
+PingNative compiles a structured **TypeScript / React / Next.js App Router** subset into standalone native binaries while running standard **Next.js (`next build`)** for Web. Complete 100% React DOM / Next.js parity is **not claimed** in `v0.1.0-alpha.5`.
 
 ## Inspecting & Migrating an Existing Next.js App (`check`, `inspect`, `migrate`)
 
@@ -24,10 +24,10 @@ Diagnostics classify every route, hook, package import, browser API, and CSS fea
 | `web-only` | Server API route (`route.ts`), `next/headers`, `next/server`, SSR-only construct | Runs in Next.js Web; skipped on standalone client native targets |
 | `unsupported` | Unsupported construct (`eval()`, DOM libraries using `document.*`/`window.*`, CSS-in-JS runtime, unsupported loops/classes) | Rejected/flagged during `check` or `compile` |
 
-## Supported Subset (`v0.1.0-alpha.4`)
+## Supported Subset (`v0.1.0-alpha.5`)
 
 - **App Router**: `app/**/page.tsx`, nested `app/**/layout.tsx`, dynamic routes (`app/customers/[id]/page.tsx`), `app/api/**/route.ts` (Web-only server routes), `Link` from `next/link`, `useRouter`, `useParams`, `useSearchParams`, `usePathname` from `next/navigation`.
-- **React Hooks & Components**: Function components (imported and same-module helpers), typed/destructured props and forwarded `on*` callback props (`onSelect`, `onClick`), custom `use*` hooks, `useState`, `useEffect` (with dependency arrays and cleanup), `useReducer`, `useRef`, `useMemo`, `useCallback`, and `createContext(defaultValue)` + `useContext(Ctx)` + reactive dynamic & nested `<Context.Provider value={...}>` overrides.
+- **React Hooks, Virtualization & Components**: Function components (imported and same-module helpers), typed/destructured props and forwarded `on*` callback props (`onSelect`, `onClick`), **lazy virtualized containers (`<VirtualList>`, `<VirtualGrid>`, `<SectionList>` from `@pingnative/core`)**, custom `use*` hooks, `useState`, `useEffect` (with dependency arrays and cleanup), `useReducer`, `useRef`, `useMemo`, `useCallback`, and `createContext(defaultValue)` + `useContext(Ctx)` + reactive dynamic & nested `<Context.Provider value={...}>` overrides.
 - **Control Flow & Expressions**: Ternaries (`?:`), `&&`/`||`, `??`, `.map()`, `.filter()`, `.reduce()`, `.find()`, `.some()`, `.every()`, `.includes()`, `.join()`, template literals, `async`/`await`, `try`/`catch`/`finally`.
 - **Styling (`PingCSS`)**: Core Tailwind utility subset (`flex`, `flex-col`, `grid`, `gap-*`, `p-*`/`px-*`/`py-*`, `m-*`, `w-*`, `h-*`, `bg-*`, `text-*`, `rounded-*`, `border*`, `shadow-*`, `font-*`, `items-*`, `justify-*`).
 - **Native Modules (`@pingnative/core`)**: Import lowercase `native` (`native.filesystem`, `native.secureStorage`, `native.fetch`, `native.device`, `native.battery`, `native.network`, `native.clipboard`, `native.dialog`, `native.notifications`, `native.filePicker`, `native.camera`, `native.microphone`, `native.audioPlayer`, `native.geolocation`, `native.bluetoothLE`, `native.biometrics`, `native.contacts`, `native.share`, `native.backgroundTask`, `native.permissions`, `native.haptics`).

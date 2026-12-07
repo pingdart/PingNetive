@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use pingnative_runtime::{EventId, NativeApp, RenderNode, StateStore, StateValue};
+use pingnative_runtime::{
+    EventId, NativeApp, RenderNode, StateStore, StateValue, VirtualItemBuilder, VirtualKind,
+    VirtualSpec,
+};
 
 use crate::ir::{
     ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, ExprIr, HandlerActionIr, JsxNodeIr,
@@ -321,6 +324,127 @@ fn build_render_node(
     }
     if let Some(bar) = &ir.system_bar {
         node = node.with_system_bar(bar.clone());
+    }
+
+    if let Some(virt) = &ir.virtual_list {
+        use std::hash::{Hash, Hasher};
+        let raw_data = eval_expr_env(&virt.data_expr, state, env);
+        let mut items = Vec::new();
+        let mut sec_meta = Vec::new();
+        let mut sec_objs = Vec::new();
+        if virt.kind == VirtualKind::SectionList {
+            for sec in raw_data.items() {
+                let start = items.len();
+                let sec_items = sec.get_prop("data");
+                let title = sec.get_prop("title").display();
+                let cnt = sec_items.items().len();
+                items.extend_from_slice(sec_items.items());
+                sec_meta.push((title, start, cnt));
+                sec_objs.push(sec.clone());
+            }
+        } else {
+            items.extend_from_slice(raw_data.items());
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        items.len().hash(&mut h);
+        for sample in items.iter().take(4).chain(items.iter().rev().take(4)) {
+            sample.display().hash(&mut h);
+        }
+        let total_count = items.len();
+
+        struct InterpVirtualBuilder {
+            virt: crate::ir::JsxVirtualIr,
+            items: Vec<StateValue>,
+            sections: Vec<StateValue>,
+            state: StateStore,
+            nav_routes: Vec<String>,
+            active_route: Option<String>,
+        }
+        impl VirtualItemBuilder for InterpVirtualBuilder {
+            fn render_item(&self, index: usize) -> RenderNode {
+                let mut local_env = EvalEnv::default();
+                let item = self.items.get(index).cloned().unwrap_or(StateValue::Null);
+                local_env.push(self.virt.item_var.clone(), item);
+                if let Some(iv) = &self.virt.index_var {
+                    local_env.push(iv.clone(), StateValue::Int(index as i64));
+                }
+                let nav_opt = if self.nav_routes.is_empty() {
+                    None
+                } else {
+                    Some((self.nav_routes.as_slice(), self.active_route.as_deref()))
+                };
+                build_render_node(
+                    &self.virt.render_item,
+                    &self.state,
+                    &mut local_env,
+                    nav_opt,
+                    Some(index),
+                )
+            }
+
+            fn item_key(&self, index: usize) -> String {
+                if let Some(kexpr) = &self.virt.key_extractor {
+                    let mut local_env = EvalEnv::default();
+                    let item = self.items.get(index).cloned().unwrap_or(StateValue::Null);
+                    local_env.push(self.virt.item_var.clone(), item);
+                    if let Some(iv) = &self.virt.index_var {
+                        local_env.push(iv.clone(), StateValue::Int(index as i64));
+                    }
+                    eval_expr_env(kexpr, &self.state, &mut local_env).display()
+                } else {
+                    index.to_string()
+                }
+            }
+
+            fn section_header(&self, section_idx: usize, title: &str) -> RenderNode {
+                if let Some(hdr) = &self.virt.render_section_header {
+                    let mut local_env = EvalEnv::default();
+                    let s_var = self
+                        .virt
+                        .section_var
+                        .clone()
+                        .unwrap_or_else(|| "section".into());
+                    let s_val = self
+                        .sections
+                        .get(section_idx)
+                        .cloned()
+                        .unwrap_or(StateValue::Null);
+                    local_env.push(s_var, s_val);
+                    return build_render_node(hdr, &self.state, &mut local_env, None, None);
+                }
+                RenderNode::element(
+                    900_000 + section_idx as u32,
+                    "div",
+                    "px-3 py-2 bg-slate-100 text-xs font-bold text-slate-700",
+                )
+                .with_text(title)
+            }
+        }
+
+        let nav_routes = nav.map(|(r, _)| r.to_vec()).unwrap_or_default();
+        let active_route = nav.and_then(|(_, a)| a.map(str::to_string));
+        node = node.with_virtual(VirtualSpec {
+            kind: virt.kind,
+            total_count,
+            estimated_item_size: virt.estimated_item_size,
+            overscan: virt.overscan,
+            horizontal: virt.horizontal,
+            columns: virt.columns,
+            gap: virt.gap,
+            end_reached_threshold: virt.end_reached_threshold,
+            on_end_reached: virt.on_end_reached.map(EventId),
+            scroll_id: node_id,
+            builder_sig: h.finish(),
+            sections: sec_meta,
+            builder: std::sync::Arc::new(InterpVirtualBuilder {
+                virt: virt.clone(),
+                items,
+                sections: sec_objs,
+                state: state.snapshot_for_render(),
+                nav_routes,
+                active_route,
+            }),
+        });
     }
 
     let mut children = Vec::new();

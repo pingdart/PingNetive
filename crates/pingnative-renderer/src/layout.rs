@@ -1,5 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -39,34 +39,197 @@ pub struct LayoutPerfMetrics {
     pub wrap_cache_len: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct TextMeasureKey {
+struct TextCacheEntry {
     text: String,
     size_tenths: u32,
     bold: bool,
     family: Option<String>,
     scale_centi: u32,
+    value: (f32, f32),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct WrapCacheKey {
+struct BoundedTextCache {
+    buckets: HashMap<u64, Vec<TextCacheEntry>>,
+    order: VecDeque<u64>,
+    len: usize,
+}
+
+impl BoundedTextCache {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buckets: HashMap::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
+            len: 0,
+        }
+    }
+
+    fn get(
+        &self,
+        hash: u64,
+        text: &str,
+        size_tenths: u32,
+        bold: bool,
+        family: Option<&str>,
+        scale_centi: u32,
+    ) -> Option<(f32, f32)> {
+        let bucket = self.buckets.get(&hash)?;
+        bucket
+            .iter()
+            .find(|e| {
+                e.size_tenths == size_tenths
+                    && e.bold == bold
+                    && e.scale_centi == scale_centi
+                    && e.family.as_deref() == family
+                    && e.text == text
+            })
+            .map(|e| e.value)
+    }
+
+    fn insert(&mut self, hash: u64, entry: TextCacheEntry) {
+        if self.len >= TEXT_CACHE_CAP {
+            if let Some(old_hash) = self.order.pop_front() {
+                if let Some(bucket) = self.buckets.get_mut(&old_hash) {
+                    if !bucket.is_empty() {
+                        bucket.remove(0);
+                        self.len = self.len.saturating_sub(1);
+                    }
+                    if bucket.is_empty() {
+                        self.buckets.remove(&old_hash);
+                    }
+                }
+            }
+        }
+        self.buckets.entry(hash).or_default().push(entry);
+        self.order.push_back(hash);
+        self.len += 1;
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.order.clear();
+        self.len = 0;
+    }
+}
+
+struct WrapCacheEntry {
     text: String,
     max_w_tenths: i32,
     size_tenths: u32,
     bold: bool,
     family: Option<String>,
     scale_centi: u32,
+    value: Vec<String>,
 }
 
-static TEXT_MEASURE_CACHE: OnceLock<Mutex<HashMap<TextMeasureKey, (f32, f32)>>> = OnceLock::new();
-static WRAP_TEXT_CACHE: OnceLock<Mutex<HashMap<WrapCacheKey, Vec<String>>>> = OnceLock::new();
-
-fn text_cache() -> &'static Mutex<HashMap<TextMeasureKey, (f32, f32)>> {
-    TEXT_MEASURE_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(256)))
+struct BoundedWrapCache {
+    buckets: HashMap<u64, Vec<WrapCacheEntry>>,
+    order: VecDeque<u64>,
+    len: usize,
 }
 
-fn wrap_cache() -> &'static Mutex<HashMap<WrapCacheKey, Vec<String>>> {
-    WRAP_TEXT_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(128)))
+impl BoundedWrapCache {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buckets: HashMap::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
+            len: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get(
+        &self,
+        hash: u64,
+        text: &str,
+        max_w_tenths: i32,
+        size_tenths: u32,
+        bold: bool,
+        family: Option<&str>,
+        scale_centi: u32,
+    ) -> Option<&Vec<String>> {
+        let bucket = self.buckets.get(&hash)?;
+        bucket
+            .iter()
+            .find(|e| {
+                e.max_w_tenths == max_w_tenths
+                    && e.size_tenths == size_tenths
+                    && e.bold == bold
+                    && e.scale_centi == scale_centi
+                    && e.family.as_deref() == family
+                    && e.text == text
+            })
+            .map(|e| &e.value)
+    }
+
+    fn insert(&mut self, hash: u64, entry: WrapCacheEntry) {
+        if self.len >= WRAP_CACHE_CAP {
+            if let Some(old_hash) = self.order.pop_front() {
+                if let Some(bucket) = self.buckets.get_mut(&old_hash) {
+                    if !bucket.is_empty() {
+                        bucket.remove(0);
+                        self.len = self.len.saturating_sub(1);
+                    }
+                    if bucket.is_empty() {
+                        self.buckets.remove(&old_hash);
+                    }
+                }
+            }
+        }
+        self.buckets.entry(hash).or_default().push(entry);
+        self.order.push_back(hash);
+        self.len += 1;
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.order.clear();
+        self.len = 0;
+    }
+}
+
+static TEXT_MEASURE_CACHE: OnceLock<Mutex<BoundedTextCache>> = OnceLock::new();
+static WRAP_TEXT_CACHE: OnceLock<Mutex<BoundedWrapCache>> = OnceLock::new();
+
+fn text_cache() -> &'static Mutex<BoundedTextCache> {
+    TEXT_MEASURE_CACHE.get_or_init(|| Mutex::new(BoundedTextCache::with_capacity(256)))
+}
+
+fn wrap_cache() -> &'static Mutex<BoundedWrapCache> {
+    WRAP_TEXT_CACHE.get_or_init(|| Mutex::new(BoundedWrapCache::with_capacity(128)))
+}
+
+fn hash_text_lookup(
+    text: &str,
+    size_tenths: u32,
+    bold: bool,
+    family: Option<&str>,
+    scale_centi: u32,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    size_tenths.hash(&mut h);
+    bold.hash(&mut h);
+    family.hash(&mut h);
+    scale_centi.hash(&mut h);
+    h.finish()
+}
+
+fn hash_wrap_lookup(
+    text: &str,
+    max_w_tenths: i32,
+    size_tenths: u32,
+    bold: bool,
+    family: Option<&str>,
+    scale_centi: u32,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    max_w_tenths.hash(&mut h);
+    size_tenths.hash(&mut h);
+    bold.hash(&mut h);
+    family.hash(&mut h);
+    scale_centi.hash(&mut h);
+    h.finish()
 }
 
 fn quantize_tenths(v: f32) -> i32 {
@@ -119,8 +282,8 @@ pub fn reset_layout_perf_metrics() {
 }
 
 pub fn layout_perf_metrics() -> LayoutPerfMetrics {
-    let text_cache_len = text_cache().lock().map(|g| g.len()).unwrap_or(0);
-    let wrap_cache_len = wrap_cache().lock().map(|g| g.len()).unwrap_or(0);
+    let text_cache_len = text_cache().lock().map(|g| g.len).unwrap_or(0);
+    let wrap_cache_len = wrap_cache().lock().map(|g| g.len).unwrap_or(0);
     LayoutPerfMetrics {
         layout_passes: METRIC_LAYOUT_PASSES.load(Ordering::Relaxed),
         text_cache_hits: METRIC_TEXT_HITS.load(Ordering::Relaxed),
@@ -171,6 +334,10 @@ pub struct LayoutNode {
     pub on_submit: Option<EventId>,
     pub is_password: bool,
     pub placeholder: Option<String>,
+    pub virtual_scroll_id: Option<u32>,
+    pub a11y_role: Option<String>,
+    pub a11y_set_size: Option<usize>,
+    pub a11y_pos_in_set: Option<usize>,
     pub children: Vec<LayoutNode>,
 }
 
@@ -184,15 +351,11 @@ pub fn estimate_text_size_for_font(
     bold: bool,
     font_family: Option<&str>,
 ) -> (f32, f32) {
-    let key = TextMeasureKey {
-        text: text.to_string(),
-        size_tenths: quantize_tenths(font_size).max(1) as u32,
-        bold,
-        family: font_family.map(str::to_string),
-        scale_centi: DISPLAY_SCALE_CENTI.load(Ordering::Relaxed),
-    };
+    let size_tenths = quantize_tenths(font_size).max(1) as u32;
+    let scale_centi = DISPLAY_SCALE_CENTI.load(Ordering::Relaxed);
+    let h = hash_text_lookup(text, size_tenths, bold, font_family, scale_centi);
     if let Ok(guard) = text_cache().lock() {
-        if let Some(&cached) = guard.get(&key) {
+        if let Some(cached) = guard.get(h, text, size_tenths, bold, font_family, scale_centi) {
             METRIC_TEXT_HITS.fetch_add(1, Ordering::Relaxed);
             return cached;
         }
@@ -201,10 +364,17 @@ pub fn estimate_text_size_for_font(
 
     let computed = estimate_text_size_uncached(text, font_size, bold, font_family);
     if let Ok(mut guard) = text_cache().lock() {
-        if guard.len() >= TEXT_CACHE_CAP {
-            guard.clear();
-        }
-        guard.insert(key, computed);
+        guard.insert(
+            h,
+            TextCacheEntry {
+                text: text.to_string(),
+                size_tenths,
+                bold,
+                family: font_family.map(str::to_string),
+                scale_centi,
+                value: computed,
+            },
+        );
     }
     computed
 }
@@ -301,16 +471,27 @@ pub fn wrap_text_for_font(
     if text.is_empty() || max_width <= 0.0 {
         return vec![text.to_string()];
     }
-    let wrap_key = WrapCacheKey {
-        text: text.to_string(),
-        max_w_tenths: quantize_tenths(max_width),
-        size_tenths: quantize_tenths(font_size).max(1) as u32,
+    let max_w_tenths = quantize_tenths(max_width);
+    let size_tenths = quantize_tenths(font_size).max(1) as u32;
+    let scale_centi = DISPLAY_SCALE_CENTI.load(Ordering::Relaxed);
+    let h = hash_wrap_lookup(
+        text,
+        max_w_tenths,
+        size_tenths,
         bold,
-        family: font_family.map(str::to_string),
-        scale_centi: DISPLAY_SCALE_CENTI.load(Ordering::Relaxed),
-    };
+        font_family,
+        scale_centi,
+    );
     if let Ok(guard) = wrap_cache().lock() {
-        if let Some(cached) = guard.get(&wrap_key) {
+        if let Some(cached) = guard.get(
+            h,
+            text,
+            max_w_tenths,
+            size_tenths,
+            bold,
+            font_family,
+            scale_centi,
+        ) {
             METRIC_WRAP_HITS.fetch_add(1, Ordering::Relaxed);
             return cached.clone();
         }
@@ -319,10 +500,18 @@ pub fn wrap_text_for_font(
 
     let computed = wrap_text_uncached(text, max_width, font_size, bold, font_family);
     if let Ok(mut guard) = wrap_cache().lock() {
-        if guard.len() >= WRAP_CACHE_CAP {
-            guard.clear();
-        }
-        guard.insert(wrap_key, computed.clone());
+        guard.insert(
+            h,
+            WrapCacheEntry {
+                text: text.to_string(),
+                max_w_tenths,
+                size_tenths,
+                bold,
+                family: font_family.map(str::to_string),
+                scale_centi,
+                value: computed.clone(),
+            },
+        );
     }
     computed
 }
@@ -435,6 +624,21 @@ fn compute_node_signature(node: &RenderNode, mut table: Option<&mut HashMap<usiz
     node.on_submit.hash(&mut h);
     node.is_password.hash(&mut h);
     node.placeholder.hash(&mut h);
+    if let Some(v) = &node.virtual_spec {
+        1u8.hash(&mut h);
+        v.kind.hash(&mut h);
+        v.total_count.hash(&mut h);
+        v.estimated_item_size.to_bits().hash(&mut h);
+        v.overscan.hash(&mut h);
+        v.horizontal.hash(&mut h);
+        v.columns.hash(&mut h);
+        v.gap.to_bits().hash(&mut h);
+        v.scroll_id.hash(&mut h);
+        v.builder_sig.hash(&mut h);
+        v.sections.hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
     node.children.len().hash(&mut h);
     for child in &node.children {
         let child_sig = compute_node_signature(child, table.as_deref_mut());
@@ -555,6 +759,7 @@ fn resolve_inherited_styles(
         is_password: node.is_password,
         placeholder: node.placeholder.clone(),
         system_bar: node.system_bar.clone(),
+        virtual_spec: node.virtual_spec.clone(),
         children,
     }
 }
@@ -737,8 +942,11 @@ fn measure_intrinsic_uncached(
             }
         });
 
-    let flow_children: Vec<&RenderNode> =
-        node.children.iter().filter(|c| is_flow_child(c)).collect();
+    let flow_children: Vec<&RenderNode> = if node.children.is_empty() {
+        Vec::new()
+    } else {
+        node.children.iter().filter(|c| is_flow_child(c)).collect()
+    };
     if flow_children.is_empty() {
         let mut w = explicit_w.unwrap_or_else(|| {
             let nat = text_w + pad_w;
@@ -952,6 +1160,10 @@ fn layout_node(
             on_submit: None,
             is_password: false,
             placeholder: None,
+            virtual_scroll_id: None,
+            a11y_role: None,
+            a11y_set_size: None,
+            a11y_pos_in_set: None,
             children: Vec::new(),
         };
     }
@@ -1022,9 +1234,41 @@ fn layout_node(
     let inner_w = (width - node.style.padding.horizontal()).max(0.0);
     let inner_h = (height - node.style.padding.vertical()).max(0.0);
 
-    let children = layout_children(
+    let mut children = layout_children(
         node, x, y, width, height, inner_x, inner_y, inner_w, inner_h, viewport_w, viewport_h, ctx,
     );
+
+    let (virtual_scroll_id, a11y_role, a11y_set_size) = if let Some(v) = &node.virtual_spec {
+        let role = match v.kind {
+            pingnative_runtime::VirtualKind::List => "list",
+            pingnative_runtime::VirtualKind::Grid => "grid",
+            pingnative_runtime::VirtualKind::SectionList => "list",
+        };
+        if let Some(win) = children.first_mut() {
+            let mut item_pos = 1usize;
+            for ch in &mut win.children {
+                if ch.tag == "__section_header" {
+                    ch.a11y_role = Some("heading".into());
+                } else {
+                    if ch.a11y_role.is_none() {
+                        ch.a11y_role = Some("listitem".into());
+                    }
+                    ch.a11y_set_size = Some(v.total_count);
+                    ch.a11y_pos_in_set = Some(item_pos);
+                    item_pos += 1;
+                }
+            }
+        }
+        (
+            Some(v.scroll_id),
+            Some(role.to_string()),
+            Some(v.total_count),
+        )
+    } else if node.tag == "__section_header" {
+        (None, Some("sectionheader".to_string()), None)
+    } else {
+        (None, None, None)
+    };
 
     let result = LayoutNode {
         id: node.id,
@@ -1046,6 +1290,10 @@ fn layout_node(
         on_submit: node.on_submit,
         is_password: node.is_password,
         placeholder: node.placeholder.clone(),
+        virtual_scroll_id,
+        a11y_role,
+        a11y_set_size,
+        a11y_pos_in_set: None,
         children,
     };
     if sig != 0 && ctx.prev_subtrees.is_some() && ctx.next_subtrees.len() < SUBTREE_CACHE_CAP {

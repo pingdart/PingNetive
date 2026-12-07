@@ -630,6 +630,19 @@ impl NativeRuntime {
             self.enqueue("permissions", "request", module, None);
             return StateValue::Text(mod_caps.permission_status.as_str().to_string());
         }
+        if method == "cancel" && (module != "vibration" || !arg.trim().is_empty()) {
+            let trimmed = arg.trim();
+            let req_id = trimmed
+                .parse::<u64>()
+                .ok()
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("pn_req_")
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            return StateValue::Bool(req_id != 0 && self.cancel_async(req_id));
+        }
         if !caps.implemented {
             let err = format!(
                 "UNSUPPORTED: native.{module}.{method} is not yet implemented on {}",
@@ -1024,17 +1037,14 @@ impl NativeRuntime {
                 }
                 #[cfg(target_os = "linux")]
                 if os.target == CompileTarget::Linux {
-                    return match linux::camera_probe() {
-                        Ok(json) => {
-                            self.last_result = json.clone();
-                            self.last_error = None;
-                            StateValue::Text(json)
-                        }
-                        Err(e) => {
-                            self.last_error = Some(e.clone());
-                            StateValue::Text(e)
-                        }
+                    let probe_note = linux::camera_probe().err().unwrap_or_default();
+                    let err = if probe_note.is_empty() {
+                        "UNSUPPORTED: Linux V4L2 camera capture is not implemented (device probe only)".to_string()
+                    } else {
+                        probe_note
                     };
+                    self.last_error = Some(err.clone());
+                    return StateValue::Text(err);
                 }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
@@ -1867,10 +1877,7 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "audioRecorder"
                 | "audioPlayer"
                 | "bluetooth"
-                | "bluetoothLE"
                 | "biometrics"
-                | "notifications"
-                | "localNotifications"
                 | "backgroundTask"
                 | "permissions"
                 | "filesystem"
@@ -1989,7 +1996,6 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "filePicker"
                 | "notifications"
                 | "localNotifications"
-                | "camera"
                 | "microphone"
                 | "audioRecorder"
                 | "audioPlayer"
@@ -2105,14 +2111,7 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
         (CompileTarget::Ios, "filePicker", m) => {
             matches!(m, "pickFile" | "pickMultiple" | "pickDirectory" | "pick")
         }
-        (
-            CompileTarget::MacOS
-            | CompileTarget::Ios
-            | CompileTarget::Android
-            | CompileTarget::Linux,
-            "camera",
-            m,
-        ) => {
+        (CompileTarget::MacOS | CompileTarget::Ios | CompileTarget::Android, "camera", m) => {
             matches!(m, "capture" | "hasFlash")
         }
         (CompileTarget::Android, "videoRecorder", m) => {
@@ -2133,12 +2132,14 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             CompileTarget::MacOS
             | CompileTarget::Ios
             | CompileTarget::Android
-            | CompileTarget::Windows
-            | CompileTarget::Linux,
+            | CompileTarget::Windows,
             "audioPlayer",
             m,
         ) => {
             matches!(m, "play" | "pause" | "stop" | "seek" | "setVolume")
+        }
+        (CompileTarget::Linux, "audioPlayer", m) => {
+            matches!(m, "play" | "stop")
         }
         (CompileTarget::MacOS | CompileTarget::Ios | CompileTarget::Android, "geolocation", m) => {
             matches!(m, "getCurrentPosition")
@@ -2147,33 +2148,28 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             CompileTarget::MacOS
             | CompileTarget::Ios
             | CompileTarget::Android
-            | CompileTarget::Windows
             | CompileTarget::Linux,
             "bluetoothLE",
             m,
         ) => {
             matches!(m, "isEnabled" | "scan")
         }
-        (
-            CompileTarget::MacOS
-            | CompileTarget::Android
-            | CompileTarget::Windows
-            | CompileTarget::Linux,
-            "bluetooth",
-            m,
-        ) => {
+        (CompileTarget::MacOS | CompileTarget::Android | CompileTarget::Linux, "bluetooth", m) => {
             matches!(m, "isEnabled" | "scan")
         }
+        (CompileTarget::Windows, "bluetooth", m) => m == "isEnabled",
         (
             CompileTarget::MacOS
             | CompileTarget::Ios
             | CompileTarget::Android
-            | CompileTarget::Windows
             | CompileTarget::Linux,
             "biometrics" | "faceID" | "touchID" | "fingerprint",
             m,
         ) => {
             matches!(m, "authenticate" | "getBiometryType")
+        }
+        (CompileTarget::Windows, "biometrics" | "faceID" | "touchID" | "fingerprint", m) => {
+            m == "getBiometryType"
         }
         (CompileTarget::MacOS | CompileTarget::Ios | CompileTarget::Android, "contacts", m) => {
             m == "getAll"
@@ -2200,10 +2196,7 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             matches!(m, "register" | "finish")
         }
         (
-            CompileTarget::MacOS
-            | CompileTarget::Ios
-            | CompileTarget::Android
-            | CompileTarget::Windows,
+            CompileTarget::MacOS | CompileTarget::Ios | CompileTarget::Android,
             "notifications" | "localNotifications",
             m,
         ) => {
@@ -4008,7 +4001,7 @@ mod win32 {
         if !bluetooth_is_enabled() {
             return Err("UNAVAILABLE: No active Windows Bluetooth radio detected".into());
         }
-        Ok("[]".into())
+        Err("UNSUPPORTED: Windows BLE GATT advertisement scan requires WinRT BluetoothLEAdvertisementWatcher".into())
     }
 
     pub fn biometrics_type() -> String {
@@ -4050,9 +4043,11 @@ mod win32 {
         Err("UNAVAILABLE: Interactive WinBioVerify prompt requires HWND session".into())
     }
 
-    pub fn notify(title: &str, message: &str) -> Result<(), String> {
-        alert(title, message);
-        Ok(())
+    pub fn notify(_title: &str, _message: &str) -> Result<(), String> {
+        Err(
+            "UNSUPPORTED: Windows toast notifications require WinRT ToastNotificationManager"
+                .into(),
+        )
     }
 
     pub fn background_begin(task_id: &str) -> Result<(), String> {
@@ -4812,6 +4807,13 @@ mod tests {
         let req2 = rt.enqueue("dialog", "prompt", "Enter:", Some(1));
         assert!(rt.cancel_async(req2));
         assert_eq!(rt.in_flight_count(), 0);
+
+        let req3 = rt.enqueue("http", "fetch", "https://example.com", Some(2));
+        assert_eq!(
+            rt.call_module(&os, "http", "cancel", &format!("pn_req_{req3}")),
+            StateValue::Bool(true)
+        );
+        assert_eq!(rt.in_flight_count(), 0);
         let _ = os;
     }
 
@@ -4824,6 +4826,26 @@ mod tests {
         assert!(!is_module_available(CompileTarget::Windows, "network"));
         assert!(!is_module_available(CompileTarget::Windows, "geolocation"));
         assert!(!is_module_available(CompileTarget::Windows, "camera"));
+        assert!(!is_module_available(CompileTarget::Windows, "bluetoothLE"));
+        assert!(!is_module_available(
+            CompileTarget::Windows,
+            "notifications"
+        ));
+        assert!(
+            get_method_capabilities(CompileTarget::Windows, "bluetooth", "isEnabled").implemented
+        );
+        assert!(!get_method_capabilities(CompileTarget::Windows, "bluetooth", "scan").implemented);
+        assert!(
+            get_method_capabilities(CompileTarget::Windows, "biometrics", "getBiometryType")
+                .implemented
+        );
+        assert!(
+            !get_method_capabilities(CompileTarget::Windows, "biometrics", "authenticate")
+                .implemented
+        );
+        assert!(!get_method_capabilities(CompileTarget::Linux, "camera", "capture").implemented);
+        assert!(get_method_capabilities(CompileTarget::Linux, "audioPlayer", "play").implemented);
+        assert!(!get_method_capabilities(CompileTarget::Linux, "audioPlayer", "seek").implemented);
         assert!(
             get_method_capabilities(CompileTarget::Windows, "filePicker", "pickFile").available
         );
