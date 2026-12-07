@@ -925,9 +925,13 @@ object PingNativeNativeFeatures {
         onResult: ((ok: Boolean, valueText: String, errorText: String?) -> Unit)?,
     ) {
         val hasHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val bmgr = context.getSystemService(BiometricManager::class.java)
-            @Suppress("DEPRECATION")
-            bmgr?.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS
+            try {
+                val bmgr = context.getSystemService(BiometricManager::class.java)
+                @Suppress("DEPRECATION")
+                bmgr?.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS
+            } catch (_: SecurityException) {
+                false
+            }
         } else {
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)
         }

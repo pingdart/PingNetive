@@ -170,8 +170,11 @@ jobs:
         shell: pwsh
         run: |
           $exe = Get-ChildItem examples/my-app/.pingnative/windows/*.exe | Select-Object -First 1
+          if (-not $exe) { throw "No Windows EXE found under examples/my-app/.pingnative/windows/" }
+          $env:PINGNATIVE_SMOKE_TEST = "1"
           $env:PINGNATIVE_SMOKE_EXIT_MS = "700"
-          & $exe.FullName
+          $proc = Start-Process -FilePath $exe.FullName -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Windows EXE exited with code $($proc.ExitCode)" }
 
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4

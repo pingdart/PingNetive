@@ -34,6 +34,8 @@ pub struct VirtualScrollState {
     pub total_count: usize,
     pub kind: VirtualKind,
     pub row_keys: Vec<(usize, String)>,
+    pub last_builder_sig: u64,
+    pub focused_item_key: Option<String>,
 }
 
 impl Default for VirtualScrollState {
@@ -56,6 +58,8 @@ impl Default for VirtualScrollState {
             total_count: 0,
             kind: VirtualKind::List,
             row_keys: Vec::new(),
+            last_builder_sig: 0,
+            focused_item_key: None,
         }
     }
 }
@@ -296,6 +300,12 @@ fn materialize_rec(
         let vp_ext = if spec.horizontal { inner_w } else { inner_h };
 
         let vstate = states.entry(spec.scroll_id).or_default();
+        if spec.builder_sig != vstate.last_builder_sig {
+            vstate.delta_by_row.clear();
+            vstate.last_builder_sig = spec.builder_sig;
+        }
+        let total_rows = virtual_row_count(spec);
+        vstate.delta_by_row.retain(|&idx, _| idx < total_rows);
         vstate.horizontal = spec.horizontal;
         vstate.estimated_item_size = spec.estimated_item_size.max(8.0);
         vstate.columns = if spec.kind == VirtualKind::Grid {
@@ -307,6 +317,25 @@ fn materialize_rec(
         vstate.total_count = spec.total_count;
         vstate.kind = spec.kind;
         vstate.viewport_extent = vp_ext;
+        if let Some(fi) = vstate.focused_index {
+            if spec.total_count == 0 {
+                vstate.focused_index = None;
+                vstate.focused_item_key = None;
+            } else if let Some(prev_key) = vstate.focused_item_key.as_deref() {
+                if fi >= spec.total_count || spec.builder.item_key(fi) != prev_key {
+                    let clamped_end = spec.total_count.min(200);
+                    if let Some(new_idx) =
+                        (0..clamped_end).find(|&i| spec.builder.item_key(i) == prev_key)
+                    {
+                        vstate.focused_index = Some(new_idx);
+                    } else {
+                        vstate.focused_index = Some(fi.min(spec.total_count - 1));
+                    }
+                }
+            } else if fi >= spec.total_count {
+                vstate.focused_index = Some(spec.total_count - 1);
+            }
+        }
 
         let total_ext = total_virtual_extent(spec, vstate);
         vstate.total_content_extent = total_ext;
@@ -493,30 +522,34 @@ pub fn update_measured_heights_from_layout(
                     } else {
                         lnode.rect.height
                     };
-                    if measured > 1.0 && (measured - est).abs() > 0.5 {
-                        // Record key & row delta cleanly without mutating key_sizes borrow
-                        let mut h_map = std::mem::take(&mut vstate.key_sizes);
-                        let mut order = std::mem::take(&mut vstate.key_order);
-                        let mut deltas = std::mem::take(&mut vstate.delta_by_row);
-                        if !h_map.contains_key(key) {
-                            if h_map.len() >= KEY_SIZE_CAP {
-                                if let Some(old) = order.pop_front() {
-                                    h_map.remove(&old);
+                    if measured > 1.0 {
+                        if (measured - est).abs() > 0.5 {
+                            let mut h_map = std::mem::take(&mut vstate.key_sizes);
+                            let mut order = std::mem::take(&mut vstate.key_order);
+                            let mut deltas = std::mem::take(&mut vstate.delta_by_row);
+                            if !h_map.contains_key(key) {
+                                if h_map.len() >= KEY_SIZE_CAP {
+                                    if let Some(old) = order.pop_front() {
+                                        h_map.remove(&old);
+                                    }
+                                }
+                                order.push_back(key.clone());
+                            }
+                            h_map.insert(key.clone(), measured);
+                            let delta = measured - est;
+                            if deltas.len() >= DELTA_ROW_CAP && !deltas.contains_key(row_idx) {
+                                if let Some(&first_k) = deltas.keys().next() {
+                                    deltas.remove(&first_k);
                                 }
                             }
-                            order.push_back(key.clone());
+                            deltas.insert(*row_idx, delta);
+                            vstate.key_sizes = h_map;
+                            vstate.key_order = order;
+                            vstate.delta_by_row = deltas;
+                        } else {
+                            vstate.delta_by_row.remove(row_idx);
+                            vstate.key_sizes.insert(key.clone(), measured);
                         }
-                        h_map.insert(key.clone(), measured);
-                        let delta = measured - est;
-                        if deltas.len() >= DELTA_ROW_CAP && !deltas.contains_key(row_idx) {
-                            if let Some(&first_k) = deltas.keys().next() {
-                                deltas.remove(&first_k);
-                            }
-                        }
-                        deltas.insert(*row_idx, delta);
-                        vstate.key_sizes = h_map;
-                        vstate.key_order = order;
-                        vstate.delta_by_row = deltas;
                     }
                 }
             }

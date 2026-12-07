@@ -402,12 +402,20 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         .join("release")
                         .join("pingnative_desktop.exe");
                     if bin_src.is_file() {
+                        let base_name = sanitize_slug(&cfg.app_name, "pingnative");
+                        let windows_dir = app_dir.join(".pingnative").join("windows");
+                        fs::create_dir_all(&windows_dir).map_err(|e| e.to_string())?;
+                        let exe_dst = windows_dir.join(format!("{base_name}.exe"));
+                        fs::copy(&bin_src, &exe_dst).map_err(|e| e.to_string())?;
+                        bundle_desktop_assets(&app_dir, &windows_dir, &cfg)?;
+
+                        // Mirror to `.pingnative/desktop/` for backward compatibility with older scripts.
                         let desktop_dir = app_dir.join(".pingnative").join("desktop");
                         fs::create_dir_all(&desktop_dir).map_err(|e| e.to_string())?;
-                        let base_name = sanitize_slug(&cfg.app_name, "pingnative");
-                        let exe_dst = desktop_dir.join(format!("{base_name}.exe"));
-                        fs::copy(&bin_src, &exe_dst).map_err(|e| e.to_string())?;
+                        let desktop_exe = desktop_dir.join(format!("{base_name}.exe"));
+                        fs::copy(&bin_src, &desktop_exe).map_err(|e| e.to_string())?;
                         bundle_desktop_assets(&app_dir, &desktop_dir, &cfg)?;
+
                         let size = fs::metadata(&exe_dst).map(|m| m.len()).unwrap_or(0);
                         println!(
                             "Built standalone Windows EXE -> {} ({size} bytes)",

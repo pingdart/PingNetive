@@ -3777,7 +3777,7 @@ mod win32 {
             if h.is_null() {
                 return Err("UNAVAILABLE: winmm.dll unavailable".into());
             }
-            let p = GetProcAddress(h, b"mciSendStringW\0".as_ptr());
+            let p = GetProcAddress(h, c"mciSendStringW".as_ptr().cast());
             if p.is_null() {
                 return Err("UNAVAILABLE: mciSendStringW unavailable".into());
             }
@@ -3827,8 +3827,8 @@ mod win32 {
                 if h.is_null() {
                     return None;
                 }
-                let p_browse = GetProcAddress(h, b"SHBrowseForFolderW\0".as_ptr());
-                let p_path = GetProcAddress(h, b"SHGetPathFromIDListW\0".as_ptr());
+                let p_browse = GetProcAddress(h, c"SHBrowseForFolderW".as_ptr().cast());
+                let p_path = GetProcAddress(h, c"SHGetPathFromIDListW".as_ptr().cast());
                 if p_browse.is_null() || p_path.is_null() {
                     return None;
                 }
@@ -3852,7 +3852,7 @@ mod win32 {
                 }
                 let mut path_buf = [0u16; 520];
                 let ok = sh_path(pidl, path_buf.as_mut_ptr());
-                let _ = CoTaskMemFree(pidl);
+                CoTaskMemFree(pidl);
                 if ok == 0 {
                     return None;
                 }
@@ -3894,9 +3894,9 @@ mod win32 {
                 return None;
             }
             let sym = if mode == 1 {
-                b"GetSaveFileNameW\0".as_ptr()
+                c"GetSaveFileNameW".as_ptr().cast()
             } else {
-                b"GetOpenFileNameW\0".as_ptr()
+                c"GetOpenFileNameW".as_ptr().cast()
             };
             let p = GetProcAddress(h, sym);
             if p.is_null() {
@@ -3979,8 +3979,8 @@ mod win32 {
             if h.is_null() {
                 return false;
             }
-            let p_first = GetProcAddress(h, b"BluetoothFindFirstRadio\0".as_ptr());
-            let p_close = GetProcAddress(h, b"BluetoothFindRadioClose\0".as_ptr());
+            let p_first = GetProcAddress(h, c"BluetoothFindFirstRadio".as_ptr().cast());
+            let p_close = GetProcAddress(h, c"BluetoothFindRadioClose".as_ptr().cast());
             if p_first.is_null() || p_close.is_null() {
                 return false;
             }
@@ -4014,8 +4014,8 @@ mod win32 {
             if h.is_null() {
                 return "none".into();
             }
-            let p_enum = GetProcAddress(h, b"WinBioEnumBiometricUnits\0".as_ptr());
-            let p_free = GetProcAddress(h, b"WinBioFree\0".as_ptr());
+            let p_enum = GetProcAddress(h, c"WinBioEnumBiometricUnits".as_ptr().cast());
+            let p_free = GetProcAddress(h, c"WinBioFree".as_ptr().cast());
             if p_enum.is_null() {
                 return "none".into();
             }
@@ -4054,13 +4054,12 @@ mod win32 {
         if task_id.trim().is_empty() {
             return Err("INVALID_ARGUMENT: Background task ID required".into());
         }
-        use core::ffi::c_void;
         type FnSetExec = unsafe extern "system" fn(u32) -> u32;
         unsafe {
             let dll: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
             let h = LoadLibraryW(dll.as_ptr());
             if !h.is_null() {
-                let p = GetProcAddress(h, b"SetThreadExecutionState\0".as_ptr());
+                let p = GetProcAddress(h, c"SetThreadExecutionState".as_ptr().cast());
                 if !p.is_null() {
                     let f: FnSetExec = std::mem::transmute(p);
                     // ES_CONTINUOUS | ES_SYSTEM_REQUIRED = 0x80000001
@@ -4072,13 +4071,12 @@ mod win32 {
     }
 
     pub fn background_end(_task_id: &str) -> bool {
-        use core::ffi::c_void;
         type FnSetExec = unsafe extern "system" fn(u32) -> u32;
         unsafe {
             let dll: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
             let h = LoadLibraryW(dll.as_ptr());
             if !h.is_null() {
-                let p = GetProcAddress(h, b"SetThreadExecutionState\0".as_ptr());
+                let p = GetProcAddress(h, c"SetThreadExecutionState".as_ptr().cast());
                 if !p.is_null() {
                     let f: FnSetExec = std::mem::transmute(p);
                     // ES_CONTINUOUS = 0x80000000
@@ -5004,6 +5002,101 @@ mod tests {
         assert!(rt.secure_remove("auth_token").is_ok());
         assert!(!rt.secure_has("auth_token"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_capabilities_and_safe_failures_are_honest() {
+        let os = OsInfo::for_current_process();
+        let mut rt = NativeRuntime::default();
+
+        for mod_name in [
+            "device",
+            "battery",
+            "fetch",
+            "filesystem",
+            "secureStorage",
+            "clipboard",
+            "dialog",
+            "filePicker",
+            "microphone",
+            "audioPlayer",
+            "backgroundTask",
+            "permissions",
+        ] {
+            let caps = rt.module_capabilities(&os, mod_name);
+            assert!(
+                caps.implemented,
+                "expected {mod_name} implemented on Windows"
+            );
+        }
+
+        // Unimplemented modules/methods fail honestly rather than stubbing success.
+        for pending in [
+            "notifications",
+            "bluetoothLE",
+            "geolocation",
+            "camera",
+            "network",
+        ] {
+            assert!(!is_module_available(CompileTarget::Windows, pending));
+        }
+        assert!(
+            !get_method_capabilities(CompileTarget::Windows, "biometrics", "authenticate")
+                .implemented
+        );
+        assert!(!get_method_capabilities(CompileTarget::Windows, "bluetooth", "scan").implemented);
+        assert!(
+            !get_method_capabilities(CompileTarget::Windows, "notifications", "schedule")
+                .implemented
+        );
+        match rt.call_module(&os, "notifications", "schedule", "arg") {
+            StateValue::Text(msg) => assert!(
+                msg.starts_with("UNSUPPORTED:"),
+                "expected UNSUPPORTED for notifications.schedule, got {msg}"
+            ),
+            other => panic!("expected UNSUPPORTED text, got {other:?}"),
+        }
+
+        // Missing audio file fails cleanly with INVALID_ARGUMENT without crashing.
+        match rt.call_module(
+            &os,
+            "audioPlayer",
+            "play",
+            "C:\\nonexistent_pingnative_audio_12345.wav",
+        ) {
+            StateValue::Text(msg) => assert!(msg.starts_with("INVALID_ARGUMENT:")),
+            other => panic!("expected INVALID_ARGUMENT error, got {other:?}"),
+        }
+
+        // Background task lifecycle, permissions check, and request cancellation stay clean.
+        assert_eq!(
+            rt.call_module(&os, "backgroundTask", "register", "win_sync"),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "backgroundTask", "finish", "win_sync"),
+            StateValue::Bool(true)
+        );
+        let perm = rt.call_module(&os, "permissions", "check", "microphone");
+        assert!(matches!(
+            perm,
+            StateValue::Text(ref s) if ["granted", "denied", "prompt", "unavailable"].contains(&s.as_str())
+        ));
+        let req = rt.enqueue_async_with_timeout(
+            "fetch",
+            "request",
+            "https://example.com",
+            None,
+            None,
+            None,
+            500,
+            1_000,
+        );
+        assert_eq!(
+            rt.call_module(&os, "fetch", "cancel", &format!("pn_req_{req}")),
+            StateValue::Bool(true)
+        );
     }
 
     #[cfg(target_os = "macos")]

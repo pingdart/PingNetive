@@ -1644,6 +1644,14 @@ impl<A: NativeApp> PingEngine<A> {
         self.focused_virtual_id = Some(sid);
         if let Some(mut_st) = self.virtual_states.get_mut(&sid) {
             mut_st.focused_index = Some(next_idx);
+            let focused_row_key = mut_st
+                .row_keys
+                .iter()
+                .find(|(r, _)| *r == next_idx)
+                .map(|(_, k)| k.clone());
+            if let Some(k) = focused_row_key {
+                mut_st.focused_item_key = Some(k);
+            }
             let max_s = (mut_st.total_content_extent - mut_st.viewport_extent).max(0.0);
             if key == "End" {
                 mut_st.scroll_offset = max_s;
@@ -1652,8 +1660,10 @@ impl<A: NativeApp> PingEngine<A> {
             } else {
                 let row = if cols > 1 { next_idx / cols } else { next_idx };
                 let stride = est + gap;
-                let item_top = (row as f32) * stride;
-                let item_bottom = item_top + est;
+                let delta_before: f32 = mut_st.delta_by_row.range(..row).map(|(_, d)| *d).sum();
+                let delta_at: f32 = mut_st.delta_by_row.get(&row).copied().unwrap_or(0.0);
+                let item_top = ((row as f32) * stride + delta_before).max(0.0);
+                let item_bottom = item_top + (est + delta_at).max(8.0);
                 if item_top < mut_st.scroll_offset {
                     mut_st.scroll_offset = item_top.max(0.0);
                 } else if item_bottom > mut_st.scroll_offset + mut_st.viewport_extent {
@@ -1772,6 +1782,107 @@ impl<A: NativeApp> PingEngine<A> {
             any = true;
         }
         any
+    }
+}
+
+/// Metrics produced by a single monotonic frame-scheduler step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameStepMetrics {
+    pub work_us: f64,
+    pub presentation_ms: f64,
+    pub compute_overrun: bool,
+    pub deadline_missed: bool,
+    pub idle_skipped: bool,
+}
+
+/// Monotonic deadline frame scheduler supporting adaptive refresh rates (60/120 Hz),
+/// idle frame suspension, and sub-millisecond drift-free pacing.
+#[derive(Debug, Clone)]
+pub struct MonotonicFrameScheduler {
+    target_hz: u32,
+    frame_budget: std::time::Duration,
+    next_deadline: std::time::Instant,
+    last_present: std::time::Instant,
+}
+
+impl MonotonicFrameScheduler {
+    pub fn new(target_hz: u32) -> Self {
+        let clamped_hz = target_hz.clamp(24, 240);
+        let budget = std::time::Duration::from_secs_f64(1.0 / (clamped_hz as f64));
+        let now = std::time::Instant::now();
+        Self {
+            target_hz: clamped_hz,
+            frame_budget: budget,
+            next_deadline: now + budget,
+            last_present: now,
+        }
+    }
+
+    pub fn set_target_hz(&mut self, target_hz: u32) {
+        let clamped_hz = target_hz.clamp(24, 240);
+        self.target_hz = clamped_hz;
+        self.frame_budget = std::time::Duration::from_secs_f64(1.0 / (clamped_hz as f64));
+    }
+
+    pub fn target_hz(&self) -> u32 {
+        self.target_hz
+    }
+
+    pub fn frame_budget(&self) -> std::time::Duration {
+        self.frame_budget
+    }
+
+    /// Completes a scheduled tick against the monotonic target deadline.
+    /// When `idle_skip` is `true`, no compute overrun is flagged and idle sleep yields cleanly.
+    pub fn pace_frame(
+        &mut self,
+        work_elapsed: std::time::Duration,
+        idle_skip: bool,
+    ) -> FrameStepMetrics {
+        use std::time::{Duration, Instant};
+
+        let work_us = work_elapsed.as_secs_f64() * 1_000_000.0;
+        let budget_us = self.frame_budget.as_secs_f64() * 1_000_000.0;
+        let compute_overrun = !idle_skip && work_us > budget_us;
+
+        let now = Instant::now();
+        let deadline_missed = !idle_skip && now > self.next_deadline;
+
+        if now < self.next_deadline {
+            let rem = self.next_deadline.saturating_duration_since(now);
+            let coarse_margin = Duration::from_millis(2);
+            if rem > coarse_margin {
+                std::thread::sleep(rem - coarse_margin);
+            }
+            while Instant::now() < self.next_deadline {
+                let tail = self.next_deadline.saturating_duration_since(Instant::now());
+                if tail > Duration::from_micros(250) {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        let present_now = Instant::now();
+        let presentation_ms = present_now
+            .saturating_duration_since(self.last_present)
+            .as_secs_f64()
+            * 1000.0;
+        self.last_present = present_now;
+
+        self.next_deadline += self.frame_budget;
+        if present_now > self.next_deadline + self.frame_budget {
+            self.next_deadline = present_now + self.frame_budget;
+        }
+
+        FrameStepMetrics {
+            work_us,
+            presentation_ms,
+            compute_overrun,
+            deadline_missed,
+            idle_skipped: idle_skip,
+        }
     }
 }
 
@@ -2487,5 +2598,211 @@ mod tests {
         let grid_rect = engine.virtual_states.get(&2).unwrap().last_rect;
         assert!(engine.scroll_by_xy(grid_rect.x + 10.0, grid_rect.y + 10.0, 0.0, 120.0));
         assert!(engine.virtual_states.get(&2).unwrap().scroll_offset > 0.0);
+    }
+
+    #[test]
+    fn frame_scheduler_maintains_monotonic_deadline_and_supports_idle_and_120hz() {
+        let mut sched = MonotonicFrameScheduler::new(60);
+        assert_eq!(sched.target_hz(), 60);
+        let m_idle = sched.pace_frame(std::time::Duration::ZERO, true);
+        assert!(m_idle.idle_skipped);
+        assert!(!m_idle.compute_overrun);
+
+        let mut samples = Vec::new();
+        for _ in 0..10 {
+            let t = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_micros(300));
+            let m = sched.pace_frame(t.elapsed(), false);
+            samples.push(m);
+        }
+        let mean_present_ms =
+            samples.iter().map(|m| m.presentation_ms).sum::<f64>() / samples.len() as f64;
+        assert!(
+            (mean_present_ms - 16.67).abs() < 3.5,
+            "Expected ~16.67ms (60 Hz) monotonic pacing without drift, got {mean_present_ms:.2}ms"
+        );
+
+        sched.set_target_hz(120);
+        assert_eq!(sched.target_hz(), 120);
+        let m120 = sched.pace_frame(std::time::Duration::from_millis(12), false);
+        assert!(m120.compute_overrun);
+    }
+
+    #[test]
+    fn virtualization_100k_filter_sort_remove_variable_heights_and_focus() {
+        use pingnative_runtime::{
+            NativeApp, StateStore, StateValue, VirtualItemBuilder, VirtualKind, VirtualSpec,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct Item {
+            id: usize,
+            label: String,
+            tall: bool,
+        }
+
+        struct DynamicEnterpriseListApp {
+            calls: Arc<AtomicUsize>,
+        }
+        impl NativeApp for DynamicEnterpriseListApp {
+            fn init_state(&self, s: &mut StateStore) {
+                s.init_slot(0, StateValue::Int(100_000)); // total items
+                s.init_slot(1, StateValue::Bool(false)); // filtered mode
+                s.init_slot(2, StateValue::Bool(false)); // reversed sort
+            }
+            fn render(&self, s: &StateStore) -> RenderNode {
+                let count = s.get_i64(0) as usize;
+                let filtered = s.get_bool(1);
+                let reversed = s.get_bool(2);
+                let mut visible_items = Vec::with_capacity(if filtered { 250 } else { 32 });
+                if filtered {
+                    for i in 0..250 {
+                        let id = if reversed { 249 - i } else { i * 2 };
+                        visible_items.push(Item {
+                            id,
+                            label: format!("Filtered Record #{id}"),
+                            tall: id % 3 == 0,
+                        });
+                    }
+                } else {
+                    // Populate sparse virtual window backing for 100K items via modulo/direct mapping
+                    for i in 0..count.min(400) {
+                        visible_items.push(Item {
+                            id: i,
+                            label: format!("Enterprise Record #{i}"),
+                            tall: i % 4 == 0,
+                        });
+                    }
+                }
+                struct ScaleBuilder {
+                    items: Vec<Item>,
+                    reversed: bool,
+                    calls: Arc<AtomicUsize>,
+                }
+                impl VirtualItemBuilder for ScaleBuilder {
+                    fn render_item(&self, idx: usize) -> RenderNode {
+                        self.calls.fetch_add(1, Ordering::Relaxed);
+                        let eff = if self.reversed && idx < self.items.len() {
+                            self.items.len() - 1 - idx
+                        } else {
+                            idx
+                        };
+                        let (id, label, tall) = if eff < self.items.len() {
+                            (
+                                self.items[eff].id,
+                                self.items[eff].label.clone(),
+                                self.items[eff].tall,
+                            )
+                        } else {
+                            (eff, format!("Enterprise Row #{eff}"), eff % 4 == 0)
+                        };
+                        let cls = if tall {
+                            "h-28 p-3 bg-white"
+                        } else {
+                            "h-10 p-2 bg-slate-50"
+                        };
+                        RenderNode::element(400_000 + (id % 50_000) as u32, "div", cls)
+                            .with_key(format!("rec-{id}"))
+                            .with_text(label)
+                    }
+                    fn item_key(&self, idx: usize) -> String {
+                        let eff = if self.reversed && idx < self.items.len() {
+                            self.items.len() - 1 - idx
+                        } else {
+                            idx
+                        };
+                        let id = if eff < self.items.len() {
+                            self.items[eff].id
+                        } else {
+                            eff
+                        };
+                        format!("rec-{id}")
+                    }
+                }
+                let sig =
+                    (count as u64) ^ (u64::from(filtered) << 40) ^ (u64::from(reversed) << 41);
+                RenderNode::element(1, "div", "flex flex-col p-2").with_children(vec![
+                    RenderNode::element(10, "VirtualList", "h-64 w-full").with_virtual(
+                        VirtualSpec {
+                            kind: VirtualKind::List,
+                            total_count: count,
+                            estimated_item_size: 48.0,
+                            overscan: 3,
+                            horizontal: false,
+                            columns: 1,
+                            gap: 4.0,
+                            end_reached_threshold: 0.2,
+                            on_end_reached: None,
+                            scroll_id: 1,
+                            builder_sig: sig,
+                            sections: Vec::new(),
+                            builder: Arc::new(ScaleBuilder {
+                                items: visible_items,
+                                reversed,
+                                calls: self.calls.clone(),
+                            }),
+                        },
+                    ),
+                ])
+            }
+            fn dispatch(&mut self, ev: EventId, s: &mut StateStore) {
+                match ev.0 {
+                    1 => {
+                        // Filter down from 100K -> 250 items:
+                        s.set(0, StateValue::Int(250));
+                        s.set(1, StateValue::Bool(true));
+                    }
+                    2 => {
+                        // Sort / reverse:
+                        s.set(2, StateValue::Bool(true));
+                    }
+                    3 => {
+                        // Dynamic removal of 10 items:
+                        let cur = s.get_i64(0);
+                        s.set(0, StateValue::Int((cur - 10).max(0)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = PingEngine::new(
+            DynamicEnterpriseListApp {
+                calls: calls.clone(),
+            },
+            640.0,
+            640.0,
+        );
+        let built_100k = calls.load(Ordering::Relaxed);
+        assert!(
+            built_100k > 0 && built_100k < 40,
+            "100,000-item VirtualList must materialize only visible+overscan rows, built {built_100k}"
+        );
+
+        // Scroll & focus row #1 (`rec-1`) then verify variable heights recorded
+        assert!(engine.scroll_virtual(1, 200.0));
+        assert!(engine.key_down("ArrowDown"));
+        let st_before = engine.virtual_states.get(&1).unwrap();
+        assert!(st_before.focused_index.is_some());
+        assert!(!st_before.delta_by_row.is_empty());
+
+        // Filter 100,000 -> 250 items and assert stale row deltas > 250 are pruned cleanly
+        assert!(engine.host.trigger(EventId(1)));
+        engine.relayout();
+        let st_filtered = engine.virtual_states.get(&1).unwrap();
+        assert_eq!(st_filtered.total_count, 250);
+        assert!(st_filtered.delta_by_row.keys().all(|&k| k < 250));
+        assert!(st_filtered.focused_index.unwrap_or(0) < 250);
+
+        // Sort (reverse) & remove 10 items cleanly without losing clamp bounds
+        assert!(engine.host.trigger(EventId(2)));
+        assert!(engine.host.trigger(EventId(3)));
+        engine.relayout();
+        let st_sorted = engine.virtual_states.get(&1).unwrap();
+        assert_eq!(st_sorted.total_count, 240);
+        assert!(st_sorted.scroll_offset >= 0.0);
+        assert!(st_sorted.scroll_offset <= st_sorted.total_content_extent);
     }
 }

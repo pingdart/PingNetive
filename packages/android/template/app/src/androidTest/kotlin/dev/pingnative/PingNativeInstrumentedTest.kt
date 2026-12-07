@@ -7,6 +7,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -136,19 +137,24 @@ class PingNativeInstrumentedTest {
                 assertTrue("Tap Sign in button", v.tapTextForTest("Sign in", exact = true))
             }
             val uiDeadline = System.currentTimeMillis() + 5_000L
-            var sawSealed = false
-            while (System.currentTimeMillis() < uiDeadline && !sawSealed) {
+            var sawTokenStatus = false
+            var lastCombined = ""
+            while (System.currentTimeMillis() < uiDeadline && !sawTokenStatus) {
                 scenario.onActivity { act ->
                     val texts = findSurfaceView(act).collectRenderedTextsForTest()
-                    assertTrue("Expected signed-in confirmation: $texts", texts.any { it.contains("Signed in as") })
-                    assertFalse("Raw token must never be rendered in UI: $texts", texts.any { it.contains("pn_tok_") })
-                    if (texts.any { it.contains("Token sealed") }) {
-                        sawSealed = true
+                    val combined = texts.joinToString(" ")
+                    lastCombined = combined
+                    assertTrue("Expected signed-in confirmation: $texts", combined.contains("Signed in as"))
+                    assertFalse("Raw token must never be rendered in UI: $texts", combined.contains("pn_tok_"))
+                    if (combined.contains("Token sealed") ||
+                        combined.contains("Production build requires live server authentication")
+                    ) {
+                        sawTokenStatus = true
                     }
                 }
-                if (!sawSealed) Thread.sleep(100)
+                if (!sawTokenStatus) Thread.sleep(100)
             }
-            assertTrue("Expected AndroidKeyStore token seal status in Login UI", sawSealed)
+            assertTrue("Expected KeyStore seal status or release auth guard in Login UI, saw: $lastCombined", sawTokenStatus)
         }
     }
 

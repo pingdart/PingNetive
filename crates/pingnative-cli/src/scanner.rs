@@ -858,6 +858,32 @@ pub fn run_benchmark(
         None
     };
 
+    let find_first_exe = |dir: &std::path::Path| -> Option<std::path::PathBuf> {
+        let mut exes: Vec<std::path::PathBuf> = fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            })
+            .collect();
+        exes.sort();
+        exes.into_iter().next()
+    };
+    let windows_exe_path = find_first_exe(&abs_app.join(".pingnative/windows"))
+        .or_else(|| find_first_exe(&abs_app.join(".pingnative/desktop")))
+        .unwrap_or_else(|| abs_app.join(".pingnative/windows/pingnative.exe"));
+    let signed_apk =
+        abs_app.join(".pingnative/android/app/build/outputs/apk/release/app-release.apk");
+    let android_apk_path = if signed_apk.is_file() {
+        signed_apk
+    } else {
+        abs_app.join(".pingnative/android/app/build/outputs/apk/release/app-release-unsigned.apk")
+    };
+
     let artifact_candidates = [
         (
             "macosBinary",
@@ -874,16 +900,8 @@ pub fn run_benchmark(
             "Linux Executable",
             abs_app.join(".pingnative/linux/pingnative"),
         ),
-        (
-            "windowsExe",
-            "Windows EXE",
-            abs_app.join(".pingnative/windows/pingnative-app.exe"),
-        ),
-        (
-            "androidApk",
-            "Android Release APK",
-            abs_app.join(".pingnative/android/app/build/outputs/apk/release/app-release.apk"),
-        ),
+        ("windowsExe", "Windows EXE", windows_exe_path),
+        ("androidApk", "Android Release APK", android_apk_path),
         (
             "androidAab",
             "Android Release AAB",
@@ -1494,6 +1512,44 @@ fn process_cpu_time_ms() -> f64 {
             return u + s;
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        #[derive(Default, Copy, Clone)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn GetProcessTimes(
+                h_process: *mut core::ffi::c_void,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        if unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } != 0
+        {
+            let k = ((kernel.high as u64) << 32) | (kernel.low as u64);
+            let u = ((user.high as u64) << 32) | (user.low as u64);
+            return ((k + u) as f64) / 10_000.0;
+        }
+    }
     0.0
 }
 
@@ -1535,9 +1591,11 @@ pub fn run_sustained_benchmark(
 
     struct WorkloadReport {
         name: &'static str,
+        target_hz: u32,
         frames: u64,
         elapsed_ms: f64,
         fps: f64,
+        capacity_fps: f64,
         mean_us: f64,
         p50_us: f64,
         p95_us: f64,
@@ -1548,29 +1606,29 @@ pub fn run_sustained_benchmark(
     }
 
     fn measure_loop(name: &'static str, secs: u64, mut step_fn: impl FnMut(u64)) -> WorkloadReport {
+        let target_hz = std::env::var("PINGNATIVE_TARGET_FPS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(60)
+            .clamp(24, 240);
         let dur = Duration::from_secs(secs.max(1));
-        let frame_budget = Duration::from_micros(16_667);
         let start = Instant::now();
         let cpu_start = process_cpu_time_ms();
-        let mut frame_us = Vec::with_capacity((secs as usize).saturating_mul(65));
+        let mut scheduler = pingnative_renderer::MonotonicFrameScheduler::new(target_hz);
+        let mut frame_us =
+            Vec::with_capacity((secs as usize).saturating_mul((target_hz as usize) + 8));
         let mut dropped = 0u64;
         let mut idx = 0u64;
         while start.elapsed() < dur {
             let f_start = Instant::now();
             step_fn(idx);
             let work_elapsed = f_start.elapsed();
-            let work_us = work_elapsed.as_secs_f64() * 1_000_000.0;
-            if work_us > 16_670.0 {
+            let metrics = scheduler.pace_frame(work_elapsed, false);
+            if metrics.deadline_missed || metrics.compute_overrun {
                 dropped += 1;
             }
-            frame_us.push(work_us);
+            frame_us.push(metrics.work_us);
             idx += 1;
-            if work_elapsed < frame_budget {
-                let rem = frame_budget - work_elapsed;
-                if rem > Duration::from_millis(1) {
-                    std::thread::sleep(rem - Duration::from_micros(500));
-                }
-            }
         }
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         let cpu_ms = (process_cpu_time_ms() - cpu_start).max(0.0);
@@ -1586,11 +1644,18 @@ pub fn run_sustained_benchmark(
         } else {
             0.0
         };
+        let capacity_fps = if mean_us > 0.1 {
+            1_000_000.0 / mean_us
+        } else {
+            0.0
+        };
         WorkloadReport {
             name,
+            target_hz,
             frames: idx,
             elapsed_ms,
             fps,
+            capacity_fps,
             mean_us,
             p50_us: percentile_us(&frame_us, 50),
             p95_us: percentile_us(&frame_us, 95),
@@ -1764,11 +1829,13 @@ pub fn run_sustained_benchmark(
             .iter()
             .map(|r| {
                 format!(
-                    "{{\"workload\":{},\"frames\":{},\"elapsedMs\":{:.2},\"fps\":{:.2},\"meanUs\":{:.1},\"p50Us\":{:.1},\"p95Us\":{:.1},\"p99Us\":{:.1},\"droppedFrames\":{},\"cpuMs\":{:.2},\"rssKib\":{}}}",
+                    "{{\"workload\":{},\"targetHz\":{},\"frames\":{},\"elapsedMs\":{:.2},\"fps\":{:.2},\"capacityFps\":{:.1},\"meanUs\":{:.1},\"p50Us\":{:.1},\"p95Us\":{:.1},\"p99Us\":{:.1},\"droppedFrames\":{},\"cpuMs\":{:.2},\"rssKib\":{}}}",
                     json_escape_str(r.name),
+                    r.target_hz,
                     r.frames,
                     r.elapsed_ms,
                     r.fps,
+                    r.capacity_fps,
                     r.mean_us,
                     r.p50_us,
                     r.p95_us,
@@ -1788,8 +1855,8 @@ pub fn run_sustained_benchmark(
         println!("PingNative Sustained Benchmark Report ({secs_per_workload}s per workload):");
         for r in &reports {
             println!(
-                "  {:<22} frames={:<5} fps={:.2} mean={:.1}us p50={:.1}us p95={:.1}us p99={:.1}us dropped={} cpu={:.1}ms rss={}KiB",
-                r.name, r.frames, r.fps, r.mean_us, r.p50_us, r.p95_us, r.p99_us, r.dropped_frames, r.cpu_ms, r.rss_kib
+                "  {:<22} target={}Hz frames={:<5} cadence={:.2}fps cap={:.0}fps mean={:.1}us p50={:.1}us p95={:.1}us p99={:.1}us dropped={} cpu={:.1}ms rss={}KiB",
+                r.name, r.target_hz, r.frames, r.fps, r.capacity_fps, r.mean_us, r.p50_us, r.p95_us, r.p99_us, r.dropped_frames, r.cpu_ms, r.rss_kib
             );
         }
     }
@@ -1901,6 +1968,41 @@ fn bench_synthetic_image_heavy_120() -> (f64, f64) {
 }
 
 fn read_process_rss_kib() -> i64 {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(non_snake_case)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut core::ffi::c_void,
+                counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut pmc = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            ..Default::default()
+        };
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) } != 0 {
+            return (pmc.working_set_size / 1024) as i64;
+        }
+        0
+    }
     #[cfg(target_os = "linux")]
     if let Ok(statm) = fs::read_to_string("/proc/self/statm") {
         if let Some(pages) = statm
@@ -1911,18 +2013,21 @@ fn read_process_rss_kib() -> i64 {
             return pages * 4;
         }
     }
-    let pid = std::process::id().to_string();
-    Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid])
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<i64>()
-                .ok()
-        })
-        .unwrap_or(0)
+    #[cfg(not(target_os = "windows"))]
+    {
+        let pid = std::process::id().to_string();
+        Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+    }
 }
 
 fn bench_extended_1000_session_rss() -> i64 {
