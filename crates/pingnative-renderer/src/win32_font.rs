@@ -97,6 +97,7 @@ pub fn register_custom_font_files(paths: &[&Path], family_name: Option<&str>) {
             };
         }
     }
+    crate::layout::clear_layout_caches();
 }
 
 pub fn active_font_family() -> String {

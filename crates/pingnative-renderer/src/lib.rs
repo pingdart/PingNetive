@@ -17,7 +17,11 @@ pub mod win32_preview;
 use pingnative_css::{Color, Edges};
 use pingnative_runtime::{EventId, NativeApp, RenderNode, RuntimeHost};
 
-pub use layout::{compute_layout, LayoutNode, LayoutRect};
+pub use layout::{
+    clear_layout_caches, compute_layout, compute_layout_incremental, layout_perf_metrics,
+    record_display_list_reuse, reset_layout_perf_metrics, set_layout_display_scale,
+    subtree_signature, LayoutFrameCache, LayoutNode, LayoutPerfMetrics, LayoutRect,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrawCommand {
@@ -870,6 +874,10 @@ pub struct PingEngine<A: NativeApp> {
     pub cursor_char_idx: usize,
     last_layout: Option<LayoutNode>,
     last_commands: Vec<DrawCommand>,
+    layout_cache: LayoutFrameCache,
+    last_tree_sig: Option<u64>,
+    last_viewport_quantized: (i32, i32),
+    last_draw_state: (Option<u32>, usize, i32),
 }
 
 impl<A: NativeApp> PingEngine<A> {
@@ -884,6 +892,10 @@ impl<A: NativeApp> PingEngine<A> {
             cursor_char_idx: 0,
             last_layout: None,
             last_commands: Vec::new(),
+            layout_cache: LayoutFrameCache::new(),
+            last_tree_sig: None,
+            last_viewport_quantized: (0, 0),
+            last_draw_state: (None, 0, 0),
         };
         engine.host.state.os.width = width;
         engine.host.state.os.height = height;
@@ -891,7 +903,17 @@ impl<A: NativeApp> PingEngine<A> {
         engine
     }
 
+    pub fn perf_metrics(&self) -> LayoutPerfMetrics {
+        layout_perf_metrics()
+    }
+
     pub fn resize(&mut self, width: f32, height: f32) {
+        if (self.viewport_width - width).abs() < 0.05
+            && (self.viewport_height - height).abs() < 0.05
+            && self.last_layout.is_some()
+        {
+            return;
+        }
         self.viewport_width = width;
         self.viewport_height = height;
         self.host.state.os.width = width;
@@ -900,10 +922,36 @@ impl<A: NativeApp> PingEngine<A> {
     }
 
     pub fn relayout(&mut self) {
+        let vw = self.viewport_width;
+        let vh = self.viewport_height;
+        let vp_q = ((vw * 10.0).round() as i32, (vh * 10.0).round() as i32);
         let tree: &RenderNode = self.host.tree();
-        let layout = compute_layout(tree, self.viewport_width, self.viewport_height);
-        self.content_height = compute_content_bottom(&layout).max(self.viewport_height);
-        let max_scroll = (self.content_height - self.viewport_height).max(0.0);
+        let tree_sig = subtree_signature(tree);
+
+        if self.last_tree_sig == Some(tree_sig)
+            && self.last_viewport_quantized == vp_q
+            && self.last_layout.is_some()
+        {
+            let draw_state = (
+                self.focused_input_id,
+                self.cursor_char_idx,
+                (self.scroll_y * 10.0).round() as i32,
+            );
+            if self.last_draw_state == draw_state {
+                record_display_list_reuse();
+                return;
+            }
+            if let Some(layout) = self.last_layout.take() {
+                self.rebuild_commands_from_layout(&layout);
+                self.last_layout = Some(layout);
+                self.last_draw_state = draw_state;
+                return;
+            }
+        }
+
+        let layout = compute_layout_incremental(tree, vw, vh, &mut self.layout_cache);
+        self.content_height = compute_content_bottom(&layout).max(vh);
+        let max_scroll = (self.content_height - vh).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
         if let Some(fid) = self.focused_input_id {
             if let Some(node) = find_node_by_id(&layout, fid) {
@@ -915,6 +963,13 @@ impl<A: NativeApp> PingEngine<A> {
             }
         }
         self.rebuild_commands_from_layout(&layout);
+        self.last_tree_sig = Some(tree_sig);
+        self.last_viewport_quantized = vp_q;
+        self.last_draw_state = (
+            self.focused_input_id,
+            self.cursor_char_idx,
+            (self.scroll_y * 10.0).round() as i32,
+        );
         self.last_layout = Some(layout);
     }
 
@@ -1689,5 +1744,65 @@ mod tests {
         assert!(matches!(prims[0], svg::SvgPrimitive::Rect { .. }));
         assert!(matches!(prims[1], svg::SvgPrimitive::Circle { .. }));
         assert!(matches!(prims[2], svg::SvgPrimitive::Polyline { .. }));
+    }
+
+    #[test]
+    fn incremental_layout_and_text_caches_reuse_unchanged_subtrees_and_reset_on_scale_change() {
+        struct TwoCardApp;
+        impl NativeApp for TwoCardApp {
+            fn init_state(&self, state: &mut StateStore) {
+                state.init_slot(0, StateValue::Int(0));
+            }
+            fn render(&self, state: &StateStore) -> RenderNode {
+                let count = state.get_i64(0);
+                RenderNode::element(1, "div", "flex flex-col p-4 gap-3").with_children(vec![
+                    RenderNode::element(2, "div", "p-3 bg-white rounded-lg")
+                        .with_children(vec![RenderNode::element(3, "p", "text-sm text-slate-700")
+                            .with_text("Static Header Card")]),
+                    RenderNode::element(4, "button", "bg-blue-600 text-white p-3 rounded-lg")
+                        .with_text(format!("Count: {count}"))
+                        .with_on_click(EventId(1)),
+                ])
+            }
+            fn dispatch(&mut self, event: EventId, state: &mut StateStore) {
+                if event == EventId(1) {
+                    let next = state.get_i64(0) + 1;
+                    state.set(0, StateValue::Int(next));
+                }
+            }
+        }
+
+        clear_layout_caches();
+        reset_layout_perf_metrics();
+        let mut engine = PingEngine::new(TwoCardApp, 480.0, 320.0);
+        let first_m = engine.perf_metrics();
+        assert!(first_m.text_cache_len > 0);
+        assert!(first_m.subtree_cache_misses > 0);
+
+        // Identical relayout reuses full display list without layout work:
+        engine.relayout();
+        let after_noop = engine.perf_metrics();
+        assert!(after_noop.display_list_reuses > first_m.display_list_reuses);
+
+        // Mutating only one card hits text cache + subtree cache for the unchanged header card:
+        let btn = engine
+            .commands()
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::DrawText { text, box_rect, .. } if text == "Count: 0" => {
+                    Some((box_rect.x + 4.0, box_rect.y + 4.0))
+                }
+                _ => None,
+            })
+            .expect("Count button");
+        assert!(engine.touch_down(btn.0, btn.1));
+        let after_mut = engine.perf_metrics();
+        assert!(after_mut.subtree_cache_hits > first_m.subtree_cache_hits);
+        assert!(after_mut.text_cache_hits > first_m.text_cache_hits);
+
+        // Changing display scale invalidates bounded text/wrap caches cleanly:
+        set_layout_display_scale(2.0);
+        assert_eq!(engine.perf_metrics().text_cache_len, 0);
+        set_layout_display_scale(1.0);
     }
 }

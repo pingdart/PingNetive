@@ -7,7 +7,7 @@
 - **Six Target Platforms Implemented**: Android (Kotlin Canvas/JNI + KeyStore), iOS (UIKit/CoreGraphics + Keychain), Windows (Win32 GDI/GDI+ + ClearType + DPAPI + WinHTTP), macOS (AppKit/CoreText/CoreGraphics + Keychain SHA-256 + `NSURLSession`), Linux (native Wayland `wl_shm`/`xdg-shell` + X11 XIM UTF-8 + Cairo/Pango/GdkPixbuf + `libsecret-1` + OpenSSL strict TLS), and Web (Next.js `16.5.0` SSR/SEO).
 - **Zero WebView / Embedded JS VM on Native Targets**: Standalone executables (`1.36 MiB` macOS `arm64` binary, `1.52 MiB` Windows EXE) execute compiled Rust state/layout/rendering trees directly.
 - **Developer CLI & Next.js Scanner**: New `pingnative info`, `doctor`, `check`, `inspect`, `bench`, and `clean` commands inspect existing Next.js apps without modifying source files and automatically run TypeScript semantic pre-checks during native builds.
-- **Clean-Workspace Tarball Packaging Verified (`0.1.0-alpha.1`)**: All 11 workspace NPM packages (`@pingnative/{core,next,compiler,cli,css,router,runtime,renderer,android,ios}` + `create-pingnative-app`) pack and execute `typecheck`, `inspect`, `check`, and `next build` cleanly in an isolated workspace.
+- **Clean-Workspace Tarball Packaging Verified for Web & CLI (`0.1.0-alpha.1`)**: All 11 workspace NPM packages (`@pingnative/{core,next,compiler,cli,css,router,runtime,renderer,android,ios}` + `create-pingnative-app`) pack cleanly and pass `typecheck`, `inspect`, `check`, and `next build` in an isolated workspace. *(Note: standalone native desktop/mobile builds outside the source checkout via NPM tarballs require bundled crate & CLI binary distribution, addressed in `v0.1.0-alpha.2`.)*
 
 ## Explicit Limitations & Verification Boundaries
 

@@ -16,6 +16,7 @@
     "@pingnative/core": "file:../../packages/core",
     "@pingnative/next": "file:../../packages/next",
     "next": "^16.5.0",
+    "razorpay": "^2.9.8",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

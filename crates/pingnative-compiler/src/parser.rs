@@ -100,6 +100,7 @@ fn compile_tsx_impl(
     }
 
     let mut tokens = tokenize(src)?;
+    extract_module_exports(src, &tokens, &mut imports);
     let file_path = entry_file.map(|p| p.display().to_string());
     for tok in &mut tokens {
         let _ = tok;
@@ -266,7 +267,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_module(&mut self) -> Result<ComponentIr, CompileError> {
-        // Skip leading imports/types/metadata, capture array constants, and locate component function.
+        let has_export_default_fn = self.tokens.windows(3).any(|w| {
+            matches!(
+                (&w[0].kind, &w[1].kind, &w[2].kind),
+                (TokenKind::Ident(a), TokenKind::Ident(b), TokenKind::Ident(c))
+                    if a == "export" && b == "default" && c == "function"
+            )
+        });
+        // Skip leading imports/types/metadata, capture array constants, and locate entry component function.
         while !matches!(self.peek().kind, TokenKind::Eof) {
             if self.eat_ident("import") {
                 self.skip_statement();
@@ -279,7 +287,7 @@ impl<'a> Parser<'a> {
             if self.is_ident("export") {
                 if matches!(
                     &self.peek_n(1).kind,
-                    TokenKind::Ident(k) if k == "default" || k == "function"
+                    TokenKind::Ident(k) if k == "default" || (k == "function" && !has_export_default_fn)
                 ) {
                     break;
                 }
@@ -300,7 +308,11 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.is_ident("function") {
-                break;
+                if !has_export_default_fn {
+                    break;
+                }
+                self.skip_statement();
+                continue;
             }
             self.bump();
         }
@@ -1226,6 +1238,13 @@ impl<'a> Parser<'a> {
                             }
                         } else if attr_name == "placeholder" && raw_tag == "input" {
                             placeholder = Some(s);
+                        } else if attr_name == "value" && ctx_provider_name.is_some() {
+                            if let Some(cname) = &ctx_provider_name {
+                                let old = self
+                                    .contexts
+                                    .insert(cname.clone(), ExprIr::Literal(StateValue::Text(s)));
+                                prev_ctx_val = Some((cname.clone(), old));
+                            }
                         } else if let Some(bar) = sys_bar.as_mut() {
                             match attr_name.as_str() {
                                 "backgroundColor" => {
@@ -4812,11 +4831,15 @@ fn parse_exported_fn(
     let mut params = Vec::new();
     let mut depth = 1usize;
     let mut capture_destructured = false;
+    let mut in_type_annotation = false;
     while depth > 0 && scanner.peek().kind != TokenKind::Eof {
         match scanner.bump().kind {
             TokenKind::LParen => depth += 1,
             TokenKind::RParen => depth -= 1,
-            TokenKind::LBrace if depth == 1 && !capture_destructured => {
+            TokenKind::Colon if depth == 1 && !capture_destructured => {
+                in_type_annotation = true;
+            }
+            TokenKind::LBrace if depth == 1 && !capture_destructured && !in_type_annotation => {
                 capture_destructured = true;
             }
             TokenKind::RBrace if depth == 1 && capture_destructured => {

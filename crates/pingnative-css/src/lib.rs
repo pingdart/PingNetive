@@ -1,6 +1,6 @@
 //! PingCSS: Tailwind CSS utility parser for native PingEngine layout and styling.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -38,14 +38,14 @@ impl Color {
     pub const WHITE: Self = Self::rgb(255, 255, 255);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum FlexDirection {
     #[default]
     Column,
     Row,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum AlignItems {
     #[default]
     Stretch,
@@ -54,7 +54,7 @@ pub enum AlignItems {
     FlexEnd,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum JustifyContent {
     #[default]
     FlexStart,
@@ -65,7 +65,7 @@ pub enum JustifyContent {
     SpaceEvenly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum TextAlign {
     #[default]
     Left,
@@ -73,7 +73,7 @@ pub enum TextAlign {
     Right,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub enum FontFamily {
     #[default]
     Default,
@@ -95,7 +95,7 @@ impl FontFamily {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum TextTransform {
     #[default]
     None,
@@ -162,6 +162,21 @@ impl Edges {
         self.top.max(self.right).max(self.bottom).max(self.left)
     }
 
+    pub fn hash_into<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        fn q(v: f32) -> u32 {
+            if v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            }
+        }
+        q(self.top).hash(h);
+        q(self.right).hash(h);
+        q(self.bottom).hash(h);
+        q(self.left).hash(h);
+    }
+
     pub fn is_uniform_positive(&self) -> bool {
         self.top > 0.0
             && (self.top - self.right).abs() < f32::EPSILON
@@ -176,6 +191,23 @@ pub enum Dimension {
     Auto,
     Px(f32),
     Percent(f32),
+}
+
+impl Dimension {
+    pub fn hash_into<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        match *self {
+            Dimension::Auto => 0u8.hash(h),
+            Dimension::Px(v) => {
+                1u8.hash(h);
+                (if v == 0.0 { 0 } else { v.to_bits() }).hash(h);
+            }
+            Dimension::Percent(v) => {
+                2u8.hash(h);
+                (if v == 0.0 { 0 } else { v.to_bits() }).hash(h);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -325,6 +357,104 @@ impl Default for Style {
             overflow_hidden: false,
             responsive_rules: Vec::new(),
         }
+    }
+}
+
+impl Style {
+    /// Deterministic fast structural hash of all layout/paint style fields for subtree caching.
+    pub fn hash_into<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        fn q(v: f32) -> u32 {
+            if v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            }
+        }
+        fn qopt(o: Option<f32>) -> u32 {
+            match o {
+                Some(v) => q(v) | 1,
+                None => 0,
+            }
+        }
+        fn dopt(o: Option<Dimension>, h: &mut impl std::hash::Hasher) {
+            match o {
+                Some(d) => {
+                    1u8.hash(h);
+                    d.hash_into(h);
+                }
+                None => 0u8.hash(h),
+            }
+        }
+        self.display_none.hash(h);
+        self.display_flex.hash(h);
+        self.display_inline.hash(h);
+        self.display_grid.hash(h);
+        self.grid_cols.hash(h);
+        self.col_span.hash(h);
+        self.flex_direction.hash(h);
+        self.flex_reverse.hash(h);
+        self.align_items.hash(h);
+        self.align_self.hash(h);
+        self.justify_content.hash(h);
+        self.text_align.hash(h);
+        self.text_transform.hash(h);
+        q(self.flex_grow).hash(h);
+        q(self.flex_shrink).hash(h);
+        self.flex_wrap.hash(h);
+        self.position_fixed.hash(h);
+        self.position_absolute.hash(h);
+        dopt(self.top, h);
+        dopt(self.right, h);
+        dopt(self.bottom, h);
+        dopt(self.left, h);
+        self.z_index.hash(h);
+        q(self.gap).hash(h);
+        q(self.gap_x).hash(h);
+        q(self.gap_y).hash(h);
+        self.padding.hash_into(h);
+        self.margin.hash_into(h);
+        self.margin_auto.hash(h);
+        self.width.hash_into(h);
+        self.min_width.hash_into(h);
+        qopt(self.max_width).hash(h);
+        self.height.hash_into(h);
+        self.min_height.hash_into(h);
+        qopt(self.max_height).hash(h);
+        qopt(self.aspect_ratio).hash(h);
+        self.background_color.hash(h);
+        self.text_color.hash(h);
+        q(self.font_size).hash(h);
+        self.font_bold.hash(h);
+        self.font_family.hash(h);
+        self.italic.hash(h);
+        self.underline.hash(h);
+        self.line_through.hash(h);
+        qopt(self.line_height_mult).hash(h);
+        qopt(self.line_height_px).hash(h);
+        self.whitespace_nowrap.hash(h);
+        self.truncate.hash(h);
+        self.line_clamp.hash(h);
+        self.has_text_color.hash(h);
+        self.has_font_size.hash(h);
+        self.has_font_weight.hash(h);
+        self.has_font_family.hash(h);
+        self.has_text_align.hash(h);
+        self.has_text_transform.hash(h);
+        self.has_line_height.hash(h);
+        q(self.opacity).hash(h);
+        q(self.border_radius).hash(h);
+        q(self.border_width).hash(h);
+        self.border_edges.hash_into(h);
+        self.border_color.hash(h);
+        q(self.divide_x).hash(h);
+        q(self.divide_y).hash(h);
+        self.divide_color.hash(h);
+        self.shadow_level.hash(h);
+        q(self.ring_width).hash(h);
+        self.ring_color.hash(h);
+        self.overflow_hidden.hash(h);
+        self.responsive_rules.hash(h);
     }
 }
 

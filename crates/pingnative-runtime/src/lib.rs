@@ -215,6 +215,9 @@ pub struct StateStore {
     refs: Vec<StateValue>,
     effects: Vec<EffectSlotState>,
     dirty: bool,
+    batch_depth: usize,
+    pending_dirty: bool,
+    batched_commits: u64,
     pub event_text: String,
     pub nav_history: Vec<String>,
     pub nav_params: BTreeMap<String, String>,
@@ -239,6 +242,9 @@ impl Default for StateStore {
             refs: Vec::new(),
             effects: Vec::new(),
             dirty: false,
+            batch_depth: 0,
+            pending_dirty: false,
+            batched_commits: 0,
             event_text: String::new(),
             nav_history: vec!["/".to_string()],
             nav_params: BTreeMap::new(),
@@ -566,7 +572,7 @@ impl StateStore {
                 self.slots.resize(index + 1, StateValue::Int(0));
             }
             self.slots[index] = value;
-            self.dirty = true;
+            self.mark_dirty();
         }
     }
 
@@ -584,6 +590,44 @@ impl StateStore {
 
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
+    }
+
+    fn mark_dirty(&mut self) {
+        if self.batch_depth > 0 {
+            self.pending_dirty = true;
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    pub fn begin_batch(&mut self) {
+        self.batch_depth += 1;
+    }
+
+    pub fn end_batch(&mut self) -> bool {
+        if self.batch_depth == 0 {
+            return self.dirty;
+        }
+        self.batch_depth -= 1;
+        if self.batch_depth == 0 && self.pending_dirty {
+            self.pending_dirty = false;
+            self.dirty = true;
+            self.batched_commits += 1;
+        }
+        self.dirty
+    }
+
+    pub fn batched_commits(&self) -> u64 {
+        self.batched_commits
+    }
+
+    pub fn with_batch<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(&mut Self),
+    {
+        self.begin_batch();
+        f(self);
+        self.end_batch()
     }
 }
 
@@ -789,11 +833,12 @@ impl<A: NativeApp> RuntimeHost<A> {
     }
 
     pub fn trigger(&mut self, event: EventId) -> bool {
+        self.state.begin_batch();
         self.app.dispatch(event, &mut self.state);
         self.pump_deferred();
         self.app.sync_effects(&mut self.state);
         self.pump_deferred();
-        self.state.is_dirty()
+        self.state.end_batch()
     }
 
     pub fn poll_reload(&mut self) -> bool {
@@ -840,5 +885,24 @@ mod tests {
         assert_eq!(host.tree().children[0].text.as_deref(), Some("Counter: 0"));
         assert!(host.trigger(EventId(1)));
         assert_eq!(host.tree().children[0].text.as_deref(), Some("Counter: 1"));
+    }
+
+    #[test]
+    fn state_store_batching_coalesces_multiple_updates() {
+        let mut store = StateStore::new();
+        store.init_slot(0, StateValue::Int(0));
+        store.init_slot(1, StateValue::Text("a".into()));
+        store.clear_dirty();
+
+        let became_dirty = store.with_batch(|s| {
+            s.set(0, StateValue::Int(42));
+            s.set(1, StateValue::Text("b".into()));
+            assert!(!s.is_dirty(), "dirty stays deferred until batch commits");
+        });
+        assert!(became_dirty);
+        assert!(store.is_dirty());
+        assert_eq!(store.batched_commits(), 1);
+        assert_eq!(store.get_i64(0), 42);
+        assert_eq!(store.get_text(1), "b");
     }
 }

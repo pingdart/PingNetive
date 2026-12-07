@@ -967,4 +967,72 @@ export default function ParityApp() {
             assert_eq!(host.tree().children[3].text.as_deref(), Some("macos"));
         }
     }
+
+    #[test]
+    fn compiles_dynamic_and_nested_context_providers_with_keyed_children_across_all_targets() {
+        let tsx = r#"
+import { useState, createContext, useContext } from "react";
+
+const ThemeCtx = createContext("default");
+
+function Badge({ label }: { label: string }) {
+  const theme = useContext(ThemeCtx);
+  return <p>{label}:{theme}</p>;
+}
+
+export default function ContextDemo() {
+  const [theme, setTheme] = useState("slate");
+  const baseTheme = useContext(ThemeCtx);
+  const items = ["k1", "k2"];
+  return (
+    <div>
+      <p>base:{baseTheme}</p>
+      <ThemeCtx.Provider value={theme}>
+        <Badge label="outer" />
+        <ThemeCtx.Provider value="emerald">
+          <Badge label="inner" />
+        </ThemeCtx.Provider>
+        <Badge label="after" />
+      </ThemeCtx.Provider>
+      <button onClick={() => setTheme("amber")}>Switch</button>
+      {items.map((id) => <span key={id}>{id}</span>)}
+    </div>
+  );
+}
+"#;
+        for target in [
+            pingnative_runtime::CompileTarget::Web,
+            pingnative_runtime::CompileTarget::Android,
+            pingnative_runtime::CompileTarget::Ios,
+            pingnative_runtime::CompileTarget::Windows,
+            pingnative_runtime::CompileTarget::MacOS,
+            pingnative_runtime::CompileTarget::Linux,
+        ] {
+            let ir = compile_tsx_for_target(tsx, target).expect("dynamic context compiles");
+            let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+            assert_eq!(
+                host.tree().children[0].text.as_deref(),
+                Some("base:default")
+            );
+            assert_eq!(host.tree().children[1].text.as_deref(), Some("outer:slate"));
+            assert_eq!(
+                host.tree().children[2].text.as_deref(),
+                Some("inner:emerald")
+            );
+            assert_eq!(host.tree().children[3].text.as_deref(), Some("after:slate"));
+            assert_eq!(host.tree().children[5].key.as_deref(), Some("k1"));
+            assert_eq!(host.tree().children[6].key.as_deref(), Some("k2"));
+
+            let ev = host.tree().children[4]
+                .on_click
+                .expect("switch button event");
+            assert!(host.trigger(ev));
+            assert_eq!(host.tree().children[1].text.as_deref(), Some("outer:amber"));
+            assert_eq!(
+                host.tree().children[2].text.as_deref(),
+                Some("inner:emerald")
+            );
+            assert_eq!(host.tree().children[3].text.as_deref(), Some("after:amber"));
+        }
+    }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@pingnative/cli",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "license": "MIT",
   "description": "Unified CLI for PingNative (web, desktop, macos, windows, linux, android, ios)",
   "type": "module",
@@ -10,7 +10,8 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "native-bin"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json"
@@ -18,8 +19,11 @@
   "dependencies": {
     "@pingnative/android": "workspace:*",
     "@pingnative/compiler": "workspace:*",
+    "@pingnative/css": "workspace:*",
     "@pingnative/ios": "workspace:*",
-    "@pingnative/router": "workspace:*"
+    "@pingnative/renderer": "workspace:*",
+    "@pingnative/router": "workspace:*",
+    "@pingnative/runtime": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.10.0"

@@ -6,6 +6,8 @@
 # Node / pnpm / Next.js
 **/node_modules/
 **/dist/
+packages/*/crate/
+packages/cli/native-bin/
 **/.next/
 **/out/
 **/.pnpm-store/

@@ -1,14 +1,15 @@
 # Next.js Compatibility & Migration Guide (`COMPATIBILITY.md`)
 
-PingNative compiles a structured **TypeScript / React / Next.js App Router** subset into standalone native binaries while running standard **Next.js (`next build`)** for Web. Complete 100% React DOM / Next.js parity is **not claimed** in `v0.1.0-alpha.1`.
+PingNative compiles a structured **TypeScript / React / Next.js App Router** subset into standalone native binaries while running standard **Next.js (`next build`)** for Web. Complete 100% React DOM / Next.js parity is **not claimed** in `v0.1.0-alpha.2`.
 
-## Inspecting an Existing Next.js App (`check` & `inspect`)
+## Inspecting & Migrating an Existing Next.js App (`check`, `inspect`, `migrate`)
 
-PingNative includes a non-destructive AST & App Router scanner (`crates/pingnative-cli/src/scanner.rs`) that inspects any Next.js app **without modifying source files**:
+PingNative includes a non-destructive AST & App Router scanner (`crates/pingnative-cli/src/scanner.rs`) and migration advisor that inspect any Next.js app **without modifying source files** unless `--apply --yes` is explicitly passed:
 
 ```bash
 pingnative check --app ./my-next-app
 pingnative inspect --app ./my-next-app --json
+pingnative migrate --app ./my-next-app --dry-run
 ```
 
 Diagnostics classify every route, hook, package import, browser API, and CSS feature into four buckets:
@@ -20,10 +21,10 @@ Diagnostics classify every route, hook, package import, browser API, and CSS fea
 | `web-only` | Server API route (`route.ts`), `next/headers`, `next/server`, SSR-only construct | Runs in Next.js Web; skipped on standalone client native targets |
 | `unsupported` | Unsupported construct (`eval()`, DOM libraries using `document.*`/`window.*`, CSS-in-JS runtime, unsupported loops/classes) | Rejected/flagged during `check` or `compile` |
 
-## Supported Subset (`v0.1.0-alpha.1`)
+## Supported Subset (`v0.1.0-alpha.2`)
 
 - **App Router**: `app/**/page.tsx`, `app/layout.tsx`, dynamic routes (`app/customers/[id]/page.tsx`), `app/api/**/route.ts` (Web-only server routes), `Link` from `next/link`, `useRouter`, `useParams`, `useSearchParams`, `usePathname` from `next/navigation`.
-- **React Hooks & Components**: Function components, typed/destructured props, custom `use*` hooks, `useState`, `useEffect` (with dependency arrays and cleanup), `useReducer`, `useRef`, `useMemo`, `useCallback`, `createContext(defaultValue)` + `useContext(Ctx)` (default context lowering; dynamic `<Provider value={...}>` subtree overrides remain planned).
+- **React Hooks & Components**: Function components (imported and same-module helpers), typed/destructured props, custom `use*` hooks, `useState`, `useEffect` (with dependency arrays and cleanup), `useReducer`, `useRef`, `useMemo`, `useCallback`, and `createContext(defaultValue)` + `useContext(Ctx)` + reactive dynamic & nested `<Context.Provider value={...}>` overrides.
 - **Control Flow & Expressions**: Ternaries (`?:`), `&&`/`||`, `??`, `.map()`, `.filter()`, `.reduce()`, `.find()`, `.some()`, `.every()`, `.includes()`, `.join()`, template literals, `async`/`await`, `try`/`catch`/`finally`.
 - **Styling (`PingCSS`)**: Core Tailwind utility subset (`flex`, `flex-col`, `grid`, `gap-*`, `p-*`/`px-*`/`py-*`, `m-*`, `w-*`, `h-*`, `bg-*`, `text-*`, `rounded-*`, `border*`, `shadow-*`, `font-*`, `items-*`, `justify-*`).
 - **Native Modules (`@pingnative/core`)**: Import lowercase `native` (`native.filesystem`, `native.secureStorage`, `native.fetch`, `native.device`, `native.battery`, `native.network`, `native.clipboard`, `native.dialog`, `native.notifications`, `native.filePicker`, `native.haptics`).

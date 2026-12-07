@@ -1,6 +1,6 @@
 {
   "name": "@pingnative/compiler",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "license": "MIT",
   "description": "TypeScript bridge and semantic pre-validator for the Rust PingCompiler AOT binary",
   "type": "module",

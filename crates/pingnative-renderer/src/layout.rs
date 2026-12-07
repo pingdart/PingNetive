@@ -1,5 +1,140 @@
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
 use pingnative_css::{AlignItems, Dimension, FlexDirection, JustifyContent, Style};
 use pingnative_runtime::{EventId, RenderNode};
+
+const TEXT_CACHE_CAP: usize = 4096;
+const WRAP_CACHE_CAP: usize = 2048;
+const SUBTREE_CACHE_CAP: usize = 2048;
+
+static DISPLAY_SCALE_CENTI: AtomicU32 = AtomicU32::new(100);
+static METRIC_LAYOUT_PASSES: AtomicU64 = AtomicU64::new(0);
+static METRIC_TEXT_HITS: AtomicU64 = AtomicU64::new(0);
+static METRIC_TEXT_MISSES: AtomicU64 = AtomicU64::new(0);
+static METRIC_WRAP_HITS: AtomicU64 = AtomicU64::new(0);
+static METRIC_WRAP_MISSES: AtomicU64 = AtomicU64::new(0);
+static METRIC_INTRINSIC_HITS: AtomicU64 = AtomicU64::new(0);
+static METRIC_INTRINSIC_MISSES: AtomicU64 = AtomicU64::new(0);
+static METRIC_SUBTREE_HITS: AtomicU64 = AtomicU64::new(0);
+static METRIC_SUBTREE_MISSES: AtomicU64 = AtomicU64::new(0);
+static METRIC_DISPLAY_LIST_REUSES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayoutPerfMetrics {
+    pub layout_passes: u64,
+    pub text_cache_hits: u64,
+    pub text_cache_misses: u64,
+    pub wrap_cache_hits: u64,
+    pub wrap_cache_misses: u64,
+    pub intrinsic_memo_hits: u64,
+    pub intrinsic_memo_misses: u64,
+    pub subtree_cache_hits: u64,
+    pub subtree_cache_misses: u64,
+    pub display_list_reuses: u64,
+    pub text_cache_len: usize,
+    pub wrap_cache_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextMeasureKey {
+    text: String,
+    size_tenths: u32,
+    bold: bool,
+    family: Option<String>,
+    scale_centi: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WrapCacheKey {
+    text: String,
+    max_w_tenths: i32,
+    size_tenths: u32,
+    bold: bool,
+    family: Option<String>,
+    scale_centi: u32,
+}
+
+static TEXT_MEASURE_CACHE: OnceLock<Mutex<HashMap<TextMeasureKey, (f32, f32)>>> = OnceLock::new();
+static WRAP_TEXT_CACHE: OnceLock<Mutex<HashMap<WrapCacheKey, Vec<String>>>> = OnceLock::new();
+
+fn text_cache() -> &'static Mutex<HashMap<TextMeasureKey, (f32, f32)>> {
+    TEXT_MEASURE_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(256)))
+}
+
+fn wrap_cache() -> &'static Mutex<HashMap<WrapCacheKey, Vec<String>>> {
+    WRAP_TEXT_CACHE.get_or_init(|| Mutex::new(HashMap::with_capacity(128)))
+}
+
+fn quantize_tenths(v: f32) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v * 10.0).round() as i32
+}
+
+/// Update active display scale used for cache keying; clears caches if scale changed.
+pub fn set_layout_display_scale(scale: f32) {
+    let clamped = if scale.is_finite() && scale > 0.25 {
+        scale
+    } else {
+        1.0
+    };
+    let next = (clamped * 100.0).round() as u32;
+    let prev = DISPLAY_SCALE_CENTI.swap(next, Ordering::Relaxed);
+    if prev != next {
+        clear_layout_caches();
+    }
+}
+
+/// Clear bounded text measurement and line-wrapping caches (e.g. after runtime font load).
+pub fn clear_layout_caches() {
+    if let Ok(mut g) = text_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = wrap_cache().lock() {
+        g.clear();
+    }
+}
+
+pub fn reset_layout_perf_metrics() {
+    METRIC_LAYOUT_PASSES.store(0, Ordering::Relaxed);
+    METRIC_TEXT_HITS.store(0, Ordering::Relaxed);
+    METRIC_TEXT_MISSES.store(0, Ordering::Relaxed);
+    METRIC_WRAP_HITS.store(0, Ordering::Relaxed);
+    METRIC_WRAP_MISSES.store(0, Ordering::Relaxed);
+    METRIC_INTRINSIC_HITS.store(0, Ordering::Relaxed);
+    METRIC_INTRINSIC_MISSES.store(0, Ordering::Relaxed);
+    METRIC_SUBTREE_HITS.store(0, Ordering::Relaxed);
+    METRIC_SUBTREE_MISSES.store(0, Ordering::Relaxed);
+    METRIC_DISPLAY_LIST_REUSES.store(0, Ordering::Relaxed);
+}
+
+pub fn layout_perf_metrics() -> LayoutPerfMetrics {
+    let text_cache_len = text_cache().lock().map(|g| g.len()).unwrap_or(0);
+    let wrap_cache_len = wrap_cache().lock().map(|g| g.len()).unwrap_or(0);
+    LayoutPerfMetrics {
+        layout_passes: METRIC_LAYOUT_PASSES.load(Ordering::Relaxed),
+        text_cache_hits: METRIC_TEXT_HITS.load(Ordering::Relaxed),
+        text_cache_misses: METRIC_TEXT_MISSES.load(Ordering::Relaxed),
+        wrap_cache_hits: METRIC_WRAP_HITS.load(Ordering::Relaxed),
+        wrap_cache_misses: METRIC_WRAP_MISSES.load(Ordering::Relaxed),
+        intrinsic_memo_hits: METRIC_INTRINSIC_HITS.load(Ordering::Relaxed),
+        intrinsic_memo_misses: METRIC_INTRINSIC_MISSES.load(Ordering::Relaxed),
+        subtree_cache_hits: METRIC_SUBTREE_HITS.load(Ordering::Relaxed),
+        subtree_cache_misses: METRIC_SUBTREE_MISSES.load(Ordering::Relaxed),
+        display_list_reuses: METRIC_DISPLAY_LIST_REUSES.load(Ordering::Relaxed),
+        text_cache_len,
+        wrap_cache_len,
+    }
+}
+
+pub fn record_display_list_reuse() {
+    METRIC_DISPLAY_LIST_REUSES.fetch_add(1, Ordering::Relaxed);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LayoutRect {
@@ -39,6 +174,37 @@ pub fn estimate_text_size(text: &str, font_size: f32, bold: bool) -> (f32, f32) 
 }
 
 pub fn estimate_text_size_for_font(
+    text: &str,
+    font_size: f32,
+    bold: bool,
+    font_family: Option<&str>,
+) -> (f32, f32) {
+    let key = TextMeasureKey {
+        text: text.to_string(),
+        size_tenths: quantize_tenths(font_size).max(1) as u32,
+        bold,
+        family: font_family.map(str::to_string),
+        scale_centi: DISPLAY_SCALE_CENTI.load(Ordering::Relaxed),
+    };
+    if let Ok(guard) = text_cache().lock() {
+        if let Some(&cached) = guard.get(&key) {
+            METRIC_TEXT_HITS.fetch_add(1, Ordering::Relaxed);
+            return cached;
+        }
+    }
+    METRIC_TEXT_MISSES.fetch_add(1, Ordering::Relaxed);
+
+    let computed = estimate_text_size_uncached(text, font_size, bold, font_family);
+    if let Ok(mut guard) = text_cache().lock() {
+        if guard.len() >= TEXT_CACHE_CAP {
+            guard.clear();
+        }
+        guard.insert(key, computed);
+    }
+    computed
+}
+
+fn estimate_text_size_uncached(
     text: &str,
     font_size: f32,
     bold: bool,
@@ -130,6 +296,39 @@ pub fn wrap_text_for_font(
     if text.is_empty() || max_width <= 0.0 {
         return vec![text.to_string()];
     }
+    let wrap_key = WrapCacheKey {
+        text: text.to_string(),
+        max_w_tenths: quantize_tenths(max_width),
+        size_tenths: quantize_tenths(font_size).max(1) as u32,
+        bold,
+        family: font_family.map(str::to_string),
+        scale_centi: DISPLAY_SCALE_CENTI.load(Ordering::Relaxed),
+    };
+    if let Ok(guard) = wrap_cache().lock() {
+        if let Some(cached) = guard.get(&wrap_key) {
+            METRIC_WRAP_HITS.fetch_add(1, Ordering::Relaxed);
+            return cached.clone();
+        }
+    }
+    METRIC_WRAP_MISSES.fetch_add(1, Ordering::Relaxed);
+
+    let computed = wrap_text_uncached(text, max_width, font_size, bold, font_family);
+    if let Ok(mut guard) = wrap_cache().lock() {
+        if guard.len() >= WRAP_CACHE_CAP {
+            guard.clear();
+        }
+        guard.insert(wrap_key, computed.clone());
+    }
+    computed
+}
+
+fn wrap_text_uncached(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+    bold: bool,
+    font_family: Option<&str>,
+) -> Vec<String> {
     if estimate_text_size_for_font(text, font_size, bold, font_family).0 <= max_width {
         return vec![text.to_string()];
     }
@@ -159,8 +358,101 @@ pub fn wrap_text_for_font(
     lines
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SubtreeLayoutKey {
+    sig: u64,
+    avail_w: Option<i32>,
+    avail_h: Option<i32>,
+    forced_w: Option<i32>,
+    forced_h: Option<i32>,
+    is_root: bool,
+    viewport_w: i32,
+    viewport_h: i32,
+}
+
+#[derive(Debug, Default)]
+pub struct LayoutFrameCache {
+    subtrees: HashMap<SubtreeLayoutKey, LayoutNode>,
+}
+
+impl LayoutFrameCache {
+    pub fn new() -> Self {
+        Self {
+            subtrees: HashMap::with_capacity(64),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.subtrees.clear();
+    }
+}
+
+type IntrinsicMemoMap = HashMap<(u64, Option<i32>, Option<i32>), (f32, f32)>;
+
+struct LayoutPassCtx<'a> {
+    sigs: HashMap<usize, u64>,
+    intrinsic_memo: IntrinsicMemoMap,
+    prev_subtrees: Option<&'a HashMap<SubtreeLayoutKey, LayoutNode>>,
+    next_subtrees: HashMap<SubtreeLayoutKey, LayoutNode>,
+}
+
+impl<'a> LayoutPassCtx<'a> {
+    fn sig_for(&self, node: &RenderNode) -> u64 {
+        self.sigs
+            .get(&(node as *const RenderNode as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+fn node_ptr_key(node: &RenderNode) -> usize {
+    node as *const RenderNode as usize
+}
+
+/// Computes deterministic recursive structural signature for a `RenderNode` tree.
+pub fn subtree_signature(node: &RenderNode) -> u64 {
+    compute_node_signature(node, None)
+}
+
+fn compute_node_signature(node: &RenderNode, mut table: Option<&mut HashMap<usize, u64>>) -> u64 {
+    let mut h = DefaultHasher::new();
+    node.id.hash(&mut h);
+    node.key.hash(&mut h);
+    node.tag.hash(&mut h);
+    node.style.hash_into(&mut h);
+    node.text.hash(&mut h);
+    node.image_src.hash(&mut h);
+    node.svg_markup.hash(&mut h);
+    node.on_click.hash(&mut h);
+    node.on_click_nav.hash(&mut h);
+    node.input_slot.hash(&mut h);
+    node.on_change.hash(&mut h);
+    node.on_submit.hash(&mut h);
+    node.is_password.hash(&mut h);
+    node.placeholder.hash(&mut h);
+    node.children.len().hash(&mut h);
+    for child in &node.children {
+        let child_sig = compute_node_signature(child, table.as_deref_mut());
+        child_sig.hash(&mut h);
+    }
+    let sig = h.finish();
+    if let Some(map) = table {
+        map.insert(node_ptr_key(node), sig);
+    }
+    sig
+}
+
 pub fn compute_layout(root: &RenderNode, viewport_w: f32, viewport_h: f32) -> LayoutNode {
+    METRIC_LAYOUT_PASSES.fetch_add(1, Ordering::Relaxed);
     let styled_root = resolve_inherited_styles(root, None, viewport_w);
+    let mut sigs = HashMap::with_capacity(64);
+    let _ = compute_node_signature(&styled_root, Some(&mut sigs));
+    let mut ctx = LayoutPassCtx {
+        sigs,
+        intrinsic_memo: HashMap::with_capacity(64),
+        prev_subtrees: None,
+        next_subtrees: HashMap::new(),
+    };
     layout_node(
         &styled_root,
         0.0,
@@ -172,7 +464,49 @@ pub fn compute_layout(root: &RenderNode, viewport_w: f32, viewport_h: f32) -> La
         true,
         viewport_w,
         viewport_h,
+        &mut ctx,
     )
+}
+
+/// Computes layout incrementally using a cross-frame `LayoutFrameCache` for unchanged subtrees.
+pub fn compute_layout_incremental(
+    root: &RenderNode,
+    viewport_w: f32,
+    viewport_h: f32,
+    cache: &mut LayoutFrameCache,
+) -> LayoutNode {
+    METRIC_LAYOUT_PASSES.fetch_add(1, Ordering::Relaxed);
+    let styled_root = resolve_inherited_styles(root, None, viewport_w);
+    let mut sigs = HashMap::with_capacity(64);
+    let _ = compute_node_signature(&styled_root, Some(&mut sigs));
+    let next_map;
+    let root_layout = {
+        let mut ctx = LayoutPassCtx {
+            sigs,
+            intrinsic_memo: HashMap::with_capacity(64),
+            prev_subtrees: Some(&cache.subtrees),
+            next_subtrees: HashMap::with_capacity(
+                cache.subtrees.len().clamp(64, SUBTREE_CACHE_CAP),
+            ),
+        };
+        let layout = layout_node(
+            &styled_root,
+            0.0,
+            0.0,
+            Some(viewport_w),
+            Some(viewport_h),
+            None,
+            None,
+            true,
+            viewport_w,
+            viewport_h,
+            &mut ctx,
+        );
+        next_map = ctx.next_subtrees;
+        layout
+    };
+    cache.subtrees = next_map;
+    root_layout
 }
 
 fn resolve_inherited_styles(
@@ -272,11 +606,42 @@ fn is_flow_child(c: &RenderNode) -> bool {
     !c.style.display_none && !c.style.position_fixed && !c.style.position_absolute
 }
 
-fn measure_intrinsic(node: &RenderNode, avail_w: Option<f32>, avail_h: Option<f32>) -> (f32, f32) {
+fn measure_intrinsic(
+    node: &RenderNode,
+    avail_w: Option<f32>,
+    avail_h: Option<f32>,
+    ctx: &mut LayoutPassCtx<'_>,
+) -> (f32, f32) {
     if node.style.display_none {
         return (0.0, 0.0);
     }
 
+    let sig = ctx.sig_for(node);
+    let memo_key = (
+        sig,
+        avail_w.map(quantize_tenths),
+        avail_h.map(quantize_tenths),
+    );
+    if sig != 0 {
+        if let Some(&cached) = ctx.intrinsic_memo.get(&memo_key) {
+            METRIC_INTRINSIC_HITS.fetch_add(1, Ordering::Relaxed);
+            return cached;
+        }
+    }
+    METRIC_INTRINSIC_MISSES.fetch_add(1, Ordering::Relaxed);
+    let computed = measure_intrinsic_uncached(node, avail_w, avail_h, ctx);
+    if sig != 0 {
+        ctx.intrinsic_memo.insert(memo_key, computed);
+    }
+    computed
+}
+
+fn measure_intrinsic_uncached(
+    node: &RenderNode,
+    avail_w: Option<f32>,
+    avail_h: Option<f32>,
+    ctx: &mut LayoutPassCtx<'_>,
+) -> (f32, f32) {
     let pad_w = node.style.padding.horizontal();
     let pad_h = node.style.padding.vertical();
 
@@ -408,6 +773,7 @@ fn measure_intrinsic(node: &RenderNode, avail_w: Option<f32>, avail_h: Option<f3
                 c,
                 Some((span_w - c.style.margin.horizontal()).max(0.0)),
                 avail_h,
+                ctx,
             );
             cur_row_h = cur_row_h.max(ch + c.style.margin.vertical());
             col_idx += span;
@@ -444,7 +810,7 @@ fn measure_intrinsic(node: &RenderNode, avail_w: Option<f32>, avail_h: Option<f3
         .iter()
         .map(|c| {
             let child_aw = max_inner_w.map(|iw| (iw - c.style.margin.horizontal()).max(0.0));
-            let (cw, ch) = measure_intrinsic(c, child_aw, avail_h);
+            let (cw, ch) = measure_intrinsic(c, child_aw, avail_h, ctx);
             (
                 cw + c.style.margin.horizontal(),
                 ch + c.style.margin.vertical(),
@@ -553,6 +919,7 @@ fn layout_node(
     is_root: bool,
     viewport_w: f32,
     viewport_h: f32,
+    ctx: &mut LayoutPassCtx<'_>,
 ) -> LayoutNode {
     if node.style.display_none {
         return LayoutNode {
@@ -577,7 +944,38 @@ fn layout_node(
     let x = origin_x + node.style.margin.left;
     let y = origin_y + node.style.margin.top;
 
-    let (intrinsic_w, intrinsic_h) = measure_intrinsic(node, avail_w, avail_h);
+    let sig = ctx.sig_for(node);
+    let subtree_key = SubtreeLayoutKey {
+        sig,
+        avail_w: avail_w.map(quantize_tenths),
+        avail_h: avail_h.map(quantize_tenths),
+        forced_w: forced_w.map(quantize_tenths),
+        forced_h: forced_h.map(quantize_tenths),
+        is_root,
+        viewport_w: quantize_tenths(viewport_w),
+        viewport_h: quantize_tenths(viewport_h),
+    };
+
+    if sig != 0 {
+        if let Some(prev_map) = ctx.prev_subtrees {
+            if let Some(cached) = prev_map.get(&subtree_key) {
+                METRIC_SUBTREE_HITS.fetch_add(1, Ordering::Relaxed);
+                let mut reused = cached.clone();
+                let dx = x - reused.rect.x;
+                let dy = y - reused.rect.y;
+                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                    shift_layout_node(&mut reused, dx, dy);
+                }
+                if ctx.next_subtrees.len() < SUBTREE_CACHE_CAP {
+                    ctx.next_subtrees.insert(subtree_key, reused.clone());
+                }
+                return reused;
+            }
+        }
+    }
+    METRIC_SUBTREE_MISSES.fetch_add(1, Ordering::Relaxed);
+
+    let (intrinsic_w, intrinsic_h) = measure_intrinsic(node, avail_w, avail_h, ctx);
     let mut width = if is_root {
         avail_w.unwrap_or(intrinsic_w)
     } else {
@@ -610,10 +1008,10 @@ fn layout_node(
     let inner_h = (height - node.style.padding.vertical()).max(0.0);
 
     let children = layout_children(
-        node, x, y, width, height, inner_x, inner_y, inner_w, inner_h, viewport_w, viewport_h,
+        node, x, y, width, height, inner_x, inner_y, inner_w, inner_h, viewport_w, viewport_h, ctx,
     );
 
-    LayoutNode {
+    let result = LayoutNode {
         id: node.id,
         tag: node.tag.clone(),
         rect: LayoutRect {
@@ -634,9 +1032,14 @@ fn layout_node(
         is_password: node.is_password,
         placeholder: node.placeholder.clone(),
         children,
+    };
+    if sig != 0 && ctx.prev_subtrees.is_some() && ctx.next_subtrees.len() < SUBTREE_CACHE_CAP {
+        ctx.next_subtrees.insert(subtree_key, result.clone());
     }
+    result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_positioned_node(
     child: &RenderNode,
     box_x: f32,
@@ -645,6 +1048,7 @@ fn layout_positioned_node(
     box_h: f32,
     viewport_w: f32,
     viewport_h: f32,
+    ctx: &mut LayoutPassCtx<'_>,
 ) -> LayoutNode {
     let left_px = child.style.left.and_then(|d| resolve_dim(d, Some(box_w)));
     let right_px = child.style.right.and_then(|d| resolve_dim(d, Some(box_w)));
@@ -680,6 +1084,7 @@ fn layout_positioned_node(
         false,
         viewport_w,
         viewport_h,
+        ctx,
     );
 
     let final_x = match (left_px, right_px) {
@@ -722,6 +1127,7 @@ fn layout_children(
     inner_h: f32,
     viewport_w: f32,
     viewport_h: f32,
+    ctx: &mut LayoutPassCtx<'_>,
 ) -> Vec<LayoutNode> {
     if parent.children.is_empty() {
         return Vec::new();
@@ -730,14 +1136,14 @@ fn layout_children(
     if parent.style.display_grid {
         return layout_grid_children(
             parent, parent_x, parent_y, parent_w, parent_h, inner_x, inner_y, inner_w, inner_h,
-            viewport_w, viewport_h,
+            viewport_w, viewport_h, ctx,
         );
     }
 
     if parent.style.flex_direction == FlexDirection::Row && parent.style.flex_wrap {
         return layout_wrapped_row_children(
             parent, parent_x, parent_y, parent_w, parent_h, inner_x, inner_y, inner_w, inner_h,
-            viewport_w, viewport_h,
+            viewport_w, viewport_h, ctx,
         );
     }
 
@@ -767,7 +1173,7 @@ fn layout_children(
 
     let measured: Vec<(f32, f32)> = flow_indices
         .iter()
-        .map(|&idx| measure_intrinsic(&parent.children[idx], Some(inner_w), Some(inner_h)))
+        .map(|&idx| measure_intrinsic(&parent.children[idx], Some(inner_w), Some(inner_h), ctx))
         .collect();
 
     let total_main: f32 = flow_indices
@@ -920,6 +1326,7 @@ fn layout_children(
 
         let laid_out = layout_node(
             child, cx, cy, c_avail_w, c_avail_h, forced_w, forced_h, false, viewport_w, viewport_h,
+            ctx,
         );
         let advance = if is_row {
             laid_out.rect.width + child.style.margin.horizontal()
@@ -940,11 +1347,11 @@ fn layout_children(
         }
         if child.style.position_fixed {
             out.push(layout_positioned_node(
-                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h,
+                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h, ctx,
             ));
         } else if child.style.position_absolute {
             out.push(layout_positioned_node(
-                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h,
+                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx,
             ));
         }
     }
@@ -965,6 +1372,7 @@ fn layout_grid_children(
     inner_h: f32,
     viewport_w: f32,
     viewport_h: f32,
+    ctx: &mut LayoutPassCtx<'_>,
 ) -> Vec<LayoutNode> {
     let cols = parent.style.grid_cols.max(1) as usize;
     let gx = eff_gap_x(&parent.style);
@@ -994,6 +1402,7 @@ fn layout_grid_children(
             child,
             Some((span_w - child.style.margin.horizontal()).max(0.0)),
             Some(inner_h),
+            ctx,
         );
         cur_row.push((idx, col_idx, span, ch + child.style.margin.vertical()));
         col_idx += span;
@@ -1028,6 +1437,7 @@ fn layout_grid_children(
                 false,
                 viewport_w,
                 viewport_h,
+                ctx,
             ));
         }
         cursor_y += row_h + gy;
@@ -1039,11 +1449,11 @@ fn layout_grid_children(
         }
         if child.style.position_fixed {
             out.push(layout_positioned_node(
-                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h,
+                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h, ctx,
             ));
         } else if child.style.position_absolute {
             out.push(layout_positioned_node(
-                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h,
+                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx,
             ));
         }
     }
@@ -1064,6 +1474,7 @@ fn layout_wrapped_row_children(
     inner_h: f32,
     viewport_w: f32,
     viewport_h: f32,
+    ctx: &mut LayoutPassCtx<'_>,
 ) -> Vec<LayoutNode> {
     let gx = eff_gap_x(&parent.style);
     let gy = eff_gap_y(&parent.style);
@@ -1081,7 +1492,7 @@ fn layout_wrapped_row_children(
 
     let measured: Vec<(f32, f32)> = flow_indices
         .iter()
-        .map(|&idx| measure_intrinsic(&parent.children[idx], Some(inner_w), Some(inner_h)))
+        .map(|&idx| measure_intrinsic(&parent.children[idx], Some(inner_w), Some(inner_h), ctx))
         .collect();
 
     let mut rows: Vec<Vec<(usize, f32, f32)>> = Vec::new();
@@ -1164,6 +1575,7 @@ fn layout_wrapped_row_children(
                 false,
                 viewport_w,
                 viewport_h,
+                ctx,
             );
             cursor_x += laid_out.rect.width + child.style.margin.horizontal();
             if pos + 1 < row_count {
@@ -1180,11 +1592,11 @@ fn layout_wrapped_row_children(
         }
         if child.style.position_fixed {
             out.push(layout_positioned_node(
-                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h,
+                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h, ctx,
             ));
         } else if child.style.position_absolute {
             out.push(layout_positioned_node(
-                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h,
+                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx,
             ));
         }
     }

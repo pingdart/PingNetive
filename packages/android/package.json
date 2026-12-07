@@ -1,6 +1,6 @@
 {
   "name": "@pingnative/android",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "license": "MIT",
   "description": "Android NDK / JNI / Gradle host bridge and build driver for PingNative",
   "type": "module",

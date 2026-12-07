@@ -426,6 +426,7 @@ struct MacWindowState {
 }
 
 unsafe extern "C" fn cb_resize(ctx: *mut c_void, width: f32, height: f32, scale: f32) {
+    crate::set_layout_display_scale(scale);
     if let Some(st) = unsafe { (ctx as *mut MacWindowState).as_mut() } {
         st.bridge.resize(width, height, scale);
     }

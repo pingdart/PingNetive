@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { syncAndroidHostTemplate } from "@pingnative/android";
 import {
   compileToNativeCrate,
@@ -10,6 +13,11 @@ import {
 } from "@pingnative/compiler";
 import { syncIosHostTemplate } from "@pingnative/ios";
 import { scanAppRoutes } from "@pingnative/router";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const cliPkgRoot = path.resolve(__dirname, "..");
+const req = createRequire(import.meta.url);
 
 const [, , command = "help", ...allArgs] = process.argv;
 const cwd = process.cwd();
@@ -39,13 +47,92 @@ function readAppName(dir: string): string {
   return m?.[1] || path.basename(dir);
 }
 
-function exec(bin: string, args: string[], runCwd = cwd): never {
+function resolvePackageRoot(pkgName: string): string | null {
+  try {
+    const pkgJson = req.resolve(`${pkgName}/package.json`);
+    return path.dirname(pkgJson);
+  } catch {
+    return null;
+  }
+}
+
+function copyDirClean(src: string, dst: string) {
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.name === "target" || entry.name === "node_modules" || entry.name === ".DS_Store") {
+      continue;
+    }
+    const s = path.join(src, entry.name);
+    const d = path.join(dst, entry.name);
+    if (entry.isDirectory()) {
+      copyDirClean(s, d);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(s, d);
+    }
+  }
+}
+
+function prepareStandaloneNativeEnv(targetAppDir: string): Record<string, string> {
+  const extra: Record<string, string> = {};
+
+  const androidRoot = resolvePackageRoot("@pingnative/android");
+  if (androidRoot && fs.existsSync(path.join(androidRoot, "template"))) {
+    extra.PINGNATIVE_ANDROID_TEMPLATE = path.join(androidRoot, "template");
+  }
+  const iosRoot = resolvePackageRoot("@pingnative/ios");
+  if (iosRoot && fs.existsSync(path.join(iosRoot, "template"))) {
+    extra.PINGNATIVE_IOS_TEMPLATE = path.join(iosRoot, "template");
+  }
+  const compilerRoot = resolvePackageRoot("@pingnative/compiler");
+  if (compilerRoot && fs.existsSync(path.join(compilerRoot, "dist", "index.js"))) {
+    extra.PINGNATIVE_COMPILER_DIST = path.join(compilerRoot, "dist", "index.js");
+  }
+
+  // Stage bundled standalone Rust crates from @pingnative/{css,router,runtime,renderer}/crate
+  // when running outside a PingNative source checkout or when repo crates are not explicitly forced.
+  const rustPkgs = [
+    { pkg: "@pingnative/css", crate: "pingnative-css" },
+    { pkg: "@pingnative/router", crate: "pingnative-router" },
+    { pkg: "@pingnative/runtime", crate: "pingnative-runtime" },
+    { pkg: "@pingnative/renderer", crate: "pingnative-renderer" },
+  ];
+  const resolvedCrates = rustPkgs
+    .map(({ pkg, crate }) => {
+      const root = resolvePackageRoot(pkg);
+      const crateDir = root ? path.join(root, "crate") : "";
+      return crateDir && fs.existsSync(path.join(crateDir, "Cargo.toml"))
+        ? { crate, crateDir }
+        : null;
+    })
+    .filter((x): x is { crate: string; crateDir: string } => x !== null);
+
+  if (resolvedCrates.length === rustPkgs.length && !findRustWorkspaceManifest(cwd)) {
+    const stageRoot = path.join(targetAppDir, ".pingnative", "sdk-crates");
+    fs.mkdirSync(stageRoot, { recursive: true });
+    for (const { crate, crateDir } of resolvedCrates) {
+      const dst = path.join(stageRoot, crate);
+      if (!fs.existsSync(path.join(dst, "Cargo.toml"))) {
+        copyDirClean(crateDir, dst);
+      }
+    }
+    extra.PINGNATIVE_CRATES_DIR = stageRoot;
+  }
+
+  return extra;
+}
+
+function exec(bin: string, args: string[], runCwd = cwd, extraEnv: Record<string, string> = {}): never {
   const res = spawnSync(bin, args, {
     cwd: runCwd,
     stdio: "inherit",
     shell: process.platform === "win32",
+    env: { ...process.env, ...extraEnv },
   });
-  process.exit(res.status ?? 0);
+  if (res.error) {
+    console.error(`Failed to execute ${bin}: ${res.error.message}`);
+    process.exit(1);
+  }
+  process.exit(res.status ?? 1);
 }
 
 function findRustWorkspaceManifest(startDir: string): string | null {
@@ -92,11 +179,45 @@ function isSelfOrScriptShim(filePath: string): boolean {
   }
 }
 
+function resolveBundledNativeBinary(): string | null {
+  const binName = process.platform === "win32" ? "pingnative.exe" : "pingnative";
+  const relPath = `${process.platform}-${process.arch}/${binName}`;
+  const candidate = path.join(cliPkgRoot, "native-bin", relPath);
+  if (!fs.existsSync(candidate)) return null;
+
+  const checksumsPath = path.join(cliPkgRoot, "native-bin", "checksums.sha256");
+  if (!fs.existsSync(checksumsPath)) {
+    throw new Error(`Missing checksums.sha256 alongside bundled native binary: ${candidate}`);
+  }
+  const lines = fs.readFileSync(checksumsPath, "utf8").split(/\r?\n/);
+  const match = lines.find((l) => l.trim().endsWith(`  ${relPath}`));
+  if (!match) {
+    throw new Error(`No SHA-256 entry for ${relPath} in checksums.sha256`);
+  }
+  const expected = match.trim().split(/\s+/)[0].toLowerCase();
+  const actual = crypto.createHash("sha256").update(fs.readFileSync(candidate)).digest("hex").toLowerCase();
+  if (actual !== expected) {
+    throw new Error(
+      `Checksum verification failed for ${candidate}: expected ${expected}, got ${actual}`
+    );
+  }
+  if (process.platform !== "win32") {
+    const mode = fs.statSync(candidate).mode;
+    if ((mode & 0o111) === 0) {
+      fs.chmodSync(candidate, 0o755);
+    }
+  }
+  return candidate;
+}
+
 function findInstalledNativeBinary(): string | null {
   const envBin = process.env.PINGNATIVE_BIN?.trim();
   if (envBin && fs.existsSync(envBin) && !isSelfOrScriptShim(envBin)) {
     return envBin;
   }
+  const bundled = resolveBundledNativeBinary();
+  if (bundled) return bundled;
+
   const binName = process.platform === "win32" ? "pingnative.exe" : "pingnative";
   const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {
@@ -111,20 +232,26 @@ function findInstalledNativeBinary(): string | null {
 }
 
 function runNativeOrFallback(nativeArgs: string[], fallback?: () => void): never {
+  const nativeEnv = prepareStandaloneNativeEnv(appDir);
   const nativeBin = findInstalledNativeBinary();
   if (nativeBin) {
-    exec(nativeBin, nativeArgs);
+    exec(nativeBin, nativeArgs, cwd, nativeEnv);
   }
   const manifest = findRustWorkspaceManifest(cwd);
   if (manifest) {
-    exec("cargo", ["run", "--manifest-path", manifest, "-p", "pingnative-cli", "--", ...nativeArgs]);
+    exec(
+      "cargo",
+      ["run", "--manifest-path", manifest, "-p", "pingnative-cli", "--", ...nativeArgs],
+      cwd,
+      nativeEnv
+    );
   }
   if (fallback) {
     fallback();
     process.exit(0);
   }
   console.error(
-    "pingnative native binary not found on PATH (and no Rust workspace Cargo.toml detected).\nInstall the `pingnative` native CLI binary or set PINGNATIVE_BIN."
+    "pingnative native binary not found for this platform.\nInstall the `pingnative` native CLI binary or set PINGNATIVE_BIN."
   );
   process.exit(1);
 }
@@ -182,10 +309,9 @@ export default defineConfig({
 
 if (command === "info") {
   runNativeOrFallback(["info"], () => {
-    console.log("PingNative CLI v0.1.0-alpha.1 (Node SDK)");
+    console.log("PingNative CLI v0.1.0-alpha.2 (Node SDK)");
     console.log(`  Platform : ${process.platform} (${process.arch})`);
     console.log(`  Node.js  : ${process.version}`);
-    console.log("  Native   : install native `pingnative` binary for desktop/mobile AOT builds");
   });
 }
 
@@ -199,7 +325,7 @@ if (command === "doctor") {
     console.log(`  node      : ${process.version}`);
     console.log(`  rustc     : ${check("rustc", ["--version"])}`);
     console.log(`  cargo     : ${check("cargo", ["--version"])}`);
-    console.log(`  pingnative: ${findInstalledNativeBinary() ?? "not in PATH"}`);
+    console.log(`  pingnative: ${findInstalledNativeBinary() ?? "not installed"}`);
   });
 }
 
@@ -255,6 +381,15 @@ if (command === "check" || command === "inspect") {
   });
 }
 
+if (command === "migrate") {
+  const args = ["migrate", "--app", appDir];
+  if (allArgs.includes("--dry-run")) args.push("--dry-run");
+  if (allArgs.includes("--apply")) args.push("--apply");
+  if (allArgs.includes("--yes")) args.push("--yes");
+  if (jsonMode) args.push("--json");
+  runNativeOrFallback(args);
+}
+
 if (command === "devices") {
   runNativeOrFallback(["devices"]);
 }
@@ -268,14 +403,22 @@ if (command === "compile") {
 }
 
 if (command === "bench") {
-  runNativeOrFallback(["bench", "--app", appDir]);
+  const args = ["bench", "--app", appDir];
+  if (jsonMode) args.push("--json");
+  if (allArgs.includes("--with-aot-build")) args.push("--with-aot-build");
+  runNativeOrFallback(args);
 }
 
 if (command === "dev") {
   const appName = readAppName(appDir);
   if (target === "web") {
     setTerminalTitle(`${appName} • Web`);
-    exec("npx", ["next", "dev"], appDir);
+    const localNext = path.join(appDir, "node_modules", ".bin", process.platform === "win32" ? "next.cmd" : "next");
+    if (fs.existsSync(localNext)) {
+      exec(localNext, ["dev"], appDir);
+    } else {
+      exec("npx", ["--no-install", "next", "dev"], appDir);
+    }
   } else if (target === "desktop" || target === "macos" || target === "windows" || target === "linux") {
     setTerminalTitle(`${appName} • ${target === "desktop" ? "Desktop" : target}`);
     runNativeOrFallback(["dev", target, "--app", appDir, ...allArgs.filter((a) => a !== target)]);
@@ -318,7 +461,7 @@ if (command === "build") {
   }
 }
 
-console.log(`PingNative CLI v0.1.0-alpha.1
+console.log(`PingNative CLI v0.1.0-alpha.2
 Usage:
   pingnative init
   pingnative info
@@ -327,7 +470,8 @@ Usage:
   pingnative routes [--app <dir>]
   pingnative check [--app <dir>] [--json] [--skip-typecheck]
   pingnative inspect [--app <dir>] [--json]
-  pingnative bench [--app <dir>]
+  pingnative migrate [--app <dir>] [--dry-run] [--apply --yes] [--json]
+  pingnative bench [--app <dir>] [--json] [--with-aot-build]
   pingnative clean [--app <dir>]
   pingnative compile [--app <dir>] [--out <dir>] [--skip-typecheck]
   pingnative dev <web|desktop|macos|windows|linux|android|ios> [--app <dir>]

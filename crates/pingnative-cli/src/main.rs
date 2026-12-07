@@ -82,7 +82,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         "doctor" => scanner::run_doctor(),
         "info" => {
-            println!("PingNative CLI & Engine v0.1.0-alpha.1");
+            println!("PingNative CLI & Engine v0.1.0-alpha.2");
             println!(
                 "  Host OS / Arch : {} / {}",
                 env::consts::OS,
@@ -129,7 +129,15 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
-        "bench" => scanner::run_benchmark(&app_dir),
+        "bench" => {
+            let with_aot = std::env::args().any(|a| a == "--with-aot-build");
+            scanner::run_benchmark(&app_dir, json_flag, with_aot)
+        }
+        "migrate" => {
+            let apply = std::env::args().any(|a| a == "--apply");
+            let yes = std::env::args().any(|a| a == "--yes");
+            scanner::run_migration_assistant(&app_dir, apply, yes, json_flag)
+        }
         "routes" => {
             let manifest = scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
             println!("PingNative Routes ({}):", app_dir.display());
@@ -469,10 +477,7 @@ fn build_android_apk(
     let _ = emit_app_from_dir(app_dir, out_dir, CompileTarget::Android)?;
 
     let android_out = app_dir.join(".pingnative").join("android");
-    let template_dir = resolve_workspace_root()
-        .join("packages")
-        .join("android")
-        .join("template");
+    let template_dir = resolve_template_dir(app_dir, "android");
     if template_dir.is_dir() {
         copy_dir_recursive(&template_dir, &android_out).map_err(|e| e.to_string())?;
         println!("Synced Android host project -> {}", android_out.display());
@@ -2528,10 +2533,7 @@ dependencies {{
 
 fn sync_ios_config(app_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
     let ios_out = app_dir.join(".pingnative").join("ios");
-    let template_dir = resolve_workspace_root()
-        .join("packages")
-        .join("ios")
-        .join("template");
+    let template_dir = resolve_template_dir(app_dir, "ios");
     if template_dir.is_dir() {
         copy_dir_recursive(&template_dir, &ios_out).map_err(|e| e.to_string())?;
     }
@@ -2802,7 +2804,7 @@ fn emit_app_from_dir(
         None
     };
 
-    let crates_root = resolve_crates_root();
+    let crates_root = resolve_crates_root_for_app(app_dir);
     emit_full_app_crate(
         &routes,
         &body_classes,
@@ -2837,11 +2839,80 @@ fn find_adb_bin() -> Option<PathBuf> {
 }
 
 fn resolve_crates_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or(manifest_dir)
+    if let Some(env_dir) = env::var_os("PINGNATIVE_CRATES_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("pingnative-runtime").join("Cargo.toml").is_file() {
+            return p;
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for cand in [
+            exe.parent().map(|d| d.join("sdk").join("crates")),
+            exe.parent()
+                .and_then(Path::parent)
+                .map(|d| d.join("sdk").join("crates")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if cand.join("pingnative-runtime").join("Cargo.toml").is_file() {
+                return cand;
+            }
+        }
+    }
+    if env::var("PINGNATIVE_IGNORE_REPO_CARGO_DIR").as_deref() != Ok("1") {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(parent) = manifest_dir.parent() {
+            if parent
+                .join("pingnative-runtime")
+                .join("Cargo.toml")
+                .is_file()
+            {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn resolve_crates_root_for_app(app_dir: &Path) -> PathBuf {
+    let staged = app_dir.join(".pingnative").join("sdk-crates");
+    if staged
+        .join("pingnative-runtime")
+        .join("Cargo.toml")
+        .is_file()
+    {
+        return staged;
+    }
+    resolve_crates_root()
+}
+
+fn resolve_template_dir(app_dir: &Path, platform: &str) -> PathBuf {
+    let env_key = match platform {
+        "android" => "PINGNATIVE_ANDROID_TEMPLATE",
+        "ios" => "PINGNATIVE_IOS_TEMPLATE",
+        _ => "",
+    };
+    if !env_key.is_empty() {
+        if let Some(val) = env::var_os(env_key) {
+            let p = PathBuf::from(val);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
+    let nm = app_dir
+        .join("node_modules")
+        .join("@pingnative")
+        .join(platform)
+        .join("template");
+    if nm.is_dir() {
+        return nm;
+    }
+    resolve_workspace_root()
+        .join("packages")
+        .join(platform)
+        .join("template")
 }
 
 fn resolve_workspace_root() -> PathBuf {
@@ -3104,7 +3175,7 @@ fn generate_capability_matrix_markdown() -> String {
 
 fn print_help() {
     println!(
-        "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.1
+        "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.2
 Usage:
   pingnative info
   pingnative doctor
@@ -3113,7 +3184,8 @@ Usage:
   pingnative routes --app <path>
   pingnative check --app <path> [--json] [--skip-typecheck]
   pingnative inspect --app <path> [--json]
-  pingnative bench --app <path>
+  pingnative migrate --app <path> [--dry-run] [--apply --yes] [--json]
+  pingnative bench --app <path> [--json] [--with-aot-build]
   pingnative clean --app <path>
   pingnative compile --app <path> [--out <dir>] [--skip-typecheck]
   pingnative dev <desktop|macos|windows|linux|android|ios> --app <path> [-d <device-id>] [--abi arm64-v8a,x86_64]

@@ -1,14 +1,14 @@
 # PingNative Quickstart (`QUICKSTART.md`)
 
-Get started with **PingNative `v0.1.0-alpha.1` (Developer Preview)** in under five minutes.
+Get started with **PingNative `v0.1.0-alpha.2` (Developer Preview)** in under five minutes.
 
 ## 1. Scaffold or Inspect an App
 
-From the PingNative monorepo (or once `@pingnative/cli` & `create-pingnative-app` `0.1.0-alpha.1` are installed):
+From the PingNative monorepo (or using `@pingnative/cli` & `create-pingnative-app` `0.1.0-alpha.2` tarballs/packages):
 
 ```bash
 # Option A: Scaffold a new project
-npx create-pingnative-app@0.1.0-alpha.1 my-app
+npx create-pingnative-app@0.1.0-alpha.2 my-app
 cd my-app
 pnpm install
 
@@ -33,6 +33,7 @@ pnpm exec pingnative info
 pnpm exec pingnative doctor
 pnpm exec pingnative inspect
 pnpm exec pingnative check
+pnpm exec pingnative migrate --dry-run
 ```
 
 ## 2. Run on Web (Next.js 16.5)
@@ -46,7 +47,7 @@ pnpm --filter my-app dev
 
 ## 3. Build & Run Standalone Native Targets
 
-> Native AOT targets require the Rust toolchain (`cargo`) and target OS SDKs. Both `pingnative compile` and `pingnative build` automatically run TypeScript semantic pre-checks (`tsc` / `validateAppTypeScriptSemantics`) before codegen unless `--skip-typecheck` is passed.
+> Native AOT targets require the Rust toolchain (`cargo`) and target OS SDKs. Both `pingnative compile` and `pingnative build` enforce mandatory TypeScript semantic pre-checks (`tsc` / `validateAppTypeScriptSemantics`) by default before codegen unless `--skip-typecheck` is explicitly passed. Outside the PingNative monorepo, `@pingnative/cli` automatically stages bundled `@pingnative/{css,router,runtime,renderer}/crate` SDK crates and SHA-256-verifies its host `pingnative` binary.
 
 ### macOS Standalone `.app` & `.dmg`
 

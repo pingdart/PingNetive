@@ -52,6 +52,16 @@ pub struct CompatibilityReport {
     pub findings: Vec<CompatFinding>,
 }
 
+fn json_escape_str(s: &str) -> String {
+    format!(
+        "\"{}\"",
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+    )
+}
+
 impl CompatibilityReport {
     pub fn count_by(&self, cat: CompatCategory) -> usize {
         self.findings.iter().filter(|f| f.category == cat).count()
@@ -103,14 +113,7 @@ impl CompatibilityReport {
     }
 
     pub fn format_json(&self) -> String {
-        let esc = |s: &str| {
-            format!(
-                "\"{}\"",
-                s.replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('\n', "\\n")
-            )
-        };
+        let esc = json_escape_str;
         let list = |items: &[String]| -> String {
             let parts: Vec<String> = items
                 .iter()
@@ -456,12 +459,25 @@ pub fn run_ts_semantic_precheck(app_dir: &Path, skip: bool) -> Result<(), String
         return Ok(());
     }
 
-    let workspace_root = crate::resolve_workspace_root();
-    let compiler_dist = workspace_root
-        .join("packages")
-        .join("compiler")
-        .join("dist")
-        .join("index.js");
+    let compiler_dist = std::env::var_os("PINGNATIVE_COMPILER_DIST")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let p = app_dir
+                .join("node_modules")
+                .join("@pingnative")
+                .join("compiler")
+                .join("dist")
+                .join("index.js");
+            p.is_file().then_some(p)
+        })
+        .unwrap_or_else(|| {
+            crate::resolve_workspace_root()
+                .join("packages")
+                .join("compiler")
+                .join("dist")
+                .join("index.js")
+        });
 
     if compiler_dist.is_file() {
         let script = r#"
@@ -657,9 +673,40 @@ pub fn run_doctor() -> Result<(), String> {
     Ok(())
 }
 
-/// Measure deterministic AOT compile time, initial PingEngine frame time,
-/// warm 100-iteration interaction/re-layout latency, and present artifact sizes.
-pub fn run_benchmark(app_dir: &Path) -> Result<(), String> {
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+fn percentile_us(sorted_us: &[f64], pct: usize) -> f64 {
+    if sorted_us.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted_us.len() - 1) * pct) / 100;
+    sorted_us[idx]
+}
+
+/// Measure TSX->IR lowering, Rust codegen, engine init, isolated layout/display-list P50/P95/P99,
+/// cache hit/miss instrumentation, and present artifact/bundle sizes.
+pub fn run_benchmark(
+    app_dir: &Path,
+    json_output: bool,
+    with_aot_build: bool,
+) -> Result<(), String> {
     use std::time::Instant;
     let abs_app = app_dir
         .canonicalize()
@@ -674,36 +721,65 @@ pub fn run_benchmark(app_dir: &Path) -> Result<(), String> {
     }
 
     let cfg = load_app_config(&abs_app);
+    pingnative_renderer::clear_layout_caches();
+    pingnative_renderer::reset_layout_perf_metrics();
 
-    // 1. Route discovery + AOT TSX->IR compilation
-    let t_compile_start = Instant::now();
+    // 1. Route discovery + TSX->IR lowering + Rust codegen timing (kept strictly distinct)
+    let t_ir_start = Instant::now();
     let manifest = scan_app_dir(&app_subdir).map_err(|e| e.to_string())?;
-    let mut compiled_routes = 0usize;
+    let mut compiled_irs = Vec::new();
     let mut total_bytes_ir_inputs = 0usize;
     for entry in &manifest.routes {
         total_bytes_ir_inputs += fs::read(&entry.page_file).map(|b| b.len()).unwrap_or(0);
-        let _ = compile_tsx_file_for_target(&entry.page_file, target).map_err(|e| e.to_string())?;
-        compiled_routes += 1;
+        let ir =
+            compile_tsx_file_for_target(&entry.page_file, target).map_err(|e| e.to_string())?;
+        compiled_irs.push(ir);
     }
-    let compile_ms = t_compile_start.elapsed().as_secs_f64() * 1000.0;
+    let tsx_to_ir_ms = t_ir_start.elapsed().as_secs_f64() * 1000.0;
+
+    let t_codegen_start = Instant::now();
+    let mut generated_rust_bytes = 0usize;
+    for ir in &compiled_irs {
+        let rust_code = pingnative_compiler::emit_rust_module(ir);
+        generated_rust_bytes += rust_code.len();
+    }
+    let rust_codegen_ms = t_codegen_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut complete_aot_build_ms: Option<f64> = None;
+    if with_aot_build {
+        let t_full = Instant::now();
+        let aot_manifest = abs_app.join(".pingnative").join("aot").join("Cargo.toml");
+        if aot_manifest.is_file() {
+            let status = Command::new("cargo")
+                .args(["build", "--release", "--manifest-path"])
+                .arg(&aot_manifest)
+                .status()
+                .map_err(|e| format!("Failed invoking cargo for AOT build benchmark: {e}"))?;
+            if !status.success() {
+                return Err("Native AOT release build benchmark failed".into());
+            }
+            complete_aot_build_ms = Some(t_full.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
 
     // 2. Shell construction + initial PingEngine layout & draw list generation
-    let t_boot_start = Instant::now();
+    let t_shell = Instant::now();
     let shell = crate::desktop_shell::DesktopShellApp::from_app_dir_for_target(
         abs_app.clone(),
         &manifest,
         target,
     )?;
+    let shell_init_ms = t_shell.elapsed().as_secs_f64() * 1000.0;
+
+    let t_first_frame = Instant::now();
     let mut engine = pingnative_renderer::PingEngine::new(shell, 960.0, 680.0);
-    let boot_and_first_frame_ms = t_boot_start.elapsed().as_secs_f64() * 1000.0;
+    let first_frame_ms = t_first_frame.elapsed().as_secs_f64() * 1000.0;
     let initial_cmd_count = engine.commands().len();
 
-    // 3. Warm 100-iteration state update + layout + draw list rebuild
+    // 3. Isolated warm 100-iteration active state-mutation + resize -> layout -> display list
     let click_target = engine.commands().iter().find_map(|c| match c {
         pingnative_renderer::DrawCommand::DrawText { text, box_rect, .. }
-            if text.contains("Increment")
-                || text.contains("Customers")
-                || text.contains("Sign In") =>
+            if text == "Increment" || text == "Sign In" || text == "Customers" =>
         {
             Some((
                 box_rect.x + box_rect.width / 2.0,
@@ -713,7 +789,9 @@ pub fn run_benchmark(app_dir: &Path) -> Result<(), String> {
         _ => None,
     });
 
-    let mut samples_us = Vec::with_capacity(100);
+    pingnative_renderer::reset_layout_perf_metrics();
+    let mut warm_frame_us = Vec::with_capacity(100);
+    let mut warm_relayout_us = Vec::with_capacity(100);
     for i in 0..100usize {
         let t_iter = Instant::now();
         if let Some((cx, cy)) = click_target {
@@ -725,58 +803,186 @@ pub fn run_benchmark(app_dir: &Path) -> Result<(), String> {
         } else {
             engine.resize(960.0 + ((i % 4) as f32), 680.0);
         }
-        samples_us.push(t_iter.elapsed().as_secs_f64() * 1_000_000.0);
+        warm_frame_us.push(t_iter.elapsed().as_secs_f64() * 1_000_000.0);
+
+        let t_layout = Instant::now();
+        let _ = pingnative_renderer::compute_layout(engine.host.tree(), 960.0, 680.0);
+        warm_relayout_us.push(t_layout.elapsed().as_secs_f64() * 1_000_000.0);
     }
-    samples_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let sum_us: f64 = samples_us.iter().sum();
-    let mean_us = sum_us / (samples_us.len() as f64);
-    let p50_us = samples_us[samples_us.len() / 2];
-    let p95_us = samples_us[(samples_us.len() * 95) / 100];
-    let min_us = samples_us[0];
-    let max_us = *samples_us.last().unwrap_or(&0.0);
 
-    println!("PingNative Benchmark Report");
-    println!("  App        : {} ({})", cfg.app_name, abs_app.display());
-    println!("  Host target: {:?}", target);
-    println!(
-        "  Routes     : {} routes ({} bytes TSX source)",
-        compiled_routes, total_bytes_ir_inputs
-    );
-    println!("  AOT compile: {:.3} ms (route scan + TSX->IR)", compile_ms);
-    println!(
-        "  Engine boot: {:.3} ms (IR + CSS + initial PingEngine frame, {} draw commands)",
-        boot_and_first_frame_ms, initial_cmd_count
-    );
-    println!(
-        "  Warm frame (100x state/resize->layout->drawlist): min={:.1} us | mean={:.1} us | p50={:.1} us | p95={:.1} us | max={:.1} us",
-        min_us, mean_us, p50_us, p95_us, max_us
-    );
+    warm_frame_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    warm_relayout_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mean_frame_us: f64 = warm_frame_us.iter().sum::<f64>() / (warm_frame_us.len() as f64);
+    let mean_layout_us: f64 =
+        warm_relayout_us.iter().sum::<f64>() / (warm_relayout_us.len() as f64);
+    let metrics = engine.perf_metrics();
 
-    println!("\nPresent Build Artifact Sizes:");
-    let candidates = [
+    let app_bundle_dir = abs_app.join(".pingnative/macos/PingNative.app");
+    let macos_bundle_bytes = if app_bundle_dir.is_dir() {
+        Some(dir_size_bytes(&app_bundle_dir))
+    } else {
+        None
+    };
+
+    let artifact_candidates = [
         (
-            "macOS Binary",
+            "macosBinary",
+            "macOS Executable",
             abs_app.join(".pingnative/macos/PingNative.app/Contents/MacOS/PingNative"),
         ),
         (
+            "macosDmg",
             "macOS DMG",
             abs_app.join(".pingnative/macos/PingNative.dmg"),
         ),
-        ("Linux Binary", abs_app.join(".pingnative/linux/pingnative")),
         (
+            "linuxBinary",
+            "Linux Executable",
+            abs_app.join(".pingnative/linux/pingnative"),
+        ),
+        (
+            "windowsExe",
             "Windows EXE",
             abs_app.join(".pingnative/windows/pingnative-app.exe"),
         ),
         (
+            "androidApk",
             "Android Release APK",
             abs_app.join(".pingnative/android/app/build/outputs/apk/release/app-release.apk"),
         ),
         (
+            "androidAab",
             "Android Release AAB",
             abs_app.join(".pingnative/android/app/build/outputs/bundle/release/app-release.aab"),
         ),
     ];
-    for (label, path) in candidates {
+
+    if json_output {
+        let mut artifacts_json = Vec::new();
+        for (key, _, p) in &artifact_candidates {
+            match fs::metadata(p) {
+                Ok(m) => artifacts_json.push(format!("\"{}\":{}", key, m.len())),
+                Err(_) => artifacts_json.push(format!("\"{}\":null", key)),
+            }
+        }
+        if let Some(b) = macos_bundle_bytes {
+            artifacts_json.push(format!("\"macosBundle\":{b}"));
+        } else {
+            artifacts_json.push("\"macosBundle\":null".into());
+        }
+        println!(
+            "{{\"app\":{},\"target\":\"{:?}\",\"routes\":{},\"tsxBytes\":{},\"rustGeneratedBytes\":{},\"tsxToIrMs\":{:.3},\"rustCodegenMs\":{:.3},\"completeAotBuildMs\":{},\"shellInitMs\":{:.3},\"firstFrameMs\":{:.3},\"initialDrawCommands\":{},\"warmFrameUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"warmColdTreeLayoutUs\":{{\"min\":{:.1},\"mean\":{:.1},\"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"max\":{:.1}}},\"cacheMetrics\":{{\"textHits\":{},\"textMisses\":{},\"wrapHits\":{},\"wrapMisses\":{},\"intrinsicHits\":{},\"intrinsicMisses\":{},\"subtreeHits\":{},\"subtreeMisses\":{},\"displayListReuses\":{},\"textCacheLen\":{},\"wrapCacheLen\":{}}},\"artifactsBytes\":{{{}}}}}",
+            json_escape_str(&cfg.app_name),
+            target,
+            compiled_irs.len(),
+            total_bytes_ir_inputs,
+            generated_rust_bytes,
+            tsx_to_ir_ms,
+            rust_codegen_ms,
+            complete_aot_build_ms
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "null".into()),
+            shell_init_ms,
+            first_frame_ms,
+            initial_cmd_count,
+            warm_frame_us[0],
+            mean_frame_us,
+            percentile_us(&warm_frame_us, 50),
+            percentile_us(&warm_frame_us, 95),
+            percentile_us(&warm_frame_us, 99),
+            *warm_frame_us.last().unwrap_or(&0.0),
+            warm_relayout_us[0],
+            mean_layout_us,
+            percentile_us(&warm_relayout_us, 50),
+            percentile_us(&warm_relayout_us, 95),
+            percentile_us(&warm_relayout_us, 99),
+            *warm_relayout_us.last().unwrap_or(&0.0),
+            metrics.text_cache_hits,
+            metrics.text_cache_misses,
+            metrics.wrap_cache_hits,
+            metrics.wrap_cache_misses,
+            metrics.intrinsic_memo_hits,
+            metrics.intrinsic_memo_misses,
+            metrics.subtree_cache_hits,
+            metrics.subtree_cache_misses,
+            metrics.display_list_reuses,
+            metrics.text_cache_len,
+            metrics.wrap_cache_len,
+            artifacts_json.join(","),
+        );
+        return Ok(());
+    }
+
+    println!("PingNative Benchmark Report");
+    println!(
+        "  App                : {} ({})",
+        cfg.app_name,
+        abs_app.display()
+    );
+    println!("  Host target        : {:?}", target);
+    println!(
+        "  Routes             : {} routes ({} B TSX -> {} B Rust IR codegen)",
+        compiled_irs.len(),
+        total_bytes_ir_inputs,
+        generated_rust_bytes
+    );
+    println!("  TSX -> IR lowering : {:.3} ms", tsx_to_ir_ms);
+    println!("  Rust AOT codegen   : {:.3} ms", rust_codegen_ms);
+    if let Some(full_ms) = complete_aot_build_ms {
+        println!(
+            "  Full native build  : {:.3} ms (cargo build --release)",
+            full_ms
+        );
+    } else {
+        println!("  Full native build  : skipped (pass `--with-aot-build` to measure cargo release build)");
+    }
+    println!("  Shell init (IR+CSS): {:.3} ms", shell_init_ms);
+    println!(
+        "  First frame layout : {:.3} ms ({} draw commands)",
+        first_frame_ms, initial_cmd_count
+    );
+    println!(
+        "  Warm state->frame  (100x): min={:.1} us | mean={:.1} us | p50={:.1} us | p95={:.1} us | p99={:.1} us | max={:.1} us",
+        warm_frame_us[0],
+        mean_frame_us,
+        percentile_us(&warm_frame_us, 50),
+        percentile_us(&warm_frame_us, 95),
+        percentile_us(&warm_frame_us, 99),
+        *warm_frame_us.last().unwrap_or(&0.0)
+    );
+    println!(
+        "  Warm compute_layout(100x): min={:.1} us | mean={:.1} us | p50={:.1} us | p95={:.1} us | p99={:.1} us | max={:.1} us",
+        warm_relayout_us[0],
+        mean_layout_us,
+        percentile_us(&warm_relayout_us, 50),
+        percentile_us(&warm_relayout_us, 95),
+        percentile_us(&warm_relayout_us, 99),
+        *warm_relayout_us.last().unwrap_or(&0.0)
+    );
+    println!(
+        "  Cache stats        : text(hit={}, miss={}, len={}) | wrap(hit={}, miss={}) | intrinsic(hit={}, miss={}) | subtree(hit={}, miss={}) | dl_reuse={}",
+        metrics.text_cache_hits,
+        metrics.text_cache_misses,
+        metrics.text_cache_len,
+        metrics.wrap_cache_hits,
+        metrics.wrap_cache_misses,
+        metrics.intrinsic_memo_hits,
+        metrics.intrinsic_memo_misses,
+        metrics.subtree_cache_hits,
+        metrics.subtree_cache_misses,
+        metrics.display_list_reuses,
+    );
+
+    println!("\nPresent Build Artifact & Bundle Sizes:");
+    if let Some(bundle_bytes) = macos_bundle_bytes {
+        println!(
+            "  {:<22}: {:.2} MiB ({} bytes)",
+            "macOS .app Bundle",
+            (bundle_bytes as f64) / (1024.0 * 1024.0),
+            bundle_bytes
+        );
+    }
+    for (_, label, path) in artifact_candidates {
         match fs::metadata(&path) {
             Ok(meta) => {
                 let bytes = meta.len();
@@ -789,6 +995,202 @@ pub fn run_benchmark(app_dir: &Path) -> Result<(), String> {
         }
     }
 
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationSuggestion {
+    pub file: String,
+    pub kind: String,
+    pub severity: String,
+    pub description: String,
+    pub preview_diff: Option<String>,
+}
+
+/// Generates non-destructive migration plans for an existing Next.js project.
+pub fn plan_nextjs_migration(app_dir: &Path) -> (CompatibilityReport, Vec<MigrationSuggestion>) {
+    let rep = scan_nextjs_app_compatibility(app_dir);
+    let mut suggestions = Vec::new();
+
+    if !app_dir.join("pingnative.config.ts").is_file() {
+        suggestions.push(MigrationSuggestion {
+            file: "pingnative.config.ts".into(),
+            kind: "scaffold-config".into(),
+            severity: "required".into(),
+            description: "Create PingNative configuration referencing packageName, bundleId, and public/fonts.".into(),
+            preview_diff: Some("+ export default defineConfig({ appName, targets: [\"web\", \"desktop\", \"android\", \"ios\"] })".into()),
+        });
+    }
+    if !app_dir.join(".pingnative/web-fonts.css").is_file() {
+        suggestions.push(MigrationSuggestion {
+            file: ".pingnative/web-fonts.css".into(),
+            kind: "sync-fonts".into(),
+            severity: "recommended".into(),
+            description:
+                "Generate @font-face CSS from public/fonts for Web parity with native backends."
+                    .into(),
+            preview_diff: Some("+ /* Auto-generated PingNative Web font faces */".into()),
+        });
+    }
+
+    for f in &rep.findings {
+        match f.area.as_str() {
+            "browser-api" if f.item == "localStorage" => {
+                suggestions.push(MigrationSuggestion {
+                    file: f.file.clone(),
+                    kind: "adapter-storage".into(),
+                    severity: "action-needed".into(),
+                    description: "Replace browser `localStorage` with cross-platform `stor` from `@pingnative/core`.".into(),
+                    preview_diff: Some("- localStorage.getItem(k) -> + stor.get(k, \"\")".into()),
+                });
+            }
+            "browser-api" => {
+                suggestions.push(MigrationSuggestion {
+                    file: f.file.clone(),
+                    kind: "adapter-browser".into(),
+                    severity: "action-needed".into(),
+                    description: f.message.clone(),
+                    preview_diff: Some(
+                        "+ if (os.isWeb) { ... } else { /* @pingnative/core native adapter */ }"
+                            .into(),
+                    ),
+                });
+            }
+            "third-party-npm" => {
+                suggestions.push(MigrationSuggestion {
+                    file: f.file.clone(),
+                    kind: "npm-dependency".into(),
+                    severity: "warning".into(),
+                    description: format!("{} ({})", f.item, f.message),
+                    preview_diff: None,
+                });
+            }
+            "app-router-api" => {
+                suggestions.push(MigrationSuggestion {
+                    file: f.file.clone(),
+                    kind: "web-api-separation".into(),
+                    severity: "info".into(),
+                    description: format!("Keep server route `{}` on Web Next.js; native builds call full HTTPS URLs.", f.item),
+                    preview_diff: None,
+                });
+            }
+            "aot-compiler" => {
+                suggestions.push(MigrationSuggestion {
+                    file: f.file.clone(),
+                    kind: "aot-syntax".into(),
+                    severity: "error".into(),
+                    description: format!("[{}] {}", f.item, f.message),
+                    preview_diff: None,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    (rep, suggestions)
+}
+
+/// Runs `pingnative migrate`: dry-run by default; requires `--apply --yes` to write changes.
+pub fn run_migration_assistant(
+    app_dir: &Path,
+    apply: bool,
+    yes: bool,
+    json_output: bool,
+) -> Result<(), String> {
+    if apply && !yes {
+        return Err(
+            "Migration refuses to modify files without explicit confirmation: pass `--apply --yes` (or omit `--apply` for dry-run)."
+                .into(),
+        );
+    }
+
+    let (rep, suggestions) = plan_nextjs_migration(app_dir);
+    let mut written_files = Vec::new();
+    if apply && yes {
+        let report_path = app_dir.join(".pingnative").join("migration-report.json");
+        if let Some(parent) = report_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let items_json: Vec<String> = suggestions
+            .iter()
+            .map(|s| {
+                format!(
+                    "{{\"file\":{},\"kind\":{},\"severity\":{},\"description\":{}}}",
+                    json_escape_str(&s.file),
+                    json_escape_str(&s.kind),
+                    json_escape_str(&s.severity),
+                    json_escape_str(&s.description),
+                )
+            })
+            .collect();
+        let content = format!(
+            "{{\"dryRun\":false,\"compatibility\":{},\"suggestions\":[{}]}}\n",
+            rep.format_json(),
+            items_json.join(",")
+        );
+        fs::write(&report_path, content).map_err(|e| e.to_string())?;
+        written_files.push(report_path.display().to_string());
+    }
+
+    if json_output {
+        let items_json: Vec<String> = suggestions
+            .iter()
+            .map(|s| {
+                format!(
+                    "{{\"file\":{},\"kind\":{},\"severity\":{},\"description\":{},\"previewDiff\":{}}}",
+                    json_escape_str(&s.file),
+                    json_escape_str(&s.kind),
+                    json_escape_str(&s.severity),
+                    json_escape_str(&s.description),
+                    s.preview_diff
+                        .as_deref()
+                        .map(json_escape_str)
+                        .unwrap_or_else(|| "null".into()),
+                )
+            })
+            .collect();
+        let written_json: Vec<String> = written_files.iter().map(|s| json_escape_str(s)).collect();
+        println!(
+            "{{\"dryRun\":{},\"app\":{},\"suggestions\":[{}],\"writtenFiles\":[{}]}}",
+            !(apply && yes),
+            json_escape_str(&rep.app_name),
+            items_json.join(","),
+            written_json.join(",")
+        );
+        return Ok(());
+    }
+
+    println!(
+        "PingNative Migration Assistant ({}) [{}]",
+        app_dir.display(),
+        if apply && yes { "APPLY" } else { "DRY-RUN" }
+    );
+    println!(
+        "  Scanned {} route(s), {} layout(s), {} API handler(s)",
+        rep.routes_count,
+        rep.layouts_count,
+        rep.api_routes.len()
+    );
+    if suggestions.is_empty() {
+        println!("  No migration changes needed.");
+    } else {
+        println!("  Suggestions ({}):", suggestions.len());
+        for s in &suggestions {
+            println!(
+                "    [{}] {} ({}) — {}",
+                s.severity, s.file, s.kind, s.description
+            );
+            if let Some(diff) = &s.preview_diff {
+                println!("      preview: {diff}");
+            }
+        }
+    }
+    if !written_files.is_empty() {
+        println!("  Written:");
+        for w in written_files {
+            println!("    - {w}");
+        }
+    }
     Ok(())
 }
 
@@ -811,5 +1213,34 @@ mod tests {
         let json = rep.format_json();
         assert!(json.contains("\"routes\":"));
         assert!(json.contains("\"unsupported\":0"));
+    }
+
+    #[test]
+    fn migration_assistant_detects_local_storage_and_requires_confirmation_to_write() {
+        let tmp =
+            std::env::temp_dir().join(format!("pingnative_migrate_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("app")).unwrap();
+        fs::write(
+            tmp.join("app").join("page.tsx"),
+            "\"use client\";\nexport default function Demo() {\n  const val = localStorage.getItem(\"k\");\n  return <div>{val}</div>;\n}\n",
+        )
+        .unwrap();
+
+        let (rep, suggestions) = plan_nextjs_migration(&tmp);
+        assert_eq!(rep.routes_count, 1);
+        assert!(suggestions.iter().any(|s| s.kind == "adapter-storage"));
+        assert!(suggestions.iter().any(|s| s.kind == "scaffold-config"));
+
+        // Applying without `--yes` must fail cleanly and leave app untouched:
+        let err = run_migration_assistant(&tmp, true, false, false).unwrap_err();
+        assert!(err.contains("--apply --yes"));
+        assert!(!tmp.join(".pingnative/migration-report.json").exists());
+
+        // Dry-run succeeds without writing:
+        assert!(run_migration_assistant(&tmp, false, false, false).is_ok());
+        assert!(!tmp.join(".pingnative/migration-report.json").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

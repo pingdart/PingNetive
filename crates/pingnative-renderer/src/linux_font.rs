@@ -44,6 +44,7 @@ pub fn register_custom_font_files(paths: &[&Path], family_name: Option<&str>) {
     {
         let _ = (paths, family_name);
     }
+    crate::layout::clear_layout_caches();
 }
 
 pub fn measure_text_pango_with_font(

@@ -7,6 +7,8 @@ pub fn write_ios_xcodeproj(ios_out: &Path, cfg: &AppConfig) -> Result<(), String
     let proj_dir = ios_out.join("PingNative.xcodeproj");
     let schemes_dir = proj_dir.join("xcshareddata").join("xcschemes");
     fs::create_dir_all(&schemes_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(ios_out.join("Resources").join("Fonts")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(ios_out.join("Resources").join("public")).map_err(|e| e.to_string())?;
 
     let bundle_id = cfg.bundle_id.replace('"', "");
     let test_bundle_id = format!("{bundle_id}.tests");

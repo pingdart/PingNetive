@@ -1,13 +1,14 @@
 {
   "name": "@pingnative/renderer",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "license": "MIT",
   "description": "Display-command renderer interfaces for Skia, Metal, Win32, Cairo, and Web",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "crate"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json"

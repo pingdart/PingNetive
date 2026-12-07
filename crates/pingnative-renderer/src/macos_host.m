@@ -32,6 +32,13 @@ typedef struct {
 
 static NSString *g_customFontFamily = nil;
 static NSMutableArray<NSString *> *g_registeredFontNames = nil;
+static NSMutableDictionary<NSString *, id> *g_ctfontCache = nil;
+static NSMutableDictionary<NSString *, NSFont *> *g_nsfontCache = nil;
+
+static void pn_invalidate_font_caches_locked(void) {
+    [g_ctfontCache removeAllObjects];
+    [g_nsfontCache removeAllObjects];
+}
 
 static id pn_font_lock(void) {
     static NSObject *lock = nil;
@@ -88,6 +95,7 @@ int32_t pn_macos_register_font_file(const char *path_c) {
                     }
                 }
             }
+            pn_invalidate_font_caches_locked();
         }
         return ok || descs.count > 0 ? 1 : 0;
     }
@@ -101,6 +109,7 @@ void pn_macos_set_custom_font_family(const char *family_c) {
             } else {
                 g_customFontFamily = nil;
             }
+            pn_invalidate_font_caches_locked();
         }
     }
 }
@@ -173,6 +182,18 @@ static NSString *pn_pick_font_name(bool bold, const char *family_c, BOOL *out_is
 
 static CTFontRef pn_create_ctfont(float size_pt, bool bold, const char *family_c) {
     CGFloat sz = (CGFloat)(size_pt > 1.0f ? size_pt : 12.0f);
+    NSString *cacheKey = [NSString stringWithFormat:@"%.1f|%d|%s", sz, bold ? 1 : 0, (family_c && family_c[0]) ? family_c : ""];
+    @synchronized(pn_font_lock()) {
+        if (!g_ctfontCache) {
+            g_ctfontCache = [NSMutableDictionary dictionary];
+        }
+        id cached = g_ctfontCache[cacheKey];
+        if (cached) {
+            return (CTFontRef)CFRetain((__bridge CFTypeRef)cached);
+        }
+    }
+
+    CTFontRef resolved = NULL;
     BOOL isMono = NO, isSerif = NO, isSans = NO;
     NSString *name = pn_pick_font_name(bold, family_c, &isMono, &isSerif, &isSans);
     if (name.length) {
@@ -182,36 +203,73 @@ static CTFontRef pn_create_ctfont(float size_pt, bool bold, const char *family_c
                 CTFontRef boldF = CTFontCreateCopyWithSymbolicTraits(f, sz, NULL, kCTFontTraitBold, kCTFontTraitBold);
                 if (boldF) {
                     CFRelease(f);
-                    return boldF;
+                    resolved = boldF;
+                } else {
+                    resolved = f;
                 }
+            } else {
+                resolved = f;
             }
-            return f;
         }
     }
-    CTFontRef sys = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, sz, NULL);
-    if (sys && bold) {
-        CTFontRef boldSys = CTFontCreateCopyWithSymbolicTraits(sys, sz, NULL, kCTFontTraitBold, kCTFontTraitBold);
-        if (boldSys) {
-            CFRelease(sys);
-            return boldSys;
+    if (!resolved) {
+        CTFontRef sys = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, sz, NULL);
+        if (sys && bold) {
+            CTFontRef boldSys = CTFontCreateCopyWithSymbolicTraits(sys, sz, NULL, kCTFontTraitBold, kCTFontTraitBold);
+            if (boldSys) {
+                CFRelease(sys);
+                resolved = boldSys;
+            } else {
+                resolved = sys;
+            }
+        } else {
+            resolved = sys;
         }
     }
-    return sys;
+
+    if (resolved) {
+        @synchronized(pn_font_lock()) {
+            if (g_ctfontCache.count >= 256) {
+                [g_ctfontCache removeAllObjects];
+            }
+            g_ctfontCache[cacheKey] = (__bridge id)resolved;
+        }
+    }
+    return resolved;
 }
 
 static NSFont *pn_resolve_nsfont(float size_pt, bool bold, const char *family_c) {
     CGFloat sz = (CGFloat)(size_pt > 1.0f ? size_pt : 12.0f);
+    NSString *cacheKey = [NSString stringWithFormat:@"%.1f|%d|%s", sz, bold ? 1 : 0, (family_c && family_c[0]) ? family_c : ""];
+    @synchronized(pn_font_lock()) {
+        if (!g_nsfontCache) {
+            g_nsfontCache = [NSMutableDictionary dictionary];
+        }
+        NSFont *cached = g_nsfontCache[cacheKey];
+        if (cached) return cached;
+    }
+
     NSFontWeight weight = bold ? NSFontWeightBold : NSFontWeightRegular;
     BOOL isMono = NO, isSerif = NO, isSans = NO;
     NSString *name = pn_pick_font_name(bold, family_c, &isMono, &isSerif, &isSans);
+    NSFont *resolved = nil;
     if (isMono) {
-        return [NSFont monospacedSystemFontOfSize:sz weight:weight];
+        resolved = [NSFont monospacedSystemFontOfSize:sz weight:weight];
+    } else if (name.length) {
+        resolved = [NSFont fontWithName:name size:sz];
     }
-    if (name.length) {
-        NSFont *direct = [NSFont fontWithName:name size:sz];
-        if (direct) return direct;
+    if (!resolved) {
+        resolved = [NSFont systemFontOfSize:sz weight:weight];
     }
-    return [NSFont systemFontOfSize:sz weight:weight];
+    if (resolved) {
+        @synchronized(pn_font_lock()) {
+            if (g_nsfontCache.count >= 256) {
+                [g_nsfontCache removeAllObjects];
+            }
+            g_nsfontCache[cacheKey] = resolved;
+        }
+    }
+    return resolved;
 }
 
 int32_t pn_macos_measure_text(

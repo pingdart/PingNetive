@@ -1,6 +1,6 @@
 {
   "name": "@pingnative/next",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "license": "MIT",
   "description": "Next.js SSR & SEO adapter for PingNative applications",
   "type": "module",
