@@ -17,6 +17,7 @@ use std::time::Instant;
 use pingnative_css::Color;
 use pingnative_runtime::NativeApp;
 
+use crate::win32_font::{create_dwrite_text_layout, ComPtr, DWriteLayout, Guid};
 use crate::{DrawCommand, MonotonicFrameScheduler, PingEngine};
 
 type HWND = *mut c_void;
@@ -590,6 +591,191 @@ fn clamped_round_diameter(border_radius: f32, width: f32, height: f32) -> i32 {
     (eff_r * 2.0).round() as i32
 }
 
+const IID_ID2D1_FACTORY: Guid = Guid {
+    data1: 0x06152247,
+    data2: 0x6f50,
+    data3: 0x465a,
+    data4: [0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07],
+};
+const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
+const D2D1_ALPHA_MODE_IGNORE: u32 = 3;
+const D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE: u32 = 1;
+const D2D1_ANTIALIAS_MODE_ALIASED: u32 = 1;
+const D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT: u32 = 0x4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D2dPixelFormat {
+    format: u32,
+    alpha_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D2dRenderTargetProps {
+    ty: u32,
+    pixel_format: D2dPixelFormat,
+    dpi_x: f32,
+    dpi_y: f32,
+    usage: u32,
+    min_level: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D2dColorF {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D2dPoint2f {
+    x: f32,
+    y: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D2dRectF {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+struct Direct2dTextRenderer {
+    _factory: ComPtr,
+    dc_target: ComPtr,
+    brush: ComPtr,
+}
+
+impl Direct2dTextRenderer {
+    unsafe fn new() -> Option<Self> {
+        type FnD2dCreateFactory =
+            unsafe extern "system" fn(u32, *const Guid, *const c_void, *mut *mut c_void) -> i32;
+        type FnCreateDcRt = unsafe extern "system" fn(
+            *mut c_void,
+            *const D2dRenderTargetProps,
+            *mut *mut c_void,
+        ) -> i32;
+        type FnCreateSolidBrush = unsafe extern "system" fn(
+            *mut c_void,
+            *const D2dColorF,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> i32;
+
+        let dll = to_wide("d2d1.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc_addr = GetProcAddress(hmod, c"D2D1CreateFactory".as_ptr().cast());
+        if proc_addr.is_null() {
+            return None;
+        }
+        let create_fac: FnD2dCreateFactory = std::mem::transmute(proc_addr);
+        let mut raw_fac = null_mut();
+        if create_fac(0, &IID_ID2D1_FACTORY, null(), &mut raw_fac) < 0 {
+            return None;
+        }
+        let factory = ComPtr::from_raw(raw_fac)?;
+        let props = D2dRenderTargetProps {
+            ty: 0,
+            pixel_format: D2dPixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpi_x: 96.0,
+            dpi_y: 96.0,
+            usage: 0,
+            min_level: 0,
+        };
+        let create_dc_rt: FnCreateDcRt = factory.vtable_fn(16);
+        let mut raw_rt = null_mut();
+        if create_dc_rt(factory.as_ptr(), &props, &mut raw_rt) < 0 {
+            return None;
+        }
+        let dc_target = ComPtr::from_raw(raw_rt)?;
+        let create_brush: FnCreateSolidBrush = dc_target.vtable_fn(8);
+        let init_color = D2dColorF {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let mut raw_brush = null_mut();
+        if create_brush(dc_target.as_ptr(), &init_color, null(), &mut raw_brush) < 0 {
+            return None;
+        }
+        let brush = ComPtr::from_raw(raw_brush)?;
+        Some(Self {
+            _factory: factory,
+            dc_target,
+            brush,
+        })
+    }
+
+    unsafe fn begin(&self, hdc: HDC, client: &RECT, clips: &[D2dRectF]) -> bool {
+        type FnBindDc = unsafe extern "system" fn(*mut c_void, HDC, *const RECT) -> i32;
+        type FnSetTextAa = unsafe extern "system" fn(*mut c_void, u32);
+        type FnBeginDraw = unsafe extern "system" fn(*mut c_void);
+        type FnPushClip = unsafe extern "system" fn(*mut c_void, *const D2dRectF, u32);
+
+        let bind_dc: FnBindDc = self.dc_target.vtable_fn(57);
+        if bind_dc(self.dc_target.as_ptr(), hdc, client) < 0 {
+            return false;
+        }
+        let set_aa: FnSetTextAa = self.dc_target.vtable_fn(34);
+        set_aa(self.dc_target.as_ptr(), D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        let begin_draw: FnBeginDraw = self.dc_target.vtable_fn(48);
+        begin_draw(self.dc_target.as_ptr());
+        let push_clip: FnPushClip = self.dc_target.vtable_fn(45);
+        for clip in clips {
+            push_clip(self.dc_target.as_ptr(), clip, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        true
+    }
+
+    unsafe fn draw_layout(&self, x: f32, y: f32, color: Color, layout: &DWriteLayout) {
+        type FnSetColor = unsafe extern "system" fn(*mut c_void, *const D2dColorF);
+        type FnDrawTextLayout =
+            unsafe extern "system" fn(*mut c_void, D2dPoint2f, *mut c_void, *mut c_void, u32);
+
+        let c = D2dColorF {
+            r: (color.r as f32) / 255.0,
+            g: (color.g as f32) / 255.0,
+            b: (color.b as f32) / 255.0,
+            a: (color.a as f32) / 255.0,
+        };
+        let set_color: FnSetColor = self.brush.vtable_fn(8);
+        set_color(self.brush.as_ptr(), &c);
+        let draw_tl: FnDrawTextLayout = self.dc_target.vtable_fn(28);
+        draw_tl(
+            self.dc_target.as_ptr(),
+            D2dPoint2f { x, y },
+            layout.as_raw(),
+            self.brush.as_ptr(),
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+        );
+    }
+
+    unsafe fn end(&self, clip_count: usize) {
+        type FnPopClip = unsafe extern "system" fn(*mut c_void);
+        type FnEndDraw = unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32;
+
+        let pop_clip: FnPopClip = self.dc_target.vtable_fn(46);
+        for _ in 0..clip_count {
+            pop_clip(self.dc_target.as_ptr());
+        }
+        let end_draw: FnEndDraw = self.dc_target.vtable_fn(49);
+        let _ = end_draw(self.dc_target.as_ptr(), null_mut(), null_mut());
+    }
+}
+
 trait PreviewBridge {
     fn resize(&mut self, w: f32, h: f32);
     fn click(&mut self, x: f32, y: f32) -> bool;
@@ -598,7 +784,14 @@ trait PreviewBridge {
     fn key_down(&mut self, key: &str) -> bool;
     fn poll_reload(&mut self) -> bool;
     fn layout(&self) -> Option<&crate::LayoutNode>;
-    fn draw(&self, hdc: HDC, client: &RECT, dpi_scale: f32, gdip: Option<&GdiPlusApi>);
+    fn draw(
+        &self,
+        hdc: HDC,
+        client: &RECT,
+        dpi_scale: f32,
+        gdip: Option<&GdiPlusApi>,
+        d2d: Option<&Direct2dTextRenderer>,
+    );
 }
 
 impl<A: NativeApp> PreviewBridge for PingEngine<A> {
@@ -630,7 +823,14 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
         PingEngine::layout(self)
     }
 
-    fn draw(&self, hdc: HDC, client: &RECT, dpi_scale: f32, gdip: Option<&GdiPlusApi>) {
+    fn draw(
+        &self,
+        hdc: HDC,
+        client: &RECT,
+        dpi_scale: f32,
+        gdip: Option<&GdiPlusApi>,
+        d2d: Option<&Direct2dTextRenderer>,
+    ) {
         let s = dpi_scale.max(1.0);
         unsafe {
             let bg = CreateSolidBrush(colorref(Color::WHITE));
@@ -640,7 +840,9 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
         }
 
         let mut graphics: Option<*mut c_void> = None;
+        let mut d2d_active = false;
         let mut clip_stack: Vec<i32> = Vec::new();
+        let mut clip_rects: Vec<D2dRectF> = Vec::new();
         let flush_gdip = |gfx_opt: &mut Option<*mut c_void>| {
             if let (Some(g), Some(gfx)) = (gdip, gfx_opt.take()) {
                 unsafe {
@@ -648,7 +850,21 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                 }
             }
         };
-        let get_gdip = |gfx_opt: &mut Option<*mut c_void>| -> Option<*mut c_void> {
+        let flush_d2d = |active: &mut bool, clips: &[D2dRectF]| {
+            if *active {
+                if let Some(rt) = d2d {
+                    unsafe {
+                        rt.end(clips.len());
+                    }
+                }
+                *active = false;
+            }
+        };
+        let get_gdip = |gfx_opt: &mut Option<*mut c_void>,
+                        d2d_on: &mut bool,
+                        clips: &[D2dRectF]|
+         -> Option<*mut c_void> {
+            flush_d2d(d2d_on, clips);
             if gfx_opt.is_none() {
                 if let Some(g) = gdip {
                     let mut gfx = null_mut();
@@ -676,7 +892,9 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                     let w = rect.width * s;
                     let h = rect.height * s;
                     let r = (*border_radius * s).clamp(0.0, (w * 0.5).min(h * 0.5));
-                    if let (Some(g), Some(gfx)) = (gdip, get_gdip(&mut graphics)) {
+                    if let (Some(g), Some(gfx)) =
+                        (gdip, get_gdip(&mut graphics, &mut d2d_active, &clip_rects))
+                    {
                         let mut brush = null_mut();
                         if (g.create_solid_fill)(argb_u32(*color), &mut brush) == 0
                             && !brush.is_null()
@@ -725,7 +943,9 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                     let h = rect.height * s;
                     let sw = (*border_width * s).max(1.0);
                     let r = (*border_radius * s).clamp(0.0, (w * 0.5).min(h * 0.5));
-                    if let (Some(g), Some(gfx)) = (gdip, get_gdip(&mut graphics)) {
+                    if let (Some(g), Some(gfx)) =
+                        (gdip, get_gdip(&mut graphics, &mut d2d_active, &clip_rects))
+                    {
                         let mut pen = null_mut();
                         // UnitPixel = 2
                         if (g.create_pen1)(argb_u32(*color), sw, 2, &mut pen) == 0 && !pen.is_null()
@@ -775,6 +995,35 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                 } => unsafe {
                     flush_gdip(&mut graphics);
                     let phys_size = (*font_size) * s;
+                    if let Some(d2d_rt) = d2d {
+                        if let Some(dw_layout) = create_dwrite_text_layout(
+                            text,
+                            phys_size,
+                            *bold,
+                            font_family.as_deref(),
+                        ) {
+                            let draw_x = if *center_x && box_rect.width > 0.0 {
+                                (box_rect.x * s + (box_rect.width * s - dw_layout.width()) * 0.5)
+                                    .round()
+                            } else {
+                                (*x * s).round()
+                            };
+                            let draw_y = if *center_y && box_rect.height > 0.0 {
+                                (box_rect.y * s + (box_rect.height * s - dw_layout.height()) * 0.5)
+                                    .round()
+                            } else {
+                                (*y * s).round()
+                            };
+                            if !d2d_active {
+                                d2d_active = d2d_rt.begin(hdc, client, &clip_rects);
+                            }
+                            if d2d_active {
+                                d2d_rt.draw_layout(draw_x, draw_y, *color, &dw_layout);
+                                continue;
+                            }
+                        }
+                    }
+                    flush_d2d(&mut d2d_active, &clip_rects);
                     let font = crate::win32_font::create_ui_font_with_family(
                         phys_size,
                         *bold,
@@ -805,16 +1054,25 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                 },
                 DrawCommand::PushClip { rect } => unsafe {
                     flush_gdip(&mut graphics);
+                    flush_d2d(&mut d2d_active, &clip_rects);
                     let saved = SaveDC(hdc);
                     clip_stack.push(saved);
                     let x1 = (rect.x * s).floor() as i32;
                     let y1 = (rect.y * s).floor() as i32;
                     let x2 = ((rect.x + rect.width) * s).ceil() as i32;
                     let y2 = ((rect.y + rect.height) * s).ceil() as i32;
+                    clip_rects.push(D2dRectF {
+                        left: x1 as f32,
+                        top: y1 as f32,
+                        right: x2 as f32,
+                        bottom: y2 as f32,
+                    });
                     let _ = IntersectClipRect(hdc, x1, y1, x2, y2);
                 },
                 DrawCommand::PopClip => unsafe {
                     flush_gdip(&mut graphics);
+                    flush_d2d(&mut d2d_active, &clip_rects);
+                    let _ = clip_rects.pop();
                     if let Some(saved) = clip_stack.pop() {
                         let _ = RestoreDC(hdc, saved);
                     }
@@ -828,7 +1086,9 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                     let y = rect.y * s;
                     let w = rect.width * s;
                     let h = rect.height * s;
-                    if let (Some(g), Some(gfx)) = (gdip, get_gdip(&mut graphics)) {
+                    if let (Some(g), Some(gfx)) =
+                        (gdip, get_gdip(&mut graphics, &mut d2d_active, &clip_rects))
+                    {
                         if let Some(img) = g.cached_image(src) {
                             let _ = (g.draw_image_rect)(gfx, img, x, y, w, h);
                             continue;
@@ -853,7 +1113,9 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                         height: rect.height * s,
                     };
                     let prims = crate::svg::parse_svg_primitives(markup, scaled_rect);
-                    if let (Some(g), Some(gfx)) = (gdip, get_gdip(&mut graphics)) {
+                    if let (Some(g), Some(gfx)) =
+                        (gdip, get_gdip(&mut graphics, &mut d2d_active, &clip_rects))
+                    {
                         for prim in prims {
                             match prim {
                                 crate::svg::SvgPrimitive::Rect {
@@ -1005,6 +1267,7 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                 let _ = RestoreDC(hdc, saved);
             }
         }
+        flush_d2d(&mut d2d_active, &clip_rects);
         flush_gdip(&mut graphics);
     }
 }
@@ -1042,6 +1305,7 @@ struct WindowState {
     bridge: Box<dyn PreviewBridge>,
     dpi_scale: f32,
     gdip: Option<GdiPlusApi>,
+    d2d: Option<Direct2dTextRenderer>,
     pending_surrogate: Option<u16>,
     smoke_exit_ms: Option<u64>,
     smoke_painted: bool,
@@ -1189,9 +1453,13 @@ unsafe extern "system" fn wnd_proc(
                     let mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
                     if !mem_dc.is_null() && !mem_bmp.is_null() {
                         let old_bmp = SelectObject(mem_dc, mem_bmp);
-                        state
-                            .bridge
-                            .draw(mem_dc, &client, state.dpi_scale, state.gdip.as_ref());
+                        state.bridge.draw(
+                            mem_dc,
+                            &client,
+                            state.dpi_scale,
+                            state.gdip.as_ref(),
+                            state.d2d.as_ref(),
+                        );
                         BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
                         SelectObject(mem_dc, old_bmp);
                         DeleteObject(mem_bmp);
@@ -1203,9 +1471,13 @@ unsafe extern "system" fn wnd_proc(
                         if !mem_dc.is_null() {
                             DeleteDC(mem_dc);
                         }
-                        state
-                            .bridge
-                            .draw(hdc, &client, state.dpi_scale, state.gdip.as_ref());
+                        state.bridge.draw(
+                            hdc,
+                            &client,
+                            state.dpi_scale,
+                            state.gdip.as_ref(),
+                            state.d2d.as_ref(),
+                        );
                     }
                 }
                 let draw_ms = paint_t0.elapsed().as_secs_f64() * 1000.0;
@@ -1304,10 +1576,12 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
             .and_then(|s| s.trim().parse::<u64>().ok())
     };
     let gdip = unsafe { GdiPlusApi::load() };
+    let d2d = unsafe { Direct2dTextRenderer::new() };
     let state = Box::into_raw(Box::new(WindowState {
         bridge: Box::new(engine),
         dpi_scale: initial_scale,
         gdip,
+        d2d,
         pending_surrogate: None,
         smoke_exit_ms,
         smoke_painted: false,
@@ -1461,7 +1735,7 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
 
 #[cfg(test)]
 mod tests {
-    use super::decode_wm_char;
+    use super::*;
 
     #[test]
     fn decodes_utf16_surrogate_pairs_and_bmp_unicode_chars() {
@@ -1475,5 +1749,89 @@ mod tests {
         assert_eq!(pending, Some(0xD83D));
         assert_eq!(decode_wm_char(0xDE80, &mut pending), Some('🚀'));
         assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn direct2d_draws_crisp_rupee_and_telugu_pixels_into_mem_dc() {
+        #[repr(C)]
+        struct BitmapInfoHeader {
+            bi_size: u32,
+            bi_width: i32,
+            bi_height: i32,
+            bi_planes: u16,
+            bi_bit_count: u16,
+            bi_compression: u32,
+            bi_size_image: u32,
+            bi_x_pels_per_meter: i32,
+            bi_y_pels_per_meter: i32,
+            bi_clr_used: u32,
+            bi_clr_important: u32,
+        }
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateDIBSection(
+                hdc: HDC,
+                lpbmi: *const BitmapInfoHeader,
+                usage: UINT,
+                ppv_bits: *mut *mut c_void,
+                h_section: *mut c_void,
+                offset: DWORD,
+            ) -> HBITMAP;
+        }
+
+        let d2d = unsafe { Direct2dTextRenderer::new() }.expect("Direct2dTextRenderer::new");
+        let w = 240i32;
+        let h = 48i32;
+        let bmi = BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: w,
+            bi_height: -h,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        };
+        unsafe {
+            let mem_dc = CreateCompatibleDC(null_mut());
+            assert!(!mem_dc.is_null());
+            let mut bits: *mut c_void = null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, null_mut(), 0);
+            assert!(!dib.is_null() && !bits.is_null());
+            let old_bmp = SelectObject(mem_dc, dib);
+
+            let client = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let white = CreateSolidBrush(colorref(Color::WHITE));
+            FillRect(mem_dc, &client, white);
+            DeleteObject(white);
+
+            let layout = create_dwrite_text_layout("₹499 హై 🚀", 18.0, false, Some("Magettas DEMO"))
+                .expect("dwrite layout");
+            assert!(d2d.begin(mem_dc, &client, &[]));
+            d2d.draw_layout(4.0, 4.0, Color::rgb(15, 23, 42), &layout);
+            d2d.end(0);
+
+            let pixels = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
+            let non_white = pixels
+                .iter()
+                .filter(|&&px| (px & 0x00FF_FFFF) != 0x00FF_FFFF)
+                .count();
+            assert!(
+                non_white > 40,
+                "Expected Direct2D ClearType text pixels rendered into DIB, got {non_white}"
+            );
+
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(dib);
+            DeleteDC(mem_dc);
+        }
     }
 }

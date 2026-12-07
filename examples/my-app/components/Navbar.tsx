@@ -16,12 +16,17 @@ export function Navbar() {
   const pathname = usePathname();
   const [menuOpen, setMenuOpen] = useState(false);
   const { isIOS, isAndroid, isWeb, isDesktop, isIOSMainApp, isTV, isWearable, width } = os;
-  const [font, setFont] = useState("magettas");
-
+  const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
-    setFont(stor.get("font", "magettas"));
+    setHydrated(true);
   }, []);
+
+  const font = os.isWeb
+    ? hydrated
+      ? stor.get("font", "magettas")
+      : "magettas"
+    : stor.get("font", "magettas");
 
   return (
     <header className="border-b border-slate-200 bg-white">
