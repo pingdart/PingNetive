@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import Link from "next/link";
 import { SafeArea, os, stor } from "@pingnative/core";
 import { usePathname } from "next/navigation";
@@ -16,7 +16,12 @@ export function Navbar() {
   const pathname = usePathname();
   const [menuOpen, setMenuOpen] = useState(false);
   const { isIOS, isAndroid, isWeb, isDesktop, isIOSMainApp, isTV, isWearable, width } = os;
-  const font = stor.get("font", "magettas");
+  const [font, setFont] = useState("magettas");
+
+
+  useEffect(() => {
+    setFont(stor.get("font", "magettas"));
+  }, []);
 
   return (
     <header className="border-b border-slate-200 bg-white">

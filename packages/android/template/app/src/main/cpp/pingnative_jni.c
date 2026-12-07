@@ -3,9 +3,72 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #define PING_LOG_TAG "PingNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, PING_LOG_TAG, __VA_ARGS__)
+
+// Convert standard UTF-8 (including 4-byte astral emoji) to UTF-16 so ART CheckJNI
+// never aborts on NewStringUTF rejecting non-Modified-UTF-8 sequences.
+static jstring pn_utf8_to_jstring(JNIEnv *env, const char *utf8) {
+    if (!utf8) return NULL;
+    const uint8_t *p = (const uint8_t *)utf8;
+    size_t utf16_cap = 0;
+    for (const uint8_t *scan = p; *scan;) {
+        uint8_t b = *scan;
+        if (b < 0x80) {
+            utf16_cap += 1;
+            scan += 1;
+        } else if ((b & 0xE0) == 0xC0 && scan[1]) {
+            utf16_cap += 1;
+            scan += 2;
+        } else if ((b & 0xF0) == 0xE0 && scan[1] && scan[2]) {
+            utf16_cap += 1;
+            scan += 3;
+        } else if ((b & 0xF8) == 0xF0 && scan[1] && scan[2] && scan[3]) {
+            utf16_cap += 2;
+            scan += 4;
+        } else {
+            utf16_cap += 1;
+            scan += 1;
+        }
+    }
+    jchar stack_buf[256];
+    jchar *buf = utf16_cap <= 256 ? stack_buf : (jchar *)malloc(utf16_cap * sizeof(jchar));
+    if (!buf) return (*env)->NewStringUTF(env, "");
+    size_t out_len = 0;
+    while (*p) {
+        uint8_t b = *p;
+        if (b < 0x80) {
+            buf[out_len++] = (jchar)b;
+            p += 1;
+        } else if ((b & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+            buf[out_len++] = (jchar)cp;
+            p += 2;
+        } else if ((b & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
+            buf[out_len++] = (jchar)cp;
+            p += 3;
+        } else if ((b & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(b & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) | ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
+            if (cp >= 0x10000 && cp <= 0x10FFFF) {
+                cp -= 0x10000;
+                buf[out_len++] = (jchar)(0xD800 + (cp >> 10));
+                buf[out_len++] = (jchar)(0xDC00 + (cp & 0x3FF));
+            } else {
+                buf[out_len++] = (jchar)0xFFFD;
+            }
+            p += 4;
+        } else {
+            buf[out_len++] = (jchar)0xFFFD;
+            p += 1;
+        }
+    }
+    jstring result = (*env)->NewString(env, buf, (jsize)out_len);
+    if (buf != stack_buf) free(buf);
+    return result;
+}
 
 typedef struct EngineHandle EngineHandle;
 
@@ -171,7 +234,7 @@ Java_dev_pingnative_PingNativeBridge_nativeCommandText(JNIEnv *env, jclass clazz
     (void)clazz;
     const CDisplayCommand *cmd = pingnative_engine_command_at((const EngineHandle *)(intptr_t)handle, (size_t)index);
     if (!cmd || !cmd->text) return NULL;
-    return (*env)->NewStringUTF(env, cmd->text);
+    return pn_utf8_to_jstring(env, cmd->text);
 }
 
 JNIEXPORT jstring JNICALL
@@ -179,7 +242,7 @@ Java_dev_pingnative_PingNativeBridge_nativeCommandFontFamily(JNIEnv *env, jclass
     (void)clazz;
     const CDisplayCommand *cmd = pingnative_engine_command_at((const EngineHandle *)(intptr_t)handle, (size_t)index);
     if (!cmd || !cmd->font_family) return NULL;
-    return (*env)->NewStringUTF(env, cmd->font_family);
+    return pn_utf8_to_jstring(env, cmd->font_family);
 }
 
 JNIEXPORT void JNICALL
@@ -372,7 +435,7 @@ JNIEXPORT jstring JNICALL
 Java_dev_pingnative_PingNativeBridge_nativeAccessibilityJson(JNIEnv *env, jclass clazz, jlong handle) {
     (void)clazz;
     char *json = pingnative_engine_accessibility_json((const EngineHandle *)(intptr_t)handle);
-    jstring out = json ? (*env)->NewStringUTF(env, json) : (*env)->NewStringUTF(env, "[]");
+    jstring out = json ? pn_utf8_to_jstring(env, json) : (*env)->NewStringUTF(env, "[]");
     if (json) pingnative_free_string(json);
     return out;
 }

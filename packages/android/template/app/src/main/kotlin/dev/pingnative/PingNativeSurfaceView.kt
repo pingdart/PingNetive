@@ -15,6 +15,7 @@ import android.os.Build
 import android.text.InputType
 import android.util.Log
 import android.util.LruCache
+import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -27,8 +28,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
 
@@ -1447,6 +1450,7 @@ class PingNativeSurfaceView(context: Context) : View(context) {
             return
         }
 
+        val drawT0Ns = if (perfFrameRecording) System.nanoTime() else 0L
         canvas.save()
         canvas.translate(insetLeftPx.toFloat(), insetTopPx.toFloat())
         canvas.scale(density, density)
@@ -1542,6 +1546,76 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         }
 
         canvas.restore()
+        if (perfFrameRecording && drawT0Ns != 0L) {
+            val dtMs = (System.nanoTime() - drawT0Ns) / 1_000_000.0
+            synchronized(perfDrawSamplesMs) {
+                perfDrawSamplesMs.add(dtMs)
+            }
+        }
+    }
+
+    @Volatile
+    private var perfFrameRecording: Boolean = false
+    private val perfDrawSamplesMs = ArrayList<Double>()
+
+    internal data class DisplayPerfReport(
+        val frames: Int,
+        val vsyncCallbacks: Int,
+        val elapsedMs: Double,
+        val actualFps: Double,
+        val avgDrawMs: Double,
+        val p95DrawMs: Double,
+        val droppedFrames: Int,
+    )
+
+    internal fun measureDisplayPresentationForTest(durationMs: Long): DisplayPerfReport {
+        synchronized(perfDrawSamplesMs) {
+            perfDrawSamplesMs.clear()
+        }
+        val vsyncDeltasMs = ArrayList<Double>()
+        val done = CountDownLatch(1)
+        var startNs = 0L
+        var lastVsyncNs = 0L
+
+        post {
+            perfFrameRecording = true
+            val choreographer = Choreographer.getInstance()
+            val cb = object : Choreographer.FrameCallback {
+                override fun doFrame(frameTimeNanos: Long) {
+                    if (startNs == 0L) {
+                        startNs = frameTimeNanos
+                        lastVsyncNs = frameTimeNanos
+                    } else {
+                        vsyncDeltasMs.add((frameTimeNanos - lastVsyncNs) / 1_000_000.0)
+                        lastVsyncNs = frameTimeNanos
+                    }
+                    invalidate()
+                    val elapsedMs = (frameTimeNanos - startNs) / 1_000_000.0
+                    if (elapsedMs < durationMs.toDouble()) {
+                        choreographer.postFrameCallback(this)
+                    } else {
+                        perfFrameRecording = false
+                        done.countDown()
+                    }
+                }
+            }
+            choreographer.postFrameCallback(cb)
+        }
+        done.await(durationMs + 5_000L, TimeUnit.MILLISECONDS)
+        perfFrameRecording = false
+
+        val draws = synchronized(perfDrawSamplesMs) { perfDrawSamplesMs.toList() }.sorted()
+        val elapsedMs = if (lastVsyncNs > startNs) (lastVsyncNs - startNs) / 1_000_000.0 else durationMs.toDouble()
+        val frames = draws.size
+        val actualFps = if (elapsedMs > 0.0) (frames * 1000.0) / elapsedMs else 0.0
+        val avgDrawMs = if (frames > 0) draws.sum() / frames else 0.0
+        val p95DrawMs = if (frames > 0) draws[((frames - 1) * 95) / 100] else 0.0
+        val dropped = vsyncDeltasMs.count { it > 25.0 }
+        Log.i(
+            tag,
+            "ANDROID_DISPLAY_PERF frames=$frames vsyncs=${vsyncDeltasMs.size} elapsed_ms=${"%.2f".format(elapsedMs)} actual_fps=${"%.2f".format(actualFps)} avg_draw_ms=${"%.2f".format(avgDrawMs)} p95_draw_ms=${"%.2f".format(p95DrawMs)} dropped_frames=$dropped"
+        )
+        return DisplayPerfReport(frames, vsyncDeltasMs.size, elapsedMs, actualFps, avgDrawMs, p95DrawMs, dropped)
     }
 
     internal fun collectRenderedTextsForTest(): List<String> {

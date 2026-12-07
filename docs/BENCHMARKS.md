@@ -63,27 +63,34 @@ Measured on the Phase 10 `PingNative.app` cocoa host with `PINGNATIVE_SUSTAINED_
 
 ### Windows (`x86_64`) Phase 11 Verification (`0.1.0-alpha.5`)
 
-After replacing the relative per-frame sleep loop with `MonotonicFrameScheduler` (`crates/pingnative-renderer/src/lib.rs`) and wiring Win32 `GetProcessTimes` / `K32GetProcessMemoryInfo` telemetry in `crates/pingnative-cli/src/scanner.rs`, direct release benchmarks on Windows (`x86_64`) measured:
+After replacing the relative per-frame sleep loop with `MonotonicFrameScheduler` (`crates/pingnative-renderer/src/lib.rs`), wiring Win32 `GetProcessTimes` / `K32GetProcessMemoryInfo` telemetry (`crates/pingnative-cli/src/scanner.rs`), adding thread-local GDI `HDC`/`HFONT` caching (`CachedMeasureGdi` in `win32_font.rs`), and instrumenting real Win32 `WM_PAINT` HWND presentation (`win32_preview.rs`), direct release benchmarks on Windows (`x86_64`) measured:
 
 #### CLI Microbenchmarks (`pingnative bench --app examples/my-app --json`, `Windows`)
-- **Route Scan + TSX-to-IR Lowering / Codegen**: **`12.369 ms`** (`5` routes, `32,399 B` TSX) / **`1.660 ms`** Rust codegen (`158,237 B`).
-- **Engine Init & Layout**: `shellInitMs=12.777 ms`, `firstFrameMs=4.496 ms` (`46` cmds), `warmFrameUs` mean **`343.3 us`** (`P95 583.4 us`), `warmColdTreeLayoutUs` mean **`270.0 us`** (`P95 401.4 us`) vs **`3,377.0 us`** `identicalUncachedUs`.
+- **Engine Init & Layout**: `shellInitMs=21.992 ms`, `firstFrameMs=4.706 ms` (`46` cmds), `identicalUncachedUs` mean **`417.6 us`** (cut from `3,177.7 us`, **`7.6×`** faster after `CachedMeasureGdi`).
+- **Flat List Optimization (`CachedMeasureGdi`)**: Flat non-virtualized `5,000`-row first frame dropped from **`1,587.267 ms` -> `90.790 ms`** (**`17.5×` faster**), and warm mean dropped from **`976.989 ms` -> `89.859 ms`** (**`10.9×` faster**); `list500` first frame dropped `54.715 ms` -> `8.422 ms` (`6.5×`), `grid192` first frame `21.709 ms` -> `3.688 ms`, `imageHeavy` first frame `12.651 ms` -> `1.875 ms`.
 - **Virtualization Scaling**:
-  - `VirtualList` (`500` items): `0.732 ms` first / `803.0 us` warm (`P95 1,023.9 us`) vs flat `54.943 ms` first / `5,042.7 us` warm.
-  - `VirtualList` (`5,000` items): `0.328 ms` first / **`383.7 us`** warm (`P95 414.0 us`) vs flat `1,383.549 ms` first / **`978,821.5 us`** warm.
-  - `VirtualList` (`50,000` items): `0.310 ms` first / **`386.8 us`** warm (`P95 405.0 us`).
-  - `VirtualList` (`100,000` items): `0.264 ms` first / **`429.7 us`** warm (`P95 421.0 us`).
-  - `VirtualGrid` (`50,000` tiles): `1.104 ms` first / `3,160.2 us` warm (`P95 3,927.6 us`).
+  - `VirtualList` (`500` items): `0.505 ms` first / `438.6 us` warm (`P95 704.8 us`).
+  - `VirtualList` (`5,000` items): `0.260 ms` first / **`390.5 us`** warm (`P95 432.1 us`) — **`230×` faster** than optimized `89.859 ms` flat list.
+  - `VirtualList` (`50,000` items): `0.242 ms` first / **`390.3 us`** warm (`P95 418.4 us`).
+  - `VirtualList` (`100,000` items): `0.240 ms` first / **`390.0 us`** warm (`P95 399.2 us`).
+  - `VirtualGrid` (`50,000` tiles): `1.054 ms` first / `2,163.0 us` warm (`P95 2,855.2 us`).
 
-#### Sustained Monotonic Pacing (`60 Hz` `5s` & `120 Hz` `3s` per Workload)
-| Workload | `60 Hz` Pace / Dropped | `60 Hz` Mean (`P95`) | `60 Hz` CPU / RSS | `120 Hz` Pace / Dropped | `120 Hz` Mean (`P95`) | `120 Hz` CPU / RSS |
+#### Real Display Presentation (`60s` Win32 HWND & `2s` Android Emulator Choreographer)
+- **Windows Win32 HWND (`60 Hz`, `60s`, `PINGNATIVE_PERF_FPS=1`)**: `ttff_ms=14.48 ms`, `first_draw_ms=3.74 ms`, **`3,601` presented `WM_PAINT` frames in `60,000.00 ms`** -> **`actual_fps=60.02`**, `avg_draw_ms=3.07 ms`, `p50_draw_ms=2.85 ms`, `p95_draw_ms=4.08 ms`, `p99_draw_ms=6.20 ms`, **`deadline_misses=0`**, **`compute_overruns=0`**.
+- **Windows Win32 HWND (`120 Hz`, `60s`, `PINGNATIVE_PERF_FPS=1 PINGNATIVE_TARGET_FPS=120`)**: `ttff_ms=13.76 ms`, `first_draw_ms=3.55 ms`, **`7,202` presented `WM_PAINT` frames in `60,008.33 ms`** -> **`actual_fps=120.02`**, `avg_draw_ms=3.03 ms`, `p50_draw_ms=2.75 ms`, `p95_draw_ms=4.36 ms`, `p99_draw_ms=5.34 ms`, **`deadline_misses=22`**, **`compute_overruns=11`**.
+- **Android Emulator Choreographer (`Medium_Phone_API_37.0`, `2s`)**: **`121` frames / `121` vsyncs in `2,016.67 ms`** -> **`actual_fps=60.00`**, `avg_draw_ms=0.49 ms`, `p95_draw_ms=0.77 ms`, **`dropped_frames=0`**.
+
+#### Sustained `60s`-per-Workload Monotonic Pacing (`60 Hz` & `120 Hz`, Windows CLI)
+| Workload (`60s` each) | `60 Hz` Pace / Frames / Dropped | `60 Hz` Mean (`P95` / `P99`) | `60 Hz` CPU / RSS | `120 Hz` Pace / Frames / Dropped | `120 Hz` Mean (`P95` / `P99`) | `120 Hz` CPU / RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`large_list_scroll`** | **`60.00 FPS` / `0`** | `223.2 us` (`382.0 us`) | `625.00 ms` / `9,784 KiB` | **`120.00 FPS` / `0`** | `255.0 us` (`870.0 us`) | `656.25 ms` / `9,916 KiB` |
-| **`complex_dashboard`** | **`60.00 FPS` / `0`** | `221.0 us` (`273.2 us`) | `468.75 ms` / `10,564 KiB` | **`120.00 FPS` / `0`** | `236.5 us` (`462.3 us`) | `750.00 ms` / `10,500 KiB` |
-| **`text_editing`** | **`60.00 FPS` / `0`** | `243.5 us` (`439.6 us`) | `609.38 ms` / `11,124 KiB` | **`120.00 FPS` / `0`** | `325.4 us` (`1,084.9 us`) | `734.38 ms` / `11,244 KiB` |
-| **`animation`** | **`60.00 FPS` / `0`** | `981.7 us` (`1,136.8 us`) | `687.50 ms` / `12,140 KiB` | **`120.00 FPS` / `0`** | `967.3 us` (`1,730.6 us`) | `1,125.00 ms` / `12,896 KiB` |
-| **`image_heavy`** | **`60.00 FPS` / `0`** | `333.5 us` (`556.1 us`) | `609.38 ms` / `12,824 KiB` | **`120.00 FPS` / `0`** | `335.4 us` (`905.3 us`) | `640.62 ms` / `13,144 KiB` |
-| **`navigation_transitions`** | **`60.00 FPS` / `0`** | `689.6 us` (`1,742.0 us`) | `718.75 ms` / `14,536 KiB` | **`120.00 FPS` / `0`** | `472.3 us` (`691.3 us`) | `765.62 ms` / `15,368 KiB` |
+| **`large_list_scroll`** | **`60.00 FPS` / `3,600` / `0`** | `159.8 us` (`274.1` / `417.5`) | `7,500.00 ms` / `10,432 KiB` | **`120.00 FPS` / `7,200` / `0`** | `141.6 us` (`255.1` / `408.0`) | `14,828.12 ms` / `10,700 KiB` |
+| **`complex_dashboard`** | **`60.00 FPS` / `3,600` / `0`** | `269.4 us` (`461.6` / `747.3`) | `9,156.25 ms` / `11,228 KiB` | **`120.00 FPS` / `7,201` / `0`** | `253.5 us` (`431.1` / `659.6`) | `13,625.00 ms` / `11,568 KiB` |
+| **`text_editing`** | **`60.00 FPS` / `3,600` / `0`** | `2,309.4 us` (`5,791.0` / `6,601.3`) | `14,343.75 ms` / `34,400 KiB` | **`101.19 FPS` / `6,072` / `1,783`** *(note below)* | `6,023.7 us` (`17,935.4` / `25,325.0`) | `42,718.75 ms` / `53,500 KiB` |
+| **`animation`** | **`60.00 FPS` / `3,600` / `0`** | `731.7 us` (`1,274.2` / `2,431.1`) | `8,609.38 ms` / `17,864 KiB` | **`120.00 FPS` / `7,201` / `0`** | `557.9 us` (`752.1` / `1,017.8`) | `15,031.25 ms` / `18,432 KiB` |
+| **`image_heavy`** | **`60.00 FPS` / `3,600` / `0`** | `161.1 us` (`248.7` / `335.3`) | `5,265.62 ms` / `16,652 KiB` | **`120.00 FPS` / `7,201` / `0`** | `162.1 us` (`247.1` / `321.9`) | `14,203.12 ms` / `18,128 KiB` |
+| **`navigation_transitions`** | **`60.00 FPS` / `3,600` / `0`** | `378.0 us` (`643.2` / `904.4`) | `7,671.88 ms` / `18,904 KiB` | **`120.00 FPS` / `7,201` / `0`** | `329.5 us` (`492.6` / `592.0`) | `14,953.12 ms` / `20,796 KiB` |
+
+*(Note: At `120 Hz` over `60s`, the synthetic `text_editing` benchmark appends a character on every frame into a single unspaced text buffer, crossing the `8.33 ms` `120 Hz` budget once the single-line input exceeds several thousand characters -> `101.19 FPS`, `1,783` dropped frames; all 5 other workloads locked `120.00 FPS` with `0` dropped frames.)*
 
 ## 4. Standalone Artifact & Bundle Sizes (`0.1.0-alpha.5`)
 
@@ -93,8 +100,9 @@ After replacing the relative per-frame sleep loop with `MonotonicFrameScheduler`
 | **macOS Universal `.app` Bundle** (`PingNative.app/`) | **4.12 MiB** (`4,322,071 B`) | Includes `Info.plist` (TCC privacy keys), `AppIcon.icns`, fonts, `public/` assets |
 | **macOS Universal DMG** (`PingNative.dmg`) | **2.24 MiB** (`2,344,144 B`) | Built & verified via `hdiutil` in `0.1.0-alpha.5` |
 | **External `.tgz` App (macOS `arm64`)** | **1.05 MiB** (`1,100,672 B`) | Built cleanly outside repo via packed `0.1.0-alpha.5` tarballs (`PINGNATIVE_IGNORE_REPO_CARGO_DIR=1`, includes `<VirtualList>` `/virtual` route) |
-| **Windows Standalone EXE** (`examples/my-app/.pingnative/windows/pingnative.exe`) | **1.78 MiB** (`1,868,800 B`) | Verified on Windows `x86_64` host (`PINGNATIVE_SMOKE_TEST=1` `PINGNATIVE_SMOKE_EXIT_MS=700` exited `0`) |
+| **Windows Standalone EXE** (`examples/my-app/.pingnative/windows/pingnative.exe`) | **1.81 MiB** (`1,897,984 B`) | Verified on Windows `x86_64` host (`PINGNATIVE_PERF_FPS=1` `60s` @ `60 Hz` `60.02 FPS` / `120 Hz` `120.02 FPS`) |
 | **External `.tgz` App (Windows `x86_64`)** | **1.78 MiB** (`1,869,312 B`) | Built cleanly outside repo via 11 packed `0.1.0-alpha.5` tarballs (`PINGNATIVE_IGNORE_REPO_CARGO_DIR=1`, smoke exit `0`) |
-| **Android Multi-ABI Release APK / AAB** (`arm64-v8a`, `x86_64`) | **4.57 MiB** (`4,796,879 B`) / **4.34 MiB** (`4,547,693 B`) | Verified on Windows host + `Medium_Phone_API_37.0` emulator (`4/4` `PingNativeInstrumentedTest` in `7.037 s`, cold launch `WaitTime 354 ms`) |
+| **Android Multi-ABI Release APK / AAB** (`arm64-v8a`, `x86_64`) | **4.57 MiB** (`4,796,879 B`) / **4.34 MiB** (`4,547,693 B`) | Verified on Windows host + `Medium_Phone_API_37.0` emulator (`5/5` `PingNativeInstrumentedTest` in `10.19 s`, Choreographer `60.00 FPS`, cold launch `WaitTime 354 ms`) |
+| **External `.tgz` Android Multi-ABI APK / AAB (Windows `x86_64`)** | **4.58 MiB** (`4,797,951 B`) / **4.34 MiB** (`4,554,352 B`) | Built cleanly outside repo via 11 packed `0.1.0-alpha.5` tarballs (`PINGNATIVE_IGNORE_REPO_CARGO_DIR=1`, CLI SHA-256 `2007f3672803...`, `testDebugUnitTest compileDebugAndroidTestSources` passed) |
 | **iOS Simulator XCTest Suite** (`PingNativeIosTests`, `7/7`) | **2.408 s** | Verified in `0.1.0-alpha.5` on `iPhone Duo`, `iOS 27.1` (`0` failures, `0` skipped; includes live HTTPS POST, WAV `AVAudioPlayer` lifecycle, `testMediaLockReentrancyRegression` & `UIAccessibilityElement`) |
 | **Linux Native Binary / `.deb` / `.rpm`** | **CI verification pending** | Configured on `ubuntu-latest` CI (`xvfb-run` + headless `weston` + `--sustained --sustained-secs 1`); Linux ELF execution unavailable locally |

@@ -237,4 +237,18 @@ class PingNativeInstrumentedTest {
             assertTrue("Root accessibility node must expose children", (rootA11y?.childCount ?: 0) > 0)
         }
     }
+
+    @Test
+    fun displayPresentationChoreographerMeasuresRealVsyncFps() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val view = waitForEngine(scenario)
+            val report = view.measureDisplayPresentationForTest(2_000L)
+            android.util.Log.i(
+                "PingNativeIT",
+                "ANDROID_CHOREOGRAPHER_FPS frames=${report.frames} vsyncs=${report.vsyncCallbacks} elapsedMs=${report.elapsedMs} actualFps=${report.actualFps} avgDrawMs=${report.avgDrawMs} p95DrawMs=${report.p95DrawMs} droppedFrames=${report.droppedFrames}",
+            )
+            assertTrue("Expected >= 20 presented frames in 2s, got ${report.frames}", report.frames >= 20)
+            assertTrue("Expected positive actual display FPS, got ${report.actualFps}", report.actualFps > 10.0)
+        }
+    }
 }

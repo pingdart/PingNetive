@@ -2805,4 +2805,165 @@ mod tests {
         assert!(st_sorted.scroll_offset >= 0.0);
         assert!(st_sorted.scroll_offset <= st_sorted.total_content_extent);
     }
+
+    #[test]
+    fn enterprise_crm_email_chat_hrm_workloads_and_memory_stability() {
+        use crate::c_abi::ErasedEngine;
+        use pingnative_runtime::{
+            EventId, NativeApp, RenderNode, StateStore, StateValue, VirtualItemBuilder,
+            VirtualKind, VirtualSpec,
+        };
+        use std::sync::Arc;
+
+        struct EnterpriseBuilder {
+            mode: i64,
+            filter_active: bool,
+            sort_desc: bool,
+            total: usize,
+        }
+        impl VirtualItemBuilder for EnterpriseBuilder {
+            fn render_item(&self, idx: usize) -> RenderNode {
+                let logical_idx = if self.sort_desc {
+                    self.total.saturating_sub(1 + idx)
+                } else {
+                    idx
+                };
+                let label = match self.mode {
+                    0 => {
+                        let tier = if self.filter_active {
+                            "Enterprise"
+                        } else {
+                            "All"
+                        };
+                        format!("CRM Account #{logical_idx} [{tier}]")
+                    }
+                    1 => format!("Email Thread #{logical_idx} · Unread Follow-up"),
+                    2 => format!("Chat Message #{logical_idx} · Realtime update 🚀"),
+                    _ => format!("HRM Employee #{logical_idx} · Engineering"),
+                };
+                RenderNode::element(5000 + idx as u32, "button", "p-2 border-b text-sm")
+                    .with_text(label)
+                    .with_on_click(EventId(100))
+            }
+            fn item_key(&self, idx: usize) -> String {
+                let logical_idx = if self.sort_desc {
+                    self.total.saturating_sub(1 + idx)
+                } else {
+                    idx
+                };
+                format!("m{}_k{logical_idx}", self.mode)
+            }
+        }
+
+        struct EnterpriseSuiteApp;
+        impl NativeApp for EnterpriseSuiteApp {
+            fn init_state(&self, s: &mut StateStore) {
+                s.init_slot(0, StateValue::Int(0)); // mode: 0=CRM, 1=Email, 2=Chat, 3=HRM
+                s.init_slot(1, StateValue::Bool(false)); // filter_active
+                s.init_slot(2, StateValue::Bool(false)); // sort_desc
+                s.init_slot(3, StateValue::Int(25_000)); // total rows
+            }
+            fn render(&self, s: &StateStore) -> RenderNode {
+                let mode = s.get_i64(0);
+                let filter_active = s.get_bool(1);
+                let sort_desc = s.get_bool(2);
+                let total = s.get_i64(3).max(1) as usize;
+                let (kind, cols, item_h) = if mode == 3 {
+                    (VirtualKind::Grid, 3, 72.0)
+                } else {
+                    (VirtualKind::List, 1, 48.0)
+                };
+                let sig = ((mode as u64) << 16)
+                    ^ (u64::from(filter_active) << 8)
+                    ^ u64::from(sort_desc)
+                    ^ ((total as u64) << 24);
+                RenderNode::element(1, "div", "flex flex-col p-3 gap-2").with_children(vec![
+                    RenderNode::element(2, "button", "px-3 py-1 bg-blue-600 text-white")
+                        .with_text(format!("Switch Module {mode} ({total} rows)"))
+                        .with_on_click(EventId(1)),
+                    RenderNode::element(10, "VirtualList", "w-full h-96 overflow-y-auto")
+                        .with_virtual(VirtualSpec {
+                            kind,
+                            total_count: total,
+                            estimated_item_size: item_h,
+                            overscan: 3,
+                            horizontal: false,
+                            columns: cols,
+                            gap: 8.0,
+                            end_reached_threshold: 0.2,
+                            on_end_reached: None,
+                            scroll_id: (mode as u32) + 10,
+                            builder_sig: sig,
+                            sections: Vec::new(),
+                            builder: Arc::new(EnterpriseBuilder {
+                                mode,
+                                filter_active,
+                                sort_desc,
+                                total,
+                            }),
+                        }),
+                ])
+            }
+            fn dispatch(&mut self, ev: EventId, s: &mut StateStore) {
+                match ev.0 {
+                    1 => {
+                        let next = (s.get_i64(0) + 1) % 4;
+                        let count = match next {
+                            0 => 25_000,
+                            1 => 10_000,
+                            2 => 2_500,
+                            _ => 5_000,
+                        };
+                        s.set(0, StateValue::Int(next));
+                        s.set(3, StateValue::Int(count));
+                    }
+                    2 => {
+                        s.set(1, StateValue::Bool(!s.get_bool(1)));
+                        s.set(3, StateValue::Int(1_200));
+                    }
+                    3 => s.set(2, StateValue::Bool(!s.get_bool(2))),
+                    4 => s.set(3, StateValue::Int(s.get_i64(3) + 1)),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut engine = PingEngine::new(EnterpriseSuiteApp, 720.0, 560.0);
+
+        // CRM: 25,000 rows -> filter -> sort -> accessibility check
+        assert!(ErasedEngine::accessibility_json(&engine).contains("\"role\":\"List\""));
+        assert!(engine.host.trigger(EventId(2)));
+        assert!(engine.host.trigger(EventId(3)));
+        engine.relayout();
+        assert!(engine
+            .commands()
+            .iter()
+            .any(|c| matches!(c, DrawCommand::DrawText { text, .. } if text.contains("CRM Account #1199 [Enterprise]"))));
+
+        // Switch to Email (10,000 threads) -> navigate via keyboard
+        assert!(engine.host.trigger(EventId(1)));
+        engine.relayout();
+        assert!(engine.scroll_virtual(11, 240.0));
+        assert!(engine.key_down("ArrowDown"));
+
+        // Switch to Chat -> 120 realtime message appends cleanly
+        assert!(engine.host.trigger(EventId(1)));
+        engine.relayout();
+        for _ in 0..120 {
+            assert!(engine.host.trigger(EventId(4)));
+            engine.relayout();
+        }
+        assert!(engine.scroll_virtual(12, 500.0));
+        assert!(ErasedEngine::accessibility_json(&engine).contains("\"role\":\"ListItem\""));
+
+        // Switch to HRM (5,000-tile VirtualGrid) + verify bounded cache limits
+        assert!(engine.host.trigger(EventId(1)));
+        engine.relayout();
+        let a11y_grid = ErasedEngine::accessibility_json(&engine);
+        assert!(a11y_grid.contains("\"role\":\"DataGrid\""));
+        let (text_cap, wrap_cap, _) = layout_cache_caps();
+        let metrics = layout_perf_metrics();
+        assert!(metrics.text_cache_len <= text_cap);
+        assert!(metrics.wrap_cache_len <= wrap_cap);
+    }
 }

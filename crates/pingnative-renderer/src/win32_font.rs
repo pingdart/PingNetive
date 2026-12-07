@@ -2,9 +2,12 @@
 
 #![allow(non_camel_case_types, non_snake_case, clippy::upper_case_acronyms)]
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub type HDC = *mut c_void;
@@ -19,9 +22,11 @@ const FW_BOLD: i32 = 700;
 const DEFAULT_CHARSET: DWORD = 1;
 const CLEARTYPE_QUALITY: DWORD = 5;
 const FR_PRIVATE: DWORD = 0x10;
+const HFONT_CACHE_CAP: usize = 64;
 
 static CUSTOM_FONT_FAMILY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static LOADED_FONT_PATHS: OnceLock<Mutex<Vec<Vec<u16>>>> = OnceLock::new();
+static FONT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[repr(C)]
 struct SIZE {
@@ -29,14 +34,10 @@ struct SIZE {
     cy: i32,
 }
 
-#[link(name = "user32")]
-extern "system" {
-    fn GetDC(hWnd: HWND) -> HDC;
-    fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
-}
-
 #[link(name = "gdi32")]
 extern "system" {
+    fn CreateCompatibleDC(hdc: HDC) -> HDC;
+    fn DeleteDC(hdc: HDC) -> BOOL;
     fn AddFontResourceExW(name: *const u16, fl: DWORD, res: *mut c_void) -> i32;
     fn RemoveFontResourceExW(name: *const u16, fl: DWORD, res: *mut c_void) -> BOOL;
     fn CreateFontW(
@@ -58,6 +59,77 @@ extern "system" {
     fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     fn DeleteObject(ho: HGDIOBJ) -> BOOL;
     fn GetTextExtentPoint32W(hdc: HDC, lpString: *const u16, c: i32, psizl: *mut SIZE) -> BOOL;
+}
+
+struct CachedMeasureGdi {
+    hdc: HDC,
+    epoch: u64,
+    fonts: HashMap<(i32, bool, String), HFONT>,
+    wide_scratch: Vec<u16>,
+}
+
+impl CachedMeasureGdi {
+    fn new() -> Self {
+        Self {
+            hdc: unsafe { CreateCompatibleDC(null_mut()) },
+            epoch: FONT_EPOCH.load(Ordering::Relaxed),
+            fonts: HashMap::with_capacity(16),
+            wide_scratch: Vec::with_capacity(128),
+        }
+    }
+
+    fn clear_fonts(&mut self) {
+        for (_, hfont) in self.fonts.drain() {
+            if !hfont.is_null() {
+                unsafe {
+                    DeleteObject(hfont);
+                }
+            }
+        }
+    }
+
+    fn get_or_create_font(
+        &mut self,
+        font_size: f32,
+        bold: bool,
+        font_family: Option<&str>,
+    ) -> HFONT {
+        let cur_epoch = FONT_EPOCH.load(Ordering::Relaxed);
+        if self.epoch != cur_epoch {
+            self.clear_fonts();
+            self.epoch = cur_epoch;
+        }
+        let px_h = -(font_size.round() as i32);
+        let fam_key = font_family.unwrap_or("").to_string();
+        let key = (px_h, bold, fam_key);
+        if let Some(&hfont) = self.fonts.get(&key) {
+            return hfont;
+        }
+        if self.fonts.len() >= HFONT_CACHE_CAP {
+            self.clear_fonts();
+        }
+        let hfont = unsafe { create_ui_font_with_family(font_size, bold, font_family) };
+        if !hfont.is_null() {
+            self.fonts.insert(key, hfont);
+        }
+        hfont
+    }
+}
+
+impl Drop for CachedMeasureGdi {
+    fn drop(&mut self) {
+        self.clear_fonts();
+        if !self.hdc.is_null() {
+            unsafe {
+                DeleteDC(self.hdc);
+            }
+            self.hdc = null_mut();
+        }
+    }
+}
+
+thread_local! {
+    static GDI_MEASURE_CTX: RefCell<CachedMeasureGdi> = RefCell::new(CachedMeasureGdi::new());
 }
 
 pub fn register_custom_font_files(paths: &[&Path], family_name: Option<&str>) {
@@ -97,6 +169,7 @@ pub fn register_custom_font_files(paths: &[&Path], family_name: Option<&str>) {
             };
         }
     }
+    FONT_EPOCH.fetch_add(1, Ordering::Relaxed);
     crate::layout::clear_layout_caches();
 }
 
@@ -200,27 +273,33 @@ pub fn measure_text_gdi_with_font(
     if text.is_empty() {
         return Some((0.0, font_size * 1.35));
     }
-    unsafe {
-        let hdc = GetDC(null_mut());
-        if hdc.is_null() {
+    GDI_MEASURE_CTX.with(|cell| {
+        let mut ctx = cell.borrow_mut();
+        if ctx.hdc.is_null() {
             return None;
         }
-        let font = create_ui_font_with_family(font_size, bold, font_family);
+        let font = ctx.get_or_create_font(font_size, bold, font_family);
         if font.is_null() {
-            ReleaseDC(null_mut(), hdc);
             return None;
         }
-        let old = SelectObject(hdc, font);
-        let wide: Vec<u16> = text.encode_utf16().collect();
+        ctx.wide_scratch.clear();
+        ctx.wide_scratch.extend(text.encode_utf16());
         let mut sz = SIZE { cx: 0, cy: 0 };
-        let ok = GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
-        SelectObject(hdc, old);
-        DeleteObject(font);
-        ReleaseDC(null_mut(), hdc);
+        let ok = unsafe {
+            let old = SelectObject(ctx.hdc, font);
+            let measured = GetTextExtentPoint32W(
+                ctx.hdc,
+                ctx.wide_scratch.as_ptr(),
+                ctx.wide_scratch.len() as i32,
+                &mut sz,
+            );
+            SelectObject(ctx.hdc, old);
+            measured
+        };
         if ok != 0 {
             Some((sz.cx as f32, sz.cy as f32))
         } else {
             None
         }
-    }
+    })
 }

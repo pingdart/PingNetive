@@ -10,12 +10,14 @@
 )]
 
 use std::ffi::c_void;
+use std::io::Write;
 use std::ptr::{null, null_mut};
+use std::time::Instant;
 
 use pingnative_css::Color;
 use pingnative_runtime::NativeApp;
 
-use crate::{DrawCommand, PingEngine};
+use crate::{DrawCommand, MonotonicFrameScheduler, PingEngine};
 
 type HWND = *mut c_void;
 type HDC = *mut c_void;
@@ -38,7 +40,9 @@ type COLORREF = u32;
 const WM_DESTROY: UINT = 0x0002;
 const WM_SIZE: UINT = 0x0005;
 const WM_PAINT: UINT = 0x000F;
+const WM_QUIT: UINT = 0x0012;
 const WM_ERASEBKGND: UINT = 0x0014;
+const PM_REMOVE: UINT = 0x0001;
 const WM_KEYDOWN: UINT = 0x0100;
 const WM_CHAR: UINT = 0x0102;
 const WM_TIMER: UINT = 0x0113;
@@ -150,7 +154,15 @@ extern "system" {
     ) -> HWND;
     fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     fn UpdateWindow(hWnd: HWND) -> BOOL;
+    fn DestroyWindow(hWnd: HWND) -> BOOL;
     fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) -> BOOL;
+    fn PeekMessageW(
+        lpMsg: *mut MSG,
+        hWnd: HWND,
+        wMsgFilterMin: UINT,
+        wMsgFilterMax: UINT,
+        wRemoveMsg: UINT,
+    ) -> BOOL;
     fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
     fn PostQuitMessage(nExitCode: i32);
@@ -1013,6 +1025,19 @@ fn decode_wm_char(unit: u16, pending_surrogate: &mut Option<u16>) -> Option<char
     char::from_u32(unit as u32)
 }
 
+fn emit_win32_perf_line(perf_out: Option<&str>, line: &str) {
+    eprintln!("{line}");
+    if let Some(path) = perf_out {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
 struct WindowState {
     bridge: Box<dyn PreviewBridge>,
     dpi_scale: f32,
@@ -1020,6 +1045,11 @@ struct WindowState {
     pending_surrogate: Option<u16>,
     smoke_exit_ms: Option<u64>,
     smoke_painted: bool,
+    launch_start: Instant,
+    perf_log: bool,
+    perf_out: Option<String>,
+    first_draw_ms: f64,
+    paint_samples_ms: Vec<f64>,
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1153,6 +1183,7 @@ unsafe extern "system" fn wnd_proc(
             let ch = (client.bottom - client.top).max(1);
 
             if let Some(state) = unsafe { ptr.as_mut() } {
+                let paint_t0 = Instant::now();
                 unsafe {
                     let mem_dc = CreateCompatibleDC(hdc);
                     let mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
@@ -1177,8 +1208,22 @@ unsafe extern "system" fn wnd_proc(
                             .draw(hdc, &client, state.dpi_scale, state.gdip.as_ref());
                     }
                 }
+                let draw_ms = paint_t0.elapsed().as_secs_f64() * 1000.0;
+                if state.perf_log {
+                    state.paint_samples_ms.push(draw_ms);
+                }
                 if !state.smoke_painted {
                     state.smoke_painted = true;
+                    state.first_draw_ms = draw_ms;
+                    if state.perf_log {
+                        let ttff_ms = state.launch_start.elapsed().as_secs_f64() * 1000.0;
+                        emit_win32_perf_line(
+                            state.perf_out.as_deref(),
+                            &format!(
+                                "[pingnative-win32-perf] ttff_ms={ttff_ms:.2} first_draw_ms={draw_ms:.2}"
+                            ),
+                        );
+                    }
                     if let Some(ms) = state.smoke_exit_ms {
                         unsafe { SetTimer(hwnd, 2, ms.max(50) as UINT, null()) };
                     }
@@ -1217,6 +1262,7 @@ unsafe extern "system" fn wnd_proc(
 }
 
 pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, height: i32) {
+    let launch_start = Instant::now();
     enable_per_monitor_dpi_awareness();
     let initial_scale = query_window_dpi_scale(null_mut());
     let phys_client_w = ((width as f32) * initial_scale).round() as i32;
@@ -1243,9 +1289,20 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
         false,
         false,
     );
-    let smoke_exit_ms = std::env::var("PINGNATIVE_SMOKE_EXIT_MS")
+    let perf_fps_mode = std::env::var("PINGNATIVE_PERF_FPS").as_deref() == Ok("1")
+        || std::env::var("PINGNATIVE_SUSTAINED_SECS").is_ok();
+    let perf_log = perf_fps_mode || std::env::var("PINGNATIVE_PERF_LOG").as_deref() == Ok("1");
+    let perf_out = std::env::var("PINGNATIVE_PERF_OUT")
         .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok());
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let smoke_exit_ms = if perf_fps_mode {
+        None
+    } else {
+        std::env::var("PINGNATIVE_SMOKE_EXIT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
     let gdip = unsafe { GdiPlusApi::load() };
     let state = Box::into_raw(Box::new(WindowState {
         bridge: Box::new(engine),
@@ -1254,6 +1311,11 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
         pending_surrogate: None,
         smoke_exit_ms,
         smoke_painted: false,
+        launch_start,
+        perf_log,
+        perf_out: perf_out.clone(),
+        first_draw_ms: 0.0,
+        paint_samples_ms: Vec::with_capacity(if perf_fps_mode { 4096 } else { 0 }),
     }));
 
     unsafe {
@@ -1301,9 +1363,98 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
         UpdateWindow(hwnd);
 
         let mut msg = std::mem::MaybeUninit::<MSG>::zeroed();
-        while GetMessageW(msg.as_mut_ptr(), null_mut(), 0, 0) > 0 {
-            TranslateMessage(msg.as_ptr());
-            DispatchMessageW(msg.as_ptr());
+        if perf_fps_mode {
+            let target_hz = std::env::var("PINGNATIVE_TARGET_FPS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(60)
+                .clamp(1, 240);
+            let duration_secs = std::env::var("PINGNATIVE_SUSTAINED_SECS")
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .or_else(|| {
+                    std::env::var("PINGNATIVE_SMOKE_EXIT_MS")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .map(|ms| (ms / 1000.0).max(0.2))
+                })
+                .unwrap_or(2.0);
+            let mut scheduler = MonotonicFrameScheduler::new(target_hz);
+            let bench_start = Instant::now();
+            let mut deadline_misses = 0u64;
+            let mut compute_overruns = 0u64;
+            let mut user_quit = false;
+
+            while bench_start.elapsed().as_secs_f64() < duration_secs {
+                let frame_start = Instant::now();
+                while PeekMessageW(msg.as_mut_ptr(), null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    let m = msg.assume_init_ref();
+                    if m.message == WM_QUIT {
+                        user_quit = true;
+                        break;
+                    }
+                    TranslateMessage(msg.as_ptr());
+                    DispatchMessageW(msg.as_ptr());
+                }
+                if user_quit {
+                    break;
+                }
+                InvalidateRect(hwnd, null(), 0);
+                UpdateWindow(hwnd);
+                let step = scheduler.pace_frame(frame_start.elapsed(), false);
+                if step.deadline_missed {
+                    deadline_misses += 1;
+                }
+                if step.compute_overrun {
+                    compute_overruns += 1;
+                }
+            }
+
+            let elapsed_ms = bench_start.elapsed().as_secs_f64() * 1000.0;
+            if let Some(st) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState).as_mut()
+            {
+                let mut samples = st.paint_samples_ms.clone();
+                let frames = samples.len();
+                let actual_fps = if elapsed_ms > 0.0 {
+                    (frames as f64) / (elapsed_ms / 1000.0)
+                } else {
+                    0.0
+                };
+                samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let avg_draw_ms = if frames > 0 {
+                    samples.iter().sum::<f64>() / (frames as f64)
+                } else {
+                    0.0
+                };
+                let pct = |p: usize| -> f64 {
+                    if samples.is_empty() {
+                        0.0
+                    } else {
+                        samples[((samples.len() - 1) * p) / 100]
+                    }
+                };
+                emit_win32_perf_line(
+                    st.perf_out.as_deref(),
+                    &format!(
+                        "[pingnative-win32-fps] target_hz={target_hz} frames={frames} elapsed_ms={elapsed_ms:.2} actual_fps={actual_fps:.2} avg_draw_ms={avg_draw_ms:.2} p50_draw_ms={:.2} p95_draw_ms={:.2} p99_draw_ms={:.2} deadline_misses={deadline_misses} compute_overruns={compute_overruns}",
+                        pct(50),
+                        pct(95),
+                        pct(99),
+                    ),
+                );
+            }
+            if !user_quit {
+                DestroyWindow(hwnd);
+                while GetMessageW(msg.as_mut_ptr(), null_mut(), 0, 0) > 0 {
+                    TranslateMessage(msg.as_ptr());
+                    DispatchMessageW(msg.as_ptr());
+                }
+            }
+        } else {
+            while GetMessageW(msg.as_mut_ptr(), null_mut(), 0, 0) > 0 {
+                TranslateMessage(msg.as_ptr());
+                DispatchMessageW(msg.as_ptr());
+            }
         }
     }
 }
