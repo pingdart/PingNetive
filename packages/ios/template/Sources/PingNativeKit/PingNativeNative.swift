@@ -564,16 +564,19 @@ public enum PingNativeNative {
         #if canImport(AVFoundation)
         if method == "stop" {
             mediaLock.lock()
-            defer { mediaLock.unlock() }
-            guard let rec = activeAudioRecorder else {
+            let rec = activeAudioRecorder
+            let path = activeRecordUrl?.path ?? ""
+            let dur = Int((Date().timeIntervalSince(activeRecordStart ?? Date())) * 1000)
+            if rec != nil {
+                rec?.stop()
+                activeAudioRecorder = nil
+                activeRecordUrl = nil
+            }
+            mediaLock.unlock()
+            guard rec != nil else {
                 onResult(false, "", "INVALID_ARGUMENT: No active audio recording")
                 return
             }
-            rec.stop()
-            let path = activeRecordUrl?.path ?? ""
-            let dur = Int((Date().timeIntervalSince(activeRecordStart ?? Date())) * 1000)
-            activeAudioRecorder = nil
-            activeRecordUrl = nil
             onResult(true, jsonString(["uri": path, "durationMs": max(0, dur), "mimeType": "audio/mp4"]), nil)
             return
         }
@@ -627,49 +630,49 @@ public enum PingNativeNative {
         onResult: @escaping (_ ok: Bool, _ valueText: String, _ errorText: String?) -> Void
     ) {
         #if canImport(AVFoundation)
-        mediaLock.lock()
-        defer { mediaLock.unlock() }
-        switch method {
-        case "play":
-            let path = arg.trimmingCharacters(in: .whitespacesAndNewlines)
-            if path.isEmpty {
-                if let p = activeAudioPlayer { p.play(); onResult(true, "true", nil) }
-                else { onResult(false, "", "INVALID_ARGUMENT: Audio URI is required") }
-                return
-            }
-            let url = path.hasPrefix("file://") ? URL(string: path) : URL(fileURLWithPath: path)
-            guard let u = url, FileManager.default.fileExists(atPath: u.path) else {
-                onResult(false, "", "INVALID_ARGUMENT: Audio file not found at \(path)")
-                return
-            }
-            do {
-                let p = try AVAudioPlayer(contentsOf: u)
-                guard p.prepareToPlay(), p.play() else {
-                    onResult(false, "", "HARDWARE_ERROR: Failed starting playback")
-                    return
+        let result: (Bool, String, String?) = {
+            mediaLock.lock()
+            defer { mediaLock.unlock() }
+            switch method {
+            case "play":
+                let path = arg.trimmingCharacters(in: .whitespacesAndNewlines)
+                if path.isEmpty {
+                    if let p = activeAudioPlayer { p.play(); return (true, "true", nil) }
+                    return (false, "", "INVALID_ARGUMENT: Audio URI is required")
                 }
-                activeAudioPlayer = p
-                onResult(true, "true", nil)
-            } catch {
-                onResult(false, "", "HARDWARE_ERROR: \(error.localizedDescription)")
+                let url = path.hasPrefix("file://") ? URL(string: path) : URL(fileURLWithPath: path)
+                guard let u = url, FileManager.default.fileExists(atPath: u.path) else {
+                    return (false, "", "INVALID_ARGUMENT: Audio file not found at \(path)")
+                }
+                do {
+                    let p = try AVAudioPlayer(contentsOf: u)
+                    guard p.prepareToPlay(), p.play() else {
+                        return (false, "", "HARDWARE_ERROR: Failed starting playback")
+                    }
+                    activeAudioPlayer = p
+                    return (true, "true", nil)
+                } catch {
+                    return (false, "", "HARDWARE_ERROR: \(error.localizedDescription)")
+                }
+            case "pause":
+                activeAudioPlayer?.pause()
+                return (true, "true", nil)
+            case "stop":
+                activeAudioPlayer?.stop()
+                activeAudioPlayer = nil
+                return (true, "true", nil)
+            case "seek":
+                activeAudioPlayer?.currentTime = max(0.0, Double(arg.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0.0)
+                return (true, "true", nil)
+            case "setVolume":
+                let vol = Float(Double(arg.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1.0)
+                activeAudioPlayer?.volume = min(1.0, max(0.0, vol))
+                return (true, "true", nil)
+            default:
+                return (false, "", "UNSUPPORTED: Unknown audioPlayer.\(method)")
             }
-        case "pause":
-            activeAudioPlayer?.pause()
-            onResult(true, "true", nil)
-        case "stop":
-            activeAudioPlayer?.stop()
-            activeAudioPlayer = nil
-            onResult(true, "true", nil)
-        case "seek":
-            activeAudioPlayer?.currentTime = max(0.0, Double(arg.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0.0)
-            onResult(true, "true", nil)
-        case "setVolume":
-            let vol = Float(Double(arg.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 1.0)
-            activeAudioPlayer?.volume = min(1.0, max(0.0, vol))
-            onResult(true, "true", nil)
-        default:
-            onResult(false, "", "UNSUPPORTED: Unknown audioPlayer.\(method)")
-        }
+        }()
+        onResult(result.0, result.1, result.2)
         #else
         onResult(false, "", "UNAVAILABLE: AVFoundation unavailable")
         #endif

@@ -1608,6 +1608,7 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         devTouchExecutor.shutdownNow()
         imageExecutor.shutdownNow()
         engineInitExecutor.shutdownNow()
+        PingNativeNativeFeatures.cleanup()
         if (engineHandle != 0L) {
             PingNativeBridge.nativeDestroy(engineHandle)
             engineHandle = 0L

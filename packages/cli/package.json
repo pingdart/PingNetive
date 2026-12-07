@@ -1,6 +1,6 @@
 {
   "name": "@pingnative/cli",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "license": "MIT",
   "description": "Unified CLI for PingNative (web, desktop, macos, windows, linux, android, ios)",
   "type": "module",

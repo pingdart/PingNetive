@@ -1,10 +1,10 @@
 # Next.js Compatibility & Migration Guide (`COMPATIBILITY.md`)
 
-PingNative compiles a structured **TypeScript / React / Next.js App Router** subset into standalone native binaries while running standard **Next.js (`next build`)** for Web. Complete 100% React DOM / Next.js parity is **not claimed** in `v0.1.0-alpha.3`.
+PingNative compiles a structured **TypeScript / React / Next.js App Router** subset into standalone native binaries while running standard **Next.js (`next build`)** for Web. Complete 100% React DOM / Next.js parity is **not claimed** in `v0.1.0-alpha.4`.
 
 ## Inspecting & Migrating an Existing Next.js App (`check`, `inspect`, `migrate`)
 
-PingNative includes a non-destructive AST & App Router scanner (`crates/pingnative-cli/src/scanner.rs`) and reversible migration assistant (`--apply --yes` with `.pingnative/migrate-backup/` + `--revert`) that inspect any Next.js app **without modifying source files** unless `--apply --yes` is explicitly passed:
+PingNative includes a non-destructive AST & App Router scanner (`crates/pingnative-cli/src/scanner.rs`) and atomic SHA-256 migration assistant (`--apply --yes` with `.pingnative/migrate-backup/`, conflict detection, and `--revert [--force]`) that inspect any Next.js app **without modifying source files** unless `--apply --yes` is explicitly passed:
 
 ```bash
 pingnative check --app ./my-next-app
@@ -12,6 +12,7 @@ pingnative inspect --app ./my-next-app --json
 pingnative migrate --app ./my-next-app --dry-run
 pingnative migrate --app ./my-next-app --apply --yes
 pingnative migrate --app ./my-next-app --revert
+pingnative migrate --app ./my-next-app --revert --force
 ```
 
 Diagnostics classify every route, hook, package import, browser API, and CSS feature into four buckets:
@@ -23,7 +24,7 @@ Diagnostics classify every route, hook, package import, browser API, and CSS fea
 | `web-only` | Server API route (`route.ts`), `next/headers`, `next/server`, SSR-only construct | Runs in Next.js Web; skipped on standalone client native targets |
 | `unsupported` | Unsupported construct (`eval()`, DOM libraries using `document.*`/`window.*`, CSS-in-JS runtime, unsupported loops/classes) | Rejected/flagged during `check` or `compile` |
 
-## Supported Subset (`v0.1.0-alpha.3`)
+## Supported Subset (`v0.1.0-alpha.4`)
 
 - **App Router**: `app/**/page.tsx`, nested `app/**/layout.tsx`, dynamic routes (`app/customers/[id]/page.tsx`), `app/api/**/route.ts` (Web-only server routes), `Link` from `next/link`, `useRouter`, `useParams`, `useSearchParams`, `usePathname` from `next/navigation`.
 - **React Hooks & Components**: Function components (imported and same-module helpers), typed/destructured props and forwarded `on*` callback props (`onSelect`, `onClick`), custom `use*` hooks, `useState`, `useEffect` (with dependency arrays and cleanup), `useReducer`, `useRef`, `useMemo`, `useCallback`, and `createContext(defaultValue)` + `useContext(Ctx)` + reactive dynamic & nested `<Context.Provider value={...}>` overrides.

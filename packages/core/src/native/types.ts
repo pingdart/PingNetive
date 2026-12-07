@@ -84,11 +84,68 @@ export async function callBridgeOrFallback<T>(
   args: Record<string, unknown> | undefined,
   webFallback: () => Promise<T>,
 ): Promise<T> {
-  const bridge = getNativeBridge();
-  if (bridge?.invoke) {
-    return await bridge.invoke<T>(module, method, args);
+  const signal =
+    args && typeof args === "object" && "signal" in args
+      ? (args.signal as AbortSignal | undefined)
+      : undefined;
+  const timeoutMs =
+    args && typeof args === "object" && typeof args.timeoutMs === "number" && args.timeoutMs > 0
+      ? args.timeoutMs
+      : args && typeof args === "object" && typeof args.timeout === "number" && args.timeout > 0
+        ? args.timeout
+        : undefined;
+
+  if (signal?.aborted) {
+    throw new NativeApiError("CANCELLED", module, `Operation native.${module}.${method} aborted.`);
   }
-  return await webFallback();
+
+  const execPromise = (async () => {
+    const bridge = getNativeBridge();
+    if (bridge?.invoke) {
+      return await bridge.invoke<T>(module, method, args);
+    }
+    return await webFallback();
+  })();
+
+  if (!signal && !timeoutMs) {
+    return await execPromise;
+  }
+
+  return await new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      reject(new NativeApiError("CANCELLED", module, `Operation native.${module}.${method} aborted.`));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (timeoutMs) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        reject(new NativeApiError("TIMEOUT", module, `Operation native.${module}.${method} timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+    }
+    execPromise.then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export async function bridgeOrWebAvailable(
@@ -161,22 +218,42 @@ export function makeNativeModule<M extends NativeModuleBase>(
   },
 ): M {
   const isAvailable = () => bridgeOrWebAvailable(name, impl.isAvailable);
-  const checkPermissions =
-    impl.checkPermissions ??
-    (async () => {
-      const available = await isAvailable();
-      return available
-        ? { state: "granted" as const, granted: true, canAskAgain: true }
-        : { state: "unavailable" as const, granted: false, canAskAgain: false };
-    });
-  const requestPermissions =
-    impl.requestPermissions ??
-    (async () => {
-      const available = await isAvailable();
-      return available
-        ? { state: "granted" as const, granted: true, canAskAgain: true }
-        : { state: "unavailable" as const, granted: false, canAskAgain: false };
-    });
+  const checkPermissions = async (): Promise<PermissionResult> => {
+    const bridge = getNativeBridge();
+    if (bridge?.invoke) {
+      const res = await bridge.invoke<PermissionResult | string>(name, "checkPermissions");
+      if (typeof res === "string") {
+        const st = (res === "granted" || res === "denied" || res === "prompt" ? res : "unavailable") as PermissionState;
+        return { state: st, granted: st === "granted", canAskAgain: st !== "denied" && st !== "unavailable" };
+      }
+      return res;
+    }
+    if (impl.checkPermissions) {
+      return await impl.checkPermissions();
+    }
+    const available = await isAvailable();
+    return available
+      ? { state: "granted" as const, granted: true, canAskAgain: true }
+      : { state: "unavailable" as const, granted: false, canAskAgain: false };
+  };
+  const requestPermissions = async (): Promise<PermissionResult> => {
+    const bridge = getNativeBridge();
+    if (bridge?.invoke) {
+      const res = await bridge.invoke<PermissionResult | string>(name, "requestPermissions");
+      if (typeof res === "string") {
+        const st = (res === "granted" || res === "denied" || res === "prompt" ? res : "unavailable") as PermissionState;
+        return { state: st, granted: st === "granted", canAskAgain: st !== "denied" && st !== "unavailable" };
+      }
+      return res;
+    }
+    if (impl.requestPermissions) {
+      return await impl.requestPermissions();
+    }
+    const available = await isAvailable();
+    return available
+      ? { state: "granted" as const, granted: true, canAskAgain: true }
+      : { state: "unavailable" as const, granted: false, canAskAgain: false };
+  };
   const base = {
     name,
     isAvailable,

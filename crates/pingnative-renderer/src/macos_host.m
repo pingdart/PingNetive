@@ -527,6 +527,9 @@ void pn_macos_cg_draw_polyline(
 @property (nonatomic, assign) uint64_t smokeExitMs;
 @property (nonatomic, assign) CFAbsoluteTime startSec;
 @property (nonatomic, assign) BOOL loggedFirstFrame;
+@property (nonatomic, assign) int fpsFramesRemaining;
+@property (nonatomic, assign) CFAbsoluteTime fpsStartSec;
+@property (nonatomic, assign) double fpsAccumDrawMs;
 @property (nonatomic, strong) NSTimer *reloadTimer;
 @property (nonatomic, strong) NSTimer *smokeTimer;
 @end
@@ -720,17 +723,48 @@ void pn_macos_cg_draw_image(
         (float)self.bounds.size.width,
         (float)self.bounds.size.height
     );
+    CFAbsoluteTime drawEnd = CFAbsoluteTimeGetCurrent();
+    double drawMs = (drawEnd - drawStart) * 1000.0;
     if (!self.loggedFirstFrame) {
         self.loggedFirstFrame = YES;
         const char *perfEnv = getenv("PINGNATIVE_PERF_LOG");
         if (perfEnv && strcmp(perfEnv, "1") == 0) {
-            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-            double ttffMs = (now - self.startSec) * 1000.0;
-            double drawMs = (now - drawStart) * 1000.0;
+            double ttffMs = (drawEnd - self.startSec) * 1000.0;
             fprintf(stderr, "[pingnative-perf] ttff_ms=%.2f first_draw_ms=%.2f\n", ttffMs, drawMs);
         }
+        const char *fpsEnv = getenv("PINGNATIVE_PERF_FPS");
+        if (fpsEnv && strcmp(fpsEnv, "1") == 0) {
+            self.fpsFramesRemaining = 20;
+            self.fpsStartSec = drawStart;
+            self.fpsAccumDrawMs = drawMs;
+        }
+    } else if (self.fpsFramesRemaining > 0) {
+        self.fpsAccumDrawMs += drawMs;
+        self.fpsFramesRemaining -= 1;
+        if (self.fpsFramesRemaining == 0) {
+            double elapsedMs = (drawEnd - self.fpsStartSec) * 1000.0;
+            double fps = elapsedMs > 0.01 ? (20.0 * 1000.0 / elapsedMs) : 0.0;
+            fprintf(
+                stderr,
+                "[pingnative-perf] presented_frames=20 elapsed_ms=%.2f actual_fps=%.2f avg_draw_ms=%.2f\n",
+                elapsedMs,
+                fps,
+                self.fpsAccumDrawMs / 21.0
+            );
+            if (self.window) {
+                [self.window close];
+            } else {
+                [NSApp terminate:nil];
+            }
+            return;
+        }
     }
-    if (!self.didNotifySmoke && self.smokeExitMs > 0) {
+    if (self.fpsFramesRemaining > 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self setNeedsDisplay:YES];
+        });
+    }
+    if (!self.didNotifySmoke && self.smokeExitMs > 0 && self.fpsFramesRemaining == 0) {
         self.didNotifySmoke = YES;
         NSTimeInterval delay = fmax(0.05, ((double)self.smokeExitMs) / 1000.0);
         __weak PingNativeMacView *weakSelf = self;

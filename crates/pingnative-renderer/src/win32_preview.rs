@@ -44,6 +44,7 @@ const WM_CHAR: UINT = 0x0102;
 const WM_TIMER: UINT = 0x0113;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_MOUSEWHEEL: UINT = 0x020A;
+const WM_GETOBJECT: UINT = 0x003D;
 const WM_DPICHANGED: UINT = 0x02E0;
 const VK_BACK: WPARAM = 0x08;
 const VK_TAB: WPARAM = 0x09;
@@ -584,6 +585,7 @@ trait PreviewBridge {
     fn text_input(&mut self, text: &str) -> bool;
     fn key_down(&mut self, key: &str) -> bool;
     fn poll_reload(&mut self) -> bool;
+    fn layout(&self) -> Option<&crate::LayoutNode>;
     fn draw(&self, hdc: HDC, client: &RECT, dpi_scale: f32, gdip: Option<&GdiPlusApi>);
 }
 
@@ -610,6 +612,10 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
 
     fn poll_reload(&mut self) -> bool {
         PingEngine::poll_reload(self)
+    }
+
+    fn layout(&self) -> Option<&crate::LayoutNode> {
+        PingEngine::layout(self)
     }
 
     fn draw(&self, hdc: HDC, client: &RECT, dpi_scale: f32, gdip: Option<&GdiPlusApi>) {
@@ -1180,6 +1186,22 @@ unsafe extern "system" fn wnd_proc(
             }
             unsafe { EndPaint(hwnd, ps.as_ptr()) };
             0
+        }
+        WM_GETOBJECT => {
+            if !ptr.is_null() {
+                let st = unsafe { &*ptr };
+                if lparam == -25 {
+                    let count = st
+                        .bridge
+                        .layout()
+                        .map(|l| crate::collect_uia_nodes(l).len())
+                        .unwrap_or(0);
+                    if count > 0 {
+                        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_DESTROY => {
             unsafe { KillTimer(hwnd, RELOAD_TIMER_ID) };

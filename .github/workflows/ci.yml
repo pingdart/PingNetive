@@ -37,12 +37,13 @@ jobs:
           cargo run -p pingnative-cli -- doctor
           cargo run -p pingnative-cli -- check --app examples/my-app
           cargo run -p pingnative-cli -- migrate --app examples/my-app --dry-run
+          cargo run -p pingnative-cli -- bench --app examples/my-app --json > linux-bench.json
 
       - name: Build standalone Linux binary + DEB + RPM + AppDir and run X11 + Wayland smoke test
         run: |
           cargo run -p pingnative-cli -- build linux --app examples/my-app --release --deb --appimage --rpm
           dpkg-deb --info ./examples/my-app/.pingnative/linux/*.deb
-          PINGNATIVE_SMOKE_TEST=1 PINGNATIVE_SMOKE_EXIT_MS=700 xvfb-run -a ./examples/my-app/.pingnative/linux/pingnative
+          PINGNATIVE_SMOKE_TEST=1 PINGNATIVE_SMOKE_EXIT_MS=700 PINGNATIVE_PERF_LOG=1 xvfb-run -a ./examples/my-app/.pingnative/linux/pingnative
           if command -v weston >/dev/null 2>&1; then
             XDG_RUNTIME_DIR=$(mktemp -d)
             chmod 700 "$XDG_RUNTIME_DIR"
@@ -58,7 +59,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: pingnative-linux-artifacts
-          path: examples/my-app/.pingnative/linux/
+          path: |
+            examples/my-app/.pingnative/linux/
+            linux-bench.json
 
       - name: Setup pnpm & Node.js
         uses: pnpm/action-setup@v4
@@ -98,21 +101,31 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build universal macOS .app + .dmg and run smoke launch
+      - name: Build universal macOS .app + .dmg and run smoke + FPS telemetry
         run: |
           cargo run -p pingnative-cli -- build macos --app examples/my-app --release --arch universal --dmg
-          PINGNATIVE_SMOKE_TEST=1 PINGNATIVE_SMOKE_EXIT_MS=800 ./examples/my-app/.pingnative/macos/PingNative.app/Contents/MacOS/PingNative
+          PINGNATIVE_SMOKE_TEST=1 PINGNATIVE_SMOKE_EXIT_MS=800 PINGNATIVE_PERF_LOG=1 PINGNATIVE_PERF_FPS=1 ./examples/my-app/.pingnative/macos/PingNative.app/Contents/MacOS/PingNative
 
       - name: Build iOS Simulator & Device and run PingNativeTests XCTests
         run: |
           cargo run -p pingnative-cli -- build ios --app examples/my-app --release
           SIM_ID=$(xcrun simctl list devices available | grep -m1 "iPhone" | sed -E 's/.*\(([A-F0-9-]+)\).*/\1/')
+          rm -rf examples/my-app/.pingnative/ios/build/PingNativeTests.xcresult
           xcodebuild -project examples/my-app/.pingnative/ios/PingNative.xcodeproj \
             -scheme PingNative \
             -sdk iphonesimulator \
             -destination "platform=iOS Simulator,id=${SIM_ID}" \
             -derivedDataPath examples/my-app/.pingnative/ios/build/sim \
+            -resultBundlePath examples/my-app/.pingnative/ios/build/PingNativeTests.xcresult \
             test
+
+      - name: Upload macOS & iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pingnative-apple-artifacts
+          path: |
+            examples/my-app/.pingnative/macos/
+            examples/my-app/.pingnative/ios/build/PingNativeTests.xcresult
 
       - name: Setup pnpm & Node.js
         uses: pnpm/action-setup@v4
@@ -142,11 +155,26 @@ jobs:
         with:
           components: clippy
 
-      - name: Run Clippy, Rust tests, and build standalone Windows EXE
+      - name: Run Clippy, Rust tests, migration dry-run, and build standalone Windows EXE
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+          cargo run -p pingnative-cli -- check --app examples/my-app
+          cargo run -p pingnative-cli -- migrate --app examples/my-app --dry-run
           cargo run -p pingnative-cli -- build windows --app examples/my-app --release
+
+      - name: Smoke-run standalone Windows EXE
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem examples/my-app/.pingnative/windows/*.exe | Select-Object -First 1
+          $env:PINGNATIVE_SMOKE_EXIT_MS = "700"
+          & $exe.FullName
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pingnative-windows-artifacts
+          path: examples/my-app/.pingnative/windows/
 
       - name: Setup pnpm & Node.js
         uses: pnpm/action-setup@v4
@@ -193,8 +221,15 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Build Android Multi-ABI APK & AAB
+      - name: Build Android Multi-ABI APK & AAB and compile instrumentation tests
         run: |
           pnpm install --frozen-lockfile
           export ANDROID_NDK_HOME=$(ls -d "$ANDROID_HOME/ndk/"* | tail -n 1)
           cargo run -p pingnative-cli -- build android --app examples/my-app --abi arm64-v8a,x86_64 --release --aab
+          (cd examples/my-app/.pingnative/android && ./gradlew testDebugUnitTest compileDebugAndroidTestSources)
+
+      - name: Upload Android APK & AAB artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pingnative-android-artifacts
+          path: examples/my-app/.pingnative/android/app/build/outputs/

@@ -16,11 +16,66 @@ export function getNativeBridge() {
     return typeof globalThis !== "undefined" ? globalThis.__PINGNATIVE_NATIVE__ : undefined;
 }
 export async function callBridgeOrFallback(module, method, args, webFallback) {
-    const bridge = getNativeBridge();
-    if (bridge?.invoke) {
-        return await bridge.invoke(module, method, args);
+    const signal = args && typeof args === "object" && "signal" in args
+        ? args.signal
+        : undefined;
+    const timeoutMs = args && typeof args === "object" && typeof args.timeoutMs === "number" && args.timeoutMs > 0
+        ? args.timeoutMs
+        : args && typeof args === "object" && typeof args.timeout === "number" && args.timeout > 0
+            ? args.timeout
+            : undefined;
+    if (signal?.aborted) {
+        throw new NativeApiError("CANCELLED", module, `Operation native.${module}.${method} aborted.`);
     }
-    return await webFallback();
+    const execPromise = (async () => {
+        const bridge = getNativeBridge();
+        if (bridge?.invoke) {
+            return await bridge.invoke(module, method, args);
+        }
+        return await webFallback();
+    })();
+    if (!signal && !timeoutMs) {
+        return await execPromise;
+    }
+    return await new Promise((resolve, reject) => {
+        let settled = false;
+        let timer;
+        const onAbort = () => {
+            if (settled)
+                return;
+            settled = true;
+            if (timer)
+                clearTimeout(timer);
+            reject(new NativeApiError("CANCELLED", module, `Operation native.${module}.${method} aborted.`));
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (timeoutMs) {
+            timer = setTimeout(() => {
+                if (settled)
+                    return;
+                settled = true;
+                signal?.removeEventListener("abort", onAbort);
+                reject(new NativeApiError("TIMEOUT", module, `Operation native.${module}.${method} timed out after ${timeoutMs}ms.`));
+            }, timeoutMs);
+        }
+        execPromise.then((res) => {
+            if (settled)
+                return;
+            settled = true;
+            if (timer)
+                clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
+            resolve(res);
+        }, (err) => {
+            if (settled)
+                return;
+            settled = true;
+            if (timer)
+                clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
+            reject(err);
+        });
+    });
 }
 export async function bridgeOrWebAvailable(module, webCheck) {
     const bridge = getNativeBridge();
@@ -61,20 +116,42 @@ export function permissionDeniedError(module, detail) {
 }
 export function makeNativeModule(name, impl) {
     const isAvailable = () => bridgeOrWebAvailable(name, impl.isAvailable);
-    const checkPermissions = impl.checkPermissions ??
-        (async () => {
-            const available = await isAvailable();
-            return available
-                ? { state: "granted", granted: true, canAskAgain: true }
-                : { state: "unavailable", granted: false, canAskAgain: false };
-        });
-    const requestPermissions = impl.requestPermissions ??
-        (async () => {
-            const available = await isAvailable();
-            return available
-                ? { state: "granted", granted: true, canAskAgain: true }
-                : { state: "unavailable", granted: false, canAskAgain: false };
-        });
+    const checkPermissions = async () => {
+        const bridge = getNativeBridge();
+        if (bridge?.invoke) {
+            const res = await bridge.invoke(name, "checkPermissions");
+            if (typeof res === "string") {
+                const st = (res === "granted" || res === "denied" || res === "prompt" ? res : "unavailable");
+                return { state: st, granted: st === "granted", canAskAgain: st !== "denied" && st !== "unavailable" };
+            }
+            return res;
+        }
+        if (impl.checkPermissions) {
+            return await impl.checkPermissions();
+        }
+        const available = await isAvailable();
+        return available
+            ? { state: "granted", granted: true, canAskAgain: true }
+            : { state: "unavailable", granted: false, canAskAgain: false };
+    };
+    const requestPermissions = async () => {
+        const bridge = getNativeBridge();
+        if (bridge?.invoke) {
+            const res = await bridge.invoke(name, "requestPermissions");
+            if (typeof res === "string") {
+                const st = (res === "granted" || res === "denied" || res === "prompt" ? res : "unavailable");
+                return { state: st, granted: st === "granted", canAskAgain: st !== "denied" && st !== "unavailable" };
+            }
+            return res;
+        }
+        if (impl.requestPermissions) {
+            return await impl.requestPermissions();
+        }
+        const available = await isAvailable();
+        return available
+            ? { state: "granted", granted: true, canAskAgain: true }
+            : { state: "unavailable", granted: false, canAskAgain: false };
+    };
     const base = {
         name,
         isAvailable,

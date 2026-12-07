@@ -193,4 +193,38 @@ class PingNativeInstrumentedTest {
             assertTrue("Error message must be non-empty", !badErr.get().isNullOrBlank())
         }
     }
+
+    @Test
+    fun hardwareCapabilitiesPermissionsAndSafeFailuresAreHonest() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val view = waitForEngine(scenario)
+            val context = view.context
+
+            val bioType = AtomicReference("")
+            val audioErr = AtomicReference<String?>(null)
+            val bgOk = AtomicBoolean(false)
+            val latch = CountDownLatch(3)
+
+            view.post {
+                PingNativeNativeFeatures.dispatch(view, context, "biometrics", "getBiometryType", "") { ok, v, _ ->
+                    if (ok) bioType.set(v)
+                    latch.countDown()
+                }
+                PingNativeNativeFeatures.dispatch(view, context, "audioPlayer", "play", "/data/local/tmp/nonexistent_audio_12345.m4a") { ok, _, err ->
+                    if (!ok) audioErr.set(err)
+                    latch.countDown()
+                }
+                PingNativeNativeFeatures.dispatch(view, context, "backgroundTask", "register", "it_bg_job") { ok, _, _ ->
+                    bgOk.set(ok)
+                    PingNativeNativeFeatures.dispatch(view, context, "backgroundTask", "finish", "it_bg_job") { _, _, _ ->
+                        latch.countDown()
+                    }
+                }
+            }
+            assertTrue("Hardware dispatch checks timed out", latch.await(10, TimeUnit.SECONDS))
+            assertTrue("biometryType must be valid", bioType.get() in listOf("fingerprint", "none"))
+            assertTrue("Missing audio must yield INVALID_ARGUMENT", audioErr.get()?.startsWith("INVALID_ARGUMENT:") == true)
+            assertTrue("backgroundTask register/finish must succeed", bgOk.get())
+        }
+    }
 }

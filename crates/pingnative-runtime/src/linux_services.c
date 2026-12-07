@@ -2,11 +2,14 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/videodev2.h>
 #include <netdb.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -616,4 +619,102 @@ int32_t pn_linux_notify_dbus(const char *app_name, const char *summary, const ch
     if (err_free) err_free(&derr);
     dlclose(lib);
     return rc;
+}
+
+/* ---------------- V4L2 Camera Probe & D-Bus Hardware Services ---------------- */
+
+int32_t pn_linux_camera_probe(char *out_buf, size_t out_len, char **err_out) {
+    if (out_buf && out_len > 0) out_buf[0] = '\0';
+    int saw_perm = 0;
+    char dev[32];
+    for (int idx = 0; idx < 4; idx++) {
+        snprintf(dev, sizeof(dev), "/dev/video%d", idx);
+        int fd = open(dev, O_RDWR | O_NONBLOCK);
+        if (fd < 0) {
+            if (errno == EACCES || errno == EPERM) saw_perm = 1;
+            continue;
+        }
+        struct v4l2_capability cap;
+        memset(&cap, 0, sizeof(cap));
+        if (ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0) {
+            uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
+            if (caps & V4L2_CAP_VIDEO_CAPTURE) {
+                if (out_buf && out_len > 0) {
+                    snprintf(out_buf, out_len, "{\"device\":\"%s\",\"driver\":\"%s\",\"card\":\"%s\"}",
+                             dev, (const char *)cap.driver, (const char *)cap.card);
+                }
+                close(fd);
+                return 0;
+            }
+        }
+        close(fd);
+    }
+    if (saw_perm) {
+        pn_set_err(err_out, "PERMISSION_DENIED: V4L2 camera device access denied (/dev/video*)");
+    } else {
+        pn_set_err(err_out, "UNAVAILABLE: No V4L2 video capture device found at /dev/video*");
+    }
+    return -1;
+}
+
+int32_t pn_linux_dbus_has_service(const char *bus_name, int32_t system_bus) {
+    if (!bus_name || !bus_name[0]) return 0;
+    void *lib = dlopen("libdbus-1.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return 0;
+    FnDbusErrorInit err_init = NULL;
+    FnDbusErrorFree err_free = NULL;
+    FnDbusErrorIsSet err_is_set = NULL;
+    FnDbusBusGet bus_get = NULL;
+    FnDbusMsgNewCall msg_new = NULL;
+    FnDbusMsgUnref msg_unref = NULL;
+    FnDbusConnSendBlock send_block = NULL;
+    FnDbusIterInitAppend iter_init = NULL;
+    FnDbusIterAppendBasic iter_basic = NULL;
+
+    *(void **)&err_init = dlsym(lib, "dbus_error_init");
+    *(void **)&err_free = dlsym(lib, "dbus_error_free");
+    *(void **)&err_is_set = dlsym(lib, "dbus_error_is_set");
+    *(void **)&bus_get = dlsym(lib, "dbus_bus_get");
+    *(void **)&msg_new = dlsym(lib, "dbus_message_new_method_call");
+    *(void **)&msg_unref = dlsym(lib, "dbus_message_unref");
+    *(void **)&send_block = dlsym(lib, "dbus_connection_send_with_reply_and_block");
+    *(void **)&iter_init = dlsym(lib, "dbus_message_iter_init_append");
+    *(void **)&iter_basic = dlsym(lib, "dbus_message_iter_append_basic");
+
+    if (!err_init || !bus_get || !msg_new || !send_block || !iter_init || !iter_basic) {
+        dlclose(lib);
+        return 0;
+    }
+    PnDBusError derr;
+    memset(&derr, 0, sizeof(derr));
+    err_init(&derr);
+    /* DBUS_BUS_SESSION = 0, DBUS_BUS_SYSTEM = 1 */
+    void *conn = bus_get(system_bus ? 1 : 0, &derr);
+    if (!conn || (err_is_set && err_is_set(&derr))) {
+        if (err_free) err_free(&derr);
+        dlclose(lib);
+        return 0;
+    }
+    void *msg = msg_new(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner"
+    );
+    int32_t found = 0;
+    if (msg) {
+        PnDBusMessageIter iter;
+        iter_init(msg, &iter);
+        if (iter_basic(&iter, 's', &bus_name)) {
+            void *reply = send_block(conn, msg, 600, &derr);
+            if (reply) {
+                found = 1;
+                if (msg_unref) msg_unref(reply);
+            }
+        }
+        if (msg_unref) msg_unref(msg);
+    }
+    if (err_free) err_free(&derr);
+    dlclose(lib);
+    return found;
 }

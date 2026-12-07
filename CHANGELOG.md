@@ -2,6 +2,22 @@
 
 All notable changes to **PingNative** are documented in this file.
 
+## [`0.1.0-alpha.4`] — Universal Hardware SDK Parity, FPS Telemetry & Atomic Migration
+
+### Native Hardware SDK & Lock Safety (`packages/android`, `packages/ios`, `crates/pingnative-runtime`, `crates/pingnative-renderer`, `packages/core`)
+- **Android Hardware SDK (`packages/android/template/`)**: Wired official Android SDK modules inside `PingNativeNativeFeatures.kt`, `MainActivity.kt` (`onActivityResult`, `onRequestPermissionsResult`, `onDestroy` cleanup), and `PingNativeSurfaceView.kt` (`onDetachedFromWindow` cleanup) for `camera`, `videoRecorder`, `microphone`, `audioPlayer`, `geolocation`, `bluetooth`, `bluetoothLE`, `biometrics`, `contacts`, `filePicker` (SAF), `notifications`, `backgroundTask`, `accelerometer`, `gyroscope`, `magnetometer`, `orientation`, and `permissions`, plus optional `<uses-feature android:required="false">` declarations (awaiting Android SDK/emulator CI).
+- **Windows Hardware DLLs & UIA (`native.rs`, `win32_preview.rs`, `lib.rs`)**: Added dynamic `LoadLibraryW` bindings (`winmm.dll` audio, `comdlg32.dll`/`shell32.dll` file dialogs, `bthprops.cpl` Bluetooth, `winbio.dll` Windows Hello, `kernel32.dll` `SetThreadExecutionState`), portable `UiaNode` accessibility tree extraction + `WM_GETOBJECT` bridge, and honest capability unit tests (`13/13` renderer, `21/21` runtime on macOS; `windows-latest` CI configured).
+- **Linux Hardware Probes (`linux_services.c`, `native.rs`)**: Added V4L2 camera probe (`VIDIOC_QUERYCAP`) and `libdbus-1.so.3` BlueZ/fprintd probes (ELF execution targets `ubuntu-latest` CI).
+- **Apple Deadlock Fix & Real Audio Playback Verification (`PingNativeNative.swift`, `native.rs`, `main.rs`)**: Fixed a non-reentrant `mediaLock` deadlock in iOS `handleAudioPlayer` / `handleMicrophone` stop where synchronous callbacks fired before lock release, verified real PCM WAV `AVAudioPlayer` playback (`play -> seek -> setVolume -> pause -> stop`) on both macOS and iOS Simulator (`6/6` XCTests in `1.801s`), and added default TCC privacy keys to generated macOS/iOS `Info.plist` files.
+- **Universal `@pingnative/core` Contract (`packages/core`)**: Added `AbortSignal` `CANCELLED` cancellation, `TIMEOUT` rejection, and bridge-forwarded `permissions.{check,request}` (`7/7` tests).
+
+### Performance Telemetry & Migration Security (`crates/pingnative-renderer`, `crates/pingnative-cli`, `.github/workflows/ci.yml`)
+- **Presented FPS & Expanded Benchmarks**: Added `PINGNATIVE_PERF_FPS=1` in `macos_host.m` (`55.04 FPS` presented over 20 frames, `0.96 ms` `avg_draw_ms`), plus `5,000`-row flat list (`174.19 ms` — highlighting list virtualization), text-input/scroll, `120`-image/SVG tree, and `1,000`-cycle RSS growth (`-864 KiB`) in `pingnative bench`.
+- **Atomic & Conflict-Guarded Migration (`scanner.rs`, `cli`)**: Added atomic temp+rename writes, SHA-256 original/migrated/created checksum tracking in `.pingnative/migration-report.json`, and `--revert` conflict rejection requiring `--force` (`20/20` CLI tests).
+- **CI Artifact & Matrix Expansion**: Expanded `pingnative docs-matrix` to 27 modules and added Linux benchmarks, macOS FPS/XCResult, Windows smoke run, and Android test compilation artifacts in `.github/workflows/ci.yml`.
+
+---
+
 ## [`0.1.0-alpha.3`] — Universal Native Hardware SDK & Cross-Platform Release Stabilization
 
 ### Native Hardware SDK (`crates/pingnative-runtime`, `packages/ios/template`, `packages/core`)

@@ -1,6 +1,7 @@
 package dev.pingnative
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -85,5 +86,25 @@ class MainActivity : Activity() {
             bottomColor,
             PingNativeAppConfig.SAFE_AREA_ICON_STYLE,
         )
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        PingNativeNativeFeatures.onActivityResult(this, requestCode, resultCode, data)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        PingNativeNativeFeatures.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        PingNativeNativeFeatures.cleanup()
     }
 }

@@ -18,29 +18,34 @@
   - **Log Redaction**: `redact_sensitive_for_log` scrubs Bearer tokens, `Authorization`, JSON `token`/`secret`/`password`/`apiKey` fields, and session prefixes (`pn_tok_*`) from error strings.
 
 ## Generated Capability Matrix (`pingnative docs-matrix`)
-> Synced against `pingnative_runtime::{get_module_capabilities, is_method_implemented}` in `crates/pingnative-runtime/src/native.rs`.
+> Synced against `pingnative_runtime::{get_module_capabilities, is_method_implemented}` in `crates/pingnative-runtime/src/native.rs` (`pingnative docs-matrix`, `0.1.0-alpha.4`).
 
 | Module (`native.<mod>`) | Web (`support`) | Android (`impl`) | iOS (`impl`) | Windows (`impl`) | macOS (`impl`) | Linux (`impl`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`native.device`** (`getInfo`) | limited | Implemented | Implemented | Implemented | Implemented (`NSProcessInfo`/`sysctl`) | Implemented (`/etc/os-release` + DMI) |
-| **`native.battery`** (`getInfo`) | limited | Implemented | Implemented | Implemented (`GetSystemPowerStatus`) | Implemented (`IOKit`) | Implemented (`/sys/class/power_supply`) |
-| **`native.network`** (`getStatus`) | limited | Implemented | Implemented | Pending | Implemented (`NWPathMonitor`) | Implemented (`/sys/class/net`) |
-| **`native.fetch`** (`request`, `get`, `post`, `json`, `text`) | limited | Implemented (`HttpURLConnection`) | Implemented (`URLSession`) | Implemented (`WinHTTP` TLS) | Implemented (`NSURLSession` TLS) | Implemented (`libssl.so` strict CA/SAN TLS) |
-| **`native.filesystem`** (`readFile`, `writeFile`, `deleteFile`, `exists`, `listDir`) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
-| **`native.secureStorage`** (`get`, `set`, `has`, `remove`, `clear`) | unavailable | Implemented (Keystore AES-GCM) | Implemented (Keychain) | Implemented (DPAPI) | Implemented (Keychain SHA-256 scope) | Implemented (Secret Service `libsecret-1`) |
-| **`native.clipboard`** (`read`, `write`) | limited | Implemented | Implemented | Implemented (`CF_UNICODETEXT`) | Implemented (`NSPasteboard`) | Implemented (`wl-copy`/`wl-paste`/`xclip`/`xsel`) |
-| **`native.dialog`** (`alert`) | limited | Implemented | Implemented | Implemented (`MessageBoxW`) | Implemented (`NSAlert`) | Implemented (`zenity`/`kdialog`) |
-| **`native.notifications`** (`schedule`, `register`, `cancel`) | limited | Pending | Implemented (`UNUserNotificationCenter`) | Pending | Implemented (`UNUserNotificationCenter`) | Implemented (`org.freedesktop.Notifications` D-Bus) |
-| **`native.filePicker`** (`pickFile`, `pickSaveFile`, `pickMultiple`, `pickDirectory`, `pick`) | limited | Pending | Implemented (`UIDocumentPickerViewController`) | Pending | Implemented (`NSOpenPanel`/`NSSavePanel`) | Implemented (`zenity`/`kdialog` single/save) |
-| **`native.haptics`** (`impact`, `notification`, `selectionChanged`) | limited | Implemented | Implemented | Unavailable | Unavailable | Unavailable |
-| **`native.geolocation`** (`getCurrentPosition`) | limited | Pending (`maps` `geo:` intent & perms only) | Implemented (`CLLocationManager`) | Pending | Implemented (`CLLocationManager`) | Pending |
-| **`native.biometrics`** (`authenticate`, `getBiometryType`) | limited | Pending | Implemented (`LAContext` Face ID / Touch ID) | Pending | Implemented (`LAContext` Touch ID) | Pending |
-| **`native.camera`** (`capture`, `hasFlash`) | limited | Pending (launch intent only) | Implemented (`AVCaptureDevice`/`UIImagePickerController`) | Pending | Implemented (`AVCaptureSession` + `AVCapturePhotoOutput`) | Pending |
-| **`native.microphone`** (`record`, `stop`) | limited | Pending | Implemented (`AVAudioRecorder` + `AVAudioSession`) | Pending | Implemented (`AVAudioRecorder` AAC) | Pending |
-| **`native.audioPlayer`** (`play`, `pause`, `stop`, `seek`, `setVolume`) | limited | Pending | Implemented (`AVAudioPlayer`) | Pending | Implemented (`AVAudioPlayer`) | Pending |
-| **`native.bluetoothLE`** (`isEnabled`, `scan`) | limited | Pending | Implemented (`CBCentralManager`) | Pending | Implemented (`CBCentralManager`) | Pending |
-| **`native.bluetooth`** (`isEnabled`, `scan`) | limited | Pending | Pending (`connect`/RFCOMM unsupported) | Pending | Implemented (BLE `scan`; RFCOMM `connect` unsupported) | Pending |
-| **`native.contacts`** (`getAll`) | limited | Pending | Implemented (`CNContactStore`) | Pending | Implemented (`CNContactStore`) | Pending |
-| **`native.share`** (`share`, `canShare`) | limited | Implemented | Implemented (`UIActivityViewController`) | Pending | Implemented (`NSSharingServicePicker`) | Pending |
-| **`native.backgroundTask`** (`register`, `finish`) | unavailable | Pending | Implemented (`beginBackgroundTask`) | Pending | Implemented (`NSProcessInfo` activity) | Pending |
-| **`native.permissions`** (`check`, `request`) | limited | Implemented | Implemented (live Apple TCC status) | Implemented | Implemented (live Apple TCC status) | Implemented |
+| **`native.device`** (Device Hardware Info) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.battery`** (Battery Level & Charging) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.network`** (Network Reachability) | limited | Implemented | Implemented | Pending | Implemented | Implemented |
+| **`native.fetch`** (HTTP / TLS Networking) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.filesystem`** (Sandboxed Filesystem (`readFile`, `writeFile`, `deleteFile`, `exists`, `listDir`)) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.secureStorage`** (Encrypted Key-Value Vault) | unavailable | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.clipboard`** (System Clipboard) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.dialog`** (Native Modal Dialogs) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.notifications`** (Local Desktop / Push Notifications) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.filePicker`** (Native File Open / Save Picker) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.haptics`** (Haptic Feedback) | limited | Implemented | Implemented | Unavailable | Unavailable | Unavailable |
+| **`native.geolocation`** (GPS / Location Coordinates) | limited | Implemented | Implemented | Pending | Implemented | Pending |
+| **`native.biometrics`** (Biometric Auth (Fingerprint / Face)) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.camera`** (Camera Capture) | limited | Implemented | Implemented | Pending | Implemented | Implemented |
+| **`native.videoRecorder`** (Video Capture Recorder) | limited | Implemented | Pending | Pending | Pending | Pending |
+| **`native.microphone`** (Audio / Microphone Recording) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.audioPlayer`** (Audio Playback (`play`, `pause`, `stop`, `seek`, `setVolume`)) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.bluetooth`** (Classic Bluetooth / Radio) | limited | Implemented | Pending | Implemented | Implemented | Implemented |
+| **`native.bluetoothLE`** (Bluetooth Low Energy (`isEnabled`, `scan`)) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.contacts`** (OS Contacts Reader) | limited | Implemented | Implemented | Pending | Implemented | Pending |
+| **`native.share`** (Native Share Sheet / Intent) | limited | Implemented | Implemented | Pending | Implemented | Implemented |
+| **`native.backgroundTask`** (Background Task Lifecycle) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.permissions`** (OS Runtime Permission Queries) | limited | Implemented | Implemented | Implemented | Implemented | Implemented |
+| **`native.accelerometer`** (Accelerometer Hardware Sensor) | limited | Implemented | Pending | Pending | Pending | Pending |
+| **`native.gyroscope`** (Gyroscope Hardware Sensor) | limited | Implemented | Pending | Pending | Pending | Pending |
+| **`native.magnetometer`** (Magnetometer Hardware Sensor) | limited | Implemented | Pending | Pending | Pending | Pending |
+| **`native.orientation`** (Device Orientation Sensor) | limited | Implemented | Pending | Pending | Pending | Pending |

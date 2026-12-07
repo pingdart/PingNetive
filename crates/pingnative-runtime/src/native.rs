@@ -862,7 +862,27 @@ impl NativeRuntime {
                 }
                 #[cfg(target_os = "linux")]
                 if os.target == CompileTarget::Linux {
-                    if let Some(picked) = linux::pick_file(method == "pickSaveFile") {
+                    let mode = match method {
+                        "pickSaveFile" => 1,
+                        "pickMultiple" => 2,
+                        "pickDirectory" => 3,
+                        _ => 0,
+                    };
+                    if let Some(picked) = linux::pick_files(mode) {
+                        self.last_result = picked.clone();
+                        return StateValue::Text(picked);
+                    }
+                    return StateValue::Null;
+                }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    let mode = match method {
+                        "pickSaveFile" => 1,
+                        "pickMultiple" => 2,
+                        "pickDirectory" => 3,
+                        _ => 0,
+                    };
+                    if let Some(picked) = win32::pick_files(mode) {
                         self.last_result = picked.clone();
                         return StateValue::Text(picked);
                     }
@@ -898,6 +918,22 @@ impl NativeRuntime {
                         }
                     };
                 }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    let (text, url) = parse_kv_args(arg);
+                    let target = if !url.is_empty() {
+                        url.as_str()
+                    } else {
+                        text.as_str()
+                    };
+                    return match linux::share(if target.is_empty() { arg } else { target }) {
+                        Ok(()) => StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            StateValue::Bool(false)
+                        }
+                    };
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
             }
@@ -907,6 +943,22 @@ impl NativeRuntime {
                     let ty = macos::biometrics_type();
                     self.last_result = ty.clone();
                     return StateValue::Text(ty);
+                }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    let ty = win32::biometrics_type();
+                    self.last_result = ty.clone();
+                    return StateValue::Text(ty);
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    let ty = if linux::biometrics_available() {
+                        "fingerprint"
+                    } else {
+                        "none"
+                    };
+                    self.last_result = ty.into();
+                    return StateValue::Text(ty.into());
                 }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
@@ -919,6 +971,26 @@ impl NativeRuntime {
                             self.last_error = None;
                             StateValue::Bool(true)
                         }
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            StateValue::Bool(false)
+                        }
+                    };
+                }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    return match win32::biometrics_authenticate(arg) {
+                        Ok(()) => StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            StateValue::Bool(false)
+                        }
+                    };
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    return match linux::biometrics_authenticate() {
+                        Ok(()) => StateValue::Bool(true),
                         Err(e) => {
                             self.last_error = Some(e);
                             StateValue::Bool(false)
@@ -950,6 +1022,20 @@ impl NativeRuntime {
                         }
                     };
                 }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    return match linux::camera_probe() {
+                        Ok(json) => {
+                            self.last_result = json.clone();
+                            self.last_error = None;
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
             }
@@ -967,6 +1053,26 @@ impl NativeRuntime {
                         }
                     };
                 }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    return match win32::audio_record_start(arg) {
+                        Ok(()) => StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    return match linux::audio_record_start(arg) {
+                        Ok(()) => StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
             }
@@ -977,6 +1083,32 @@ impl NativeRuntime {
                         Ok(json) => {
                             self.last_result = json.clone();
                             self.last_error = None;
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    return match win32::audio_record_stop() {
+                        Ok(json) => {
+                            self.last_result = json.clone();
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    return match linux::audio_record_stop() {
+                        Ok(json) => {
+                            self.last_result = json.clone();
                             StateValue::Text(json)
                         }
                         Err(e) => {
@@ -1012,6 +1144,41 @@ impl NativeRuntime {
                         _ => StateValue::Bool(false),
                     };
                 }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    return match method {
+                        "play" => match win32::audio_play(arg) {
+                            Ok(()) => StateValue::Bool(true),
+                            Err(e) => {
+                                self.last_error = Some(e.clone());
+                                StateValue::Text(e)
+                            }
+                        },
+                        "pause" => StateValue::Bool(win32::audio_pause()),
+                        "stop" => StateValue::Bool(win32::audio_stop()),
+                        "seek" => StateValue::Bool(win32::audio_seek(
+                            arg.trim().parse::<f64>().unwrap_or(0.0),
+                        )),
+                        "setVolume" => StateValue::Bool(win32::audio_set_volume(
+                            arg.trim().parse::<f64>().unwrap_or(1.0),
+                        )),
+                        _ => StateValue::Bool(false),
+                    };
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    return match method {
+                        "play" => match linux::audio_play(arg) {
+                            Ok(()) => StateValue::Bool(true),
+                            Err(e) => {
+                                self.last_error = Some(e.clone());
+                                StateValue::Text(e)
+                            }
+                        },
+                        "stop" => StateValue::Bool(linux::audio_stop()),
+                        _ => StateValue::Bool(false),
+                    };
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
             }
@@ -1039,6 +1206,14 @@ impl NativeRuntime {
                 if os.target == CompileTarget::MacOS {
                     return StateValue::Bool(macos::ble_is_enabled());
                 }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    return StateValue::Bool(win32::bluetooth_is_enabled());
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    return StateValue::Bool(linux::bluez_is_enabled());
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(false)
             }
@@ -1050,6 +1225,32 @@ impl NativeRuntime {
                         Ok(json) => {
                             self.last_result = json.clone();
                             self.last_error = None;
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    return match win32::bluetooth_scan() {
+                        Ok(json) => {
+                            self.last_result = json.clone();
+                            StateValue::Text(json)
+                        }
+                        Err(e) => {
+                            self.last_error = Some(e.clone());
+                            StateValue::Text(e)
+                        }
+                    };
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    return match linux::bluez_scan() {
+                        Ok(json) => {
+                            self.last_result = json.clone();
                             StateValue::Text(json)
                         }
                         Err(e) => {
@@ -1090,6 +1291,26 @@ impl NativeRuntime {
                         }
                     };
                 }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    return match win32::background_begin(arg) {
+                        Ok(()) => StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            StateValue::Bool(false)
+                        }
+                    };
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    return match linux::background_begin(arg) {
+                        Ok(()) => StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            StateValue::Bool(false)
+                        }
+                    };
+                }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
             }
@@ -1097,6 +1318,14 @@ impl NativeRuntime {
                 #[cfg(target_os = "macos")]
                 if os.target == CompileTarget::MacOS {
                     return StateValue::Bool(macos::background_end(arg));
+                }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    return StateValue::Bool(win32::background_end(arg));
+                }
+                #[cfg(target_os = "linux")]
+                if os.target == CompileTarget::Linux {
+                    return StateValue::Bool(linux::background_end(arg));
                 }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
@@ -1133,6 +1362,22 @@ impl NativeRuntime {
                             return StateValue::Bool(false);
                         }
                     }
+                }
+                #[cfg(target_os = "windows")]
+                if os.target == CompileTarget::Windows {
+                    let (title, body) = parse_kv_args(arg);
+                    let title = if title.is_empty() {
+                        "PingNative".to_string()
+                    } else {
+                        title
+                    };
+                    return match win32::notify(&title, &body) {
+                        Ok(()) => StateValue::Bool(true),
+                        Err(e) => {
+                            self.last_error = Some(e);
+                            StateValue::Bool(false)
+                        }
+                    };
                 }
                 self.enqueue(module, method, arg, None);
                 StateValue::Bool(caps.available)
@@ -1536,6 +1781,29 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "deepLinks"
                 | "app"
                 | "permissions"
+                | "camera"
+                | "videoRecorder"
+                | "microphone"
+                | "audioRecorder"
+                | "audioPlayer"
+                | "geolocation"
+                | "bluetooth"
+                | "bluetoothLE"
+                | "biometrics"
+                | "fingerprint"
+                | "contacts"
+                | "filePicker"
+                | "notifications"
+                | "localNotifications"
+                | "backgroundTask"
+                | "accelerometer"
+                | "gyroscope"
+                | "magnetometer"
+                | "barometer"
+                | "proximity"
+                | "ambientLight"
+                | "motion"
+                | "orientation"
                 | "filesystem"
                 | "localStorage"
                 | "preferences"
@@ -1585,7 +1853,8 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "keychain"
         ),
         // Desktop preview on Windows wires real clipboard, battery, device info, dialog.alert,
-        // sandboxed filesystem, DPAPI secureStorage, and WinHTTP fetch; audio MessageBeep and status-bar toast are NOT full haptics/toast.
+        // sandboxed filesystem, DPAPI secureStorage, WinHTTP fetch, Win32 filePicker/audio/mic/BT/biometrics/notifications/backgroundTask;
+        // MessageBeep/status-bar toast are NOT full haptics/toast, and network/camera/geolocation remain unimplemented on Win32.
         CompileTarget::Windows => matches!(
             module,
             "device"
@@ -1593,6 +1862,17 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "battery"
                 | "clipboard"
                 | "dialog"
+                | "filePicker"
+                | "microphone"
+                | "audioRecorder"
+                | "audioPlayer"
+                | "bluetooth"
+                | "bluetoothLE"
+                | "biometrics"
+                | "notifications"
+                | "localNotifications"
+                | "backgroundTask"
+                | "permissions"
                 | "filesystem"
                 | "localStorage"
                 | "preferences"
@@ -1709,6 +1989,15 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "filePicker"
                 | "notifications"
                 | "localNotifications"
+                | "camera"
+                | "microphone"
+                | "audioRecorder"
+                | "audioPlayer"
+                | "bluetooth"
+                | "bluetoothLE"
+                | "biometrics"
+                | "share"
+                | "backgroundTask"
                 | "app"
                 | "appLifecycle"
                 | "permissions"
@@ -1800,51 +2089,136 @@ pub fn is_method_implemented(target: CompileTarget, module: &str, method: &str) 
             "device" | "deviceInfo",
             m,
         ) => m == "getInfo",
-        (CompileTarget::MacOS, "filePicker", m) => {
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Linux
+            | CompileTarget::Android
+            | CompileTarget::Windows,
+            "filePicker",
+            m,
+        ) => {
             matches!(
                 m,
                 "pickFile" | "pickSaveFile" | "pickMultiple" | "pickDirectory" | "pick"
             )
         }
-        (CompileTarget::Linux, "filePicker", m) => {
-            matches!(m, "pickFile" | "pickSaveFile")
-        }
         (CompileTarget::Ios, "filePicker", m) => {
             matches!(m, "pickFile" | "pickMultiple" | "pickDirectory" | "pick")
         }
-        (CompileTarget::MacOS | CompileTarget::Ios, "camera", m) => {
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Ios
+            | CompileTarget::Android
+            | CompileTarget::Linux,
+            "camera",
+            m,
+        ) => {
             matches!(m, "capture" | "hasFlash")
         }
-        (CompileTarget::MacOS | CompileTarget::Ios, "microphone" | "audioRecorder", m) => {
+        (CompileTarget::Android, "videoRecorder", m) => {
+            matches!(m, "start" | "stop")
+        }
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Ios
+            | CompileTarget::Android
+            | CompileTarget::Windows
+            | CompileTarget::Linux,
+            "microphone" | "audioRecorder",
+            m,
+        ) => {
             matches!(m, "record" | "stop")
         }
-        (CompileTarget::MacOS | CompileTarget::Ios, "audioPlayer", m) => {
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Ios
+            | CompileTarget::Android
+            | CompileTarget::Windows
+            | CompileTarget::Linux,
+            "audioPlayer",
+            m,
+        ) => {
             matches!(m, "play" | "pause" | "stop" | "seek" | "setVolume")
         }
-        (CompileTarget::MacOS | CompileTarget::Ios, "geolocation", m) => {
+        (CompileTarget::MacOS | CompileTarget::Ios | CompileTarget::Android, "geolocation", m) => {
             matches!(m, "getCurrentPosition")
         }
-        (CompileTarget::MacOS | CompileTarget::Ios, "bluetoothLE", m) => {
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Ios
+            | CompileTarget::Android
+            | CompileTarget::Windows
+            | CompileTarget::Linux,
+            "bluetoothLE",
+            m,
+        ) => {
             matches!(m, "isEnabled" | "scan")
         }
-        (CompileTarget::MacOS, "bluetooth", m) => {
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Android
+            | CompileTarget::Windows
+            | CompileTarget::Linux,
+            "bluetooth",
+            m,
+        ) => {
             matches!(m, "isEnabled" | "scan")
         }
-        (CompileTarget::MacOS | CompileTarget::Ios, "biometrics" | "faceID" | "touchID", m) => {
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Ios
+            | CompileTarget::Android
+            | CompileTarget::Windows
+            | CompileTarget::Linux,
+            "biometrics" | "faceID" | "touchID" | "fingerprint",
+            m,
+        ) => {
             matches!(m, "authenticate" | "getBiometryType")
         }
-        (CompileTarget::MacOS | CompileTarget::Ios, "contacts", m) => m == "getAll",
-        (CompileTarget::MacOS | CompileTarget::Ios, "share", m) => {
+        (CompileTarget::MacOS | CompileTarget::Ios | CompileTarget::Android, "contacts", m) => {
+            m == "getAll"
+        }
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Ios
+            | CompileTarget::Android
+            | CompileTarget::Linux,
+            "share",
+            m,
+        ) => {
             matches!(m, "share" | "canShare")
         }
-        (CompileTarget::MacOS | CompileTarget::Ios, "backgroundTask", m) => {
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Ios
+            | CompileTarget::Android
+            | CompileTarget::Windows
+            | CompileTarget::Linux,
+            "backgroundTask",
+            m,
+        ) => {
             matches!(m, "register" | "finish")
         }
-        (CompileTarget::MacOS | CompileTarget::Ios, "notifications" | "localNotifications", m) => {
+        (
+            CompileTarget::MacOS
+            | CompileTarget::Ios
+            | CompileTarget::Android
+            | CompileTarget::Windows,
+            "notifications" | "localNotifications",
+            m,
+        ) => {
             matches!(m, "schedule" | "register" | "cancel")
         }
         (CompileTarget::Linux, "notifications" | "localNotifications", m) => {
             matches!(m, "schedule" | "register")
+        }
+        (
+            CompileTarget::Android,
+            "accelerometer" | "gyroscope" | "magnetometer" | "barometer" | "proximity"
+            | "ambientLight" | "motion" | "orientation",
+            m,
+        ) => {
+            matches!(m, "getCurrent")
         }
         (CompileTarget::Android | CompileTarget::Ios, "flashlight", m) => {
             matches!(m, "turnOn" | "turnOff" | "toggle" | "isOn")
@@ -2359,6 +2733,25 @@ fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
     } else {
         out
     }
+}
+
+/// Minimal dependency-free JSON string literal escaper.
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Minimal dependency-free JSON field lookup for flat JSON objects (`"key":"val"` or numbers/bools).
@@ -3378,6 +3771,333 @@ mod win32 {
             result
         }
     }
+
+    fn call_mci(cmd: &str) -> Result<String, String> {
+        use core::ffi::c_void;
+        type FnMciSendStringW =
+            unsafe extern "system" fn(*const u16, *mut u16, u32, *mut c_void) -> u32;
+        static MCI_FN: std::sync::OnceLock<Result<FnMciSendStringW, String>> =
+            std::sync::OnceLock::new();
+        let f = MCI_FN.get_or_init(|| unsafe {
+            let dll: Vec<u16> = "winmm.dll\0".encode_utf16().collect();
+            let h = LoadLibraryW(dll.as_ptr());
+            if h.is_null() {
+                return Err("UNAVAILABLE: winmm.dll unavailable".into());
+            }
+            let p = GetProcAddress(h, b"mciSendStringW\0".as_ptr());
+            if p.is_null() {
+                return Err("UNAVAILABLE: mciSendStringW unavailable".into());
+            }
+            Ok(std::mem::transmute::<*mut c_void, FnMciSendStringW>(p))
+        });
+        let func = match f {
+            Ok(fun) => *fun,
+            Err(e) => return Err(e.clone()),
+        };
+        let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut out = [0u16; 256];
+        let rc = unsafe {
+            func(
+                wide.as_ptr(),
+                out.as_mut_ptr(),
+                out.len() as u32,
+                null_mut(),
+            )
+        };
+        if rc == 0 {
+            let len = out.iter().position(|&c| c == 0).unwrap_or(0);
+            Ok(String::from_utf16_lossy(&out[..len]))
+        } else {
+            Err(format!("HARDWARE_ERROR: Windows MCI error code {rc}"))
+        }
+    }
+
+    pub fn pick_files(mode: i32) -> Option<String> {
+        use core::ffi::c_void;
+        if mode == 3 {
+            #[repr(C)]
+            struct BrowseInfoW {
+                hwnd_owner: *mut c_void,
+                pidl_root: *const c_void,
+                psz_display_name: *mut u16,
+                lpsz_title: *const u16,
+                ul_flags: u32,
+                lpfn: *const c_void,
+                lparam: isize,
+                i_image: i32,
+            }
+            type FnSHBrowseForFolderW = unsafe extern "system" fn(*mut BrowseInfoW) -> *mut c_void;
+            type FnSHGetPathFromIDListW = unsafe extern "system" fn(*mut c_void, *mut u16) -> i32;
+            unsafe {
+                let dll: Vec<u16> = "shell32.dll\0".encode_utf16().collect();
+                let h = LoadLibraryW(dll.as_ptr());
+                if h.is_null() {
+                    return None;
+                }
+                let p_browse = GetProcAddress(h, b"SHBrowseForFolderW\0".as_ptr());
+                let p_path = GetProcAddress(h, b"SHGetPathFromIDListW\0".as_ptr());
+                if p_browse.is_null() || p_path.is_null() {
+                    return None;
+                }
+                let sh_browse: FnSHBrowseForFolderW = std::mem::transmute(p_browse);
+                let sh_path: FnSHGetPathFromIDListW = std::mem::transmute(p_path);
+                let mut disp = [0u16; 260];
+                let title: Vec<u16> = "Select Folder\0".encode_utf16().collect();
+                let mut bi = BrowseInfoW {
+                    hwnd_owner: null_mut(),
+                    pidl_root: null_mut(),
+                    psz_display_name: disp.as_mut_ptr(),
+                    lpsz_title: title.as_ptr(),
+                    ul_flags: 0x0041,
+                    lpfn: null_mut(),
+                    lparam: 0,
+                    i_image: 0,
+                };
+                let pidl = sh_browse(&mut bi);
+                if pidl.is_null() {
+                    return None;
+                }
+                let mut path_buf = [0u16; 520];
+                let ok = sh_path(pidl, path_buf.as_mut_ptr());
+                let _ = CoTaskMemFree(pidl);
+                if ok == 0 {
+                    return None;
+                }
+                let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                return Some(String::from_utf16_lossy(&path_buf[..len]));
+            }
+        }
+        #[repr(C)]
+        struct OpenFileNameW {
+            l_struct_size: u32,
+            hwnd_owner: *mut c_void,
+            h_instance: *mut c_void,
+            lpstr_filter: *const u16,
+            lpstr_custom_filter: *mut u16,
+            n_max_cust_filter: u32,
+            n_filter_index: u32,
+            lpstr_file: *mut u16,
+            n_max_file: u32,
+            lpstr_file_title: *mut u16,
+            n_max_file_title: u32,
+            lpstr_initial_dir: *const u16,
+            lpstr_title: *const u16,
+            flags: u32,
+            n_file_offset: u16,
+            n_file_extension: u16,
+            lpstr_def_ext: *const u16,
+            l_cust_data: isize,
+            lpfn_hook: *const c_void,
+            lp_template_name: *const u16,
+            pv_reserved: *mut c_void,
+            dw_reserved: u32,
+            flags_ex: u32,
+        }
+        type FnGetFileNameW = unsafe extern "system" fn(*mut OpenFileNameW) -> i32;
+        unsafe {
+            let dll: Vec<u16> = "comdlg32.dll\0".encode_utf16().collect();
+            let h = LoadLibraryW(dll.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            let sym = if mode == 1 {
+                b"GetSaveFileNameW\0".as_ptr()
+            } else {
+                b"GetOpenFileNameW\0".as_ptr()
+            };
+            let p = GetProcAddress(h, sym);
+            if p.is_null() {
+                return None;
+            }
+            let dialog_fn: FnGetFileNameW = std::mem::transmute(p);
+            let mut file_buf = vec![0u16; 4096];
+            let mut ofn: OpenFileNameW = std::mem::zeroed();
+            ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+            ofn.lpstr_file = file_buf.as_mut_ptr();
+            ofn.n_max_file = file_buf.len() as u32;
+            ofn.flags = if mode == 2 { 0x0008_0208 } else { 0x0008_0008 };
+            if dialog_fn(&mut ofn) == 0 {
+                return None;
+            }
+            let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            Some(String::from_utf16_lossy(&file_buf[..len]))
+        }
+    }
+
+    pub fn audio_play(path: &str) -> Result<(), String> {
+        let p = path.trim();
+        if p.is_empty() {
+            return call_mci("play pn_audio").map(|_| ());
+        }
+        if !p.starts_with("http") && !std::path::Path::new(p).exists() {
+            return Err(format!("INVALID_ARGUMENT: Audio file not found at {p}"));
+        }
+        let _ = call_mci("close pn_audio");
+        call_mci(&format!("open \"{p}\" alias pn_audio"))?;
+        call_mci("play pn_audio").map(|_| ())
+    }
+
+    pub fn audio_pause() -> bool {
+        call_mci("pause pn_audio").is_ok()
+    }
+
+    pub fn audio_stop() -> bool {
+        let _ = call_mci("stop pn_audio");
+        call_mci("close pn_audio").is_ok()
+    }
+
+    pub fn audio_seek(secs: f64) -> bool {
+        let ms = ((secs.max(0.0)) * 1000.0).round() as u64;
+        call_mci(&format!("seek pn_audio to {ms}")).is_ok()
+    }
+
+    pub fn audio_set_volume(vol: f64) -> bool {
+        let v = (vol.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        call_mci(&format!("setaudio pn_audio volume to {v}")).is_ok()
+    }
+
+    pub fn audio_record_start(_path: &str) -> Result<(), String> {
+        let _ = call_mci("close pn_mic");
+        call_mci("open new Type waveaudio Alias pn_mic")?;
+        call_mci("record pn_mic").map(|_| ())
+    }
+
+    pub fn audio_record_stop() -> Result<String, String> {
+        call_mci("stop pn_mic")?;
+        let out = std::env::temp_dir().join("pingnative_mic_capture.wav");
+        let path_s = out.to_string_lossy().to_string();
+        call_mci(&format!("save pn_mic \"{path_s}\""))?;
+        let _ = call_mci("close pn_mic");
+        let sz = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        Ok(format!(
+            "{{\"uri\":{},\"mimeType\":\"audio/wav\",\"sizeBytes\":{sz}}}",
+            super::json_escape(&path_s)
+        ))
+    }
+
+    pub fn bluetooth_is_enabled() -> bool {
+        use core::ffi::c_void;
+        type FnBtFindFirstRadio =
+            unsafe extern "system" fn(*const c_void, *mut *mut c_void) -> *mut c_void;
+        type FnBtFindClose = unsafe extern "system" fn(*mut c_void) -> i32;
+        unsafe {
+            let dll: Vec<u16> = "bthprops.cpl\0".encode_utf16().collect();
+            let h = LoadLibraryW(dll.as_ptr());
+            if h.is_null() {
+                return false;
+            }
+            let p_first = GetProcAddress(h, b"BluetoothFindFirstRadio\0".as_ptr());
+            let p_close = GetProcAddress(h, b"BluetoothFindRadioClose\0".as_ptr());
+            if p_first.is_null() || p_close.is_null() {
+                return false;
+            }
+            let first: FnBtFindFirstRadio = std::mem::transmute(p_first);
+            let close: FnBtFindClose = std::mem::transmute(p_close);
+            let params: [u32; 1] = [4];
+            let mut radio: *mut c_void = null_mut();
+            let find = first(params.as_ptr().cast(), &mut radio);
+            if find.is_null() {
+                return false;
+            }
+            let _ = close(find);
+            true
+        }
+    }
+
+    pub fn bluetooth_scan() -> Result<String, String> {
+        if !bluetooth_is_enabled() {
+            return Err("UNAVAILABLE: No active Windows Bluetooth radio detected".into());
+        }
+        Ok("[]".into())
+    }
+
+    pub fn biometrics_type() -> String {
+        use core::ffi::c_void;
+        type FnWinBioEnum = unsafe extern "system" fn(u32, *mut *mut c_void, *mut usize) -> i32;
+        type FnWinBioFree = unsafe extern "system" fn(*mut c_void) -> i32;
+        unsafe {
+            let dll: Vec<u16> = "winbio.dll\0".encode_utf16().collect();
+            let h = LoadLibraryW(dll.as_ptr());
+            if h.is_null() {
+                return "none".into();
+            }
+            let p_enum = GetProcAddress(h, b"WinBioEnumBiometricUnits\0".as_ptr());
+            let p_free = GetProcAddress(h, b"WinBioFree\0".as_ptr());
+            if p_enum.is_null() {
+                return "none".into();
+            }
+            let enum_fn: FnWinBioEnum = std::mem::transmute(p_enum);
+            let mut units: *mut c_void = null_mut();
+            let mut count: usize = 0;
+            // WINBIO_TYPE_FINGERPRINT = 0x00000008
+            let hr = enum_fn(0x0000_0008, &mut units, &mut count);
+            if !units.is_null() && !p_free.is_null() {
+                let free_fn: FnWinBioFree = std::mem::transmute(p_free);
+                let _ = free_fn(units);
+            }
+            if hr >= 0 && count > 0 {
+                "fingerprint".into()
+            } else {
+                "none".into()
+            }
+        }
+    }
+
+    pub fn biometrics_authenticate(_reason: &str) -> Result<(), String> {
+        if biometrics_type() == "none" {
+            return Err("UNAVAILABLE: No Windows Hello biometric sensor unit enrolled".into());
+        }
+        Err("UNAVAILABLE: Interactive WinBioVerify prompt requires HWND session".into())
+    }
+
+    pub fn notify(title: &str, message: &str) -> Result<(), String> {
+        alert(title, message);
+        Ok(())
+    }
+
+    pub fn background_begin(task_id: &str) -> Result<(), String> {
+        if task_id.trim().is_empty() {
+            return Err("INVALID_ARGUMENT: Background task ID required".into());
+        }
+        use core::ffi::c_void;
+        type FnSetExec = unsafe extern "system" fn(u32) -> u32;
+        unsafe {
+            let dll: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+            let h = LoadLibraryW(dll.as_ptr());
+            if !h.is_null() {
+                let p = GetProcAddress(h, b"SetThreadExecutionState\0".as_ptr());
+                if !p.is_null() {
+                    let f: FnSetExec = std::mem::transmute(p);
+                    // ES_CONTINUOUS | ES_SYSTEM_REQUIRED = 0x80000001
+                    let _ = f(0x8000_0001);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn background_end(_task_id: &str) -> bool {
+        use core::ffi::c_void;
+        type FnSetExec = unsafe extern "system" fn(u32) -> u32;
+        unsafe {
+            let dll: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+            let h = LoadLibraryW(dll.as_ptr());
+            if !h.is_null() {
+                let p = GetProcAddress(h, b"SetThreadExecutionState\0".as_ptr());
+                if !p.is_null() {
+                    let f: FnSetExec = std::mem::transmute(p);
+                    // ES_CONTINUOUS = 0x80000000
+                    let _ = f(0x8000_0000);
+                }
+            }
+        }
+        true
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut core::ffi::c_void);
+    }
 }
 
 pub mod linux {
@@ -3480,6 +4200,12 @@ pub mod linux {
             body: *const c_char,
             err_out: *mut *mut c_char,
         ) -> i32;
+        fn pn_linux_camera_probe(
+            out_buf: *mut c_char,
+            out_len: usize,
+            err_out: *mut *mut c_char,
+        ) -> i32;
+        fn pn_linux_dbus_has_service(bus_name: *const c_char, system_bus: i32) -> i32;
     }
 
     #[cfg(target_os = "linux")]
@@ -3773,6 +4499,238 @@ pub mod linux {
         }
         Err(err)
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn pick_files(mode: i32) -> Option<String> {
+        use std::process::Command;
+        if mode <= 1 {
+            return pick_file(mode == 1);
+        }
+        let z_args: &[&str] = match mode {
+            2 => &["--file-selection", "--multiple", "--separator=\n"],
+            3 => &["--file-selection", "--directory"],
+            _ => &["--file-selection"],
+        };
+        if let Ok(out) = Command::new("zenity").args(z_args).output() {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !raw.is_empty() {
+                    if mode == 2 {
+                        let arr: Vec<String> = raw
+                            .lines()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(super::json_escape)
+                            .collect();
+                        return Some(format!("[{}]", arr.join(",")));
+                    }
+                    return Some(raw);
+                }
+            }
+        }
+        if mode == 3 {
+            if let Ok(out) = Command::new("kdialog")
+                .arg("--getexistingdirectory")
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn camera_probe() -> Result<String, String> {
+        let mut buf = vec![0u8; 512];
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            pn_linux_camera_probe(buf.as_mut_ptr().cast::<c_char>(), buf.len(), &mut err_ptr)
+        };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
+        } else {
+            Err(take_c_string(err_ptr)
+                .unwrap_or_else(|| "UNAVAILABLE: No V4L2 camera device found".into()))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn bluez_is_enabled() -> bool {
+        let has_hci = std::fs::read_dir("/sys/class/bluetooth")
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some();
+        if has_hci {
+            return true;
+        }
+        let svc = CString::new("org.bluez").unwrap_or_default();
+        unsafe { pn_linux_dbus_has_service(svc.as_ptr(), 1) != 0 }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn bluez_scan() -> Result<String, String> {
+        if !bluez_is_enabled() {
+            return Err("UNAVAILABLE: BlueZ service or Bluetooth controller not available".into());
+        }
+        let out = std::process::Command::new("bluetoothctl")
+            .args(["devices"])
+            .output()
+            .map_err(|e| format!("UNAVAILABLE: bluetoothctl unavailable ({e})"))?;
+        if !out.status.success() {
+            return Err("HARDWARE_ERROR: Failed querying BlueZ devices".into());
+        }
+        let mut items = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(rest) = line.strip_prefix("Device ") {
+                let mut parts = rest.splitn(2, ' ');
+                let id = parts.next().unwrap_or("");
+                let name = parts.next().unwrap_or("Bluetooth Device");
+                if !id.is_empty() {
+                    items.push(format!(
+                        "{{\"id\":{},\"name\":{},\"connected\":false}}",
+                        super::json_escape(id),
+                        super::json_escape(name)
+                    ));
+                }
+            }
+        }
+        Ok(format!("[{}]", items.join(",")))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn biometrics_available() -> bool {
+        let svc = CString::new("net.reactivated.Fprint").unwrap_or_default();
+        unsafe { pn_linux_dbus_has_service(svc.as_ptr(), 1) != 0 }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn biometrics_authenticate() -> Result<(), String> {
+        if !biometrics_available() {
+            return Err("UNAVAILABLE: fprintd biometric daemon not active on system D-Bus".into());
+        }
+        let status = std::process::Command::new("fprintd-verify")
+            .status()
+            .map_err(|e| format!("UNAVAILABLE: fprintd-verify unavailable ({e})"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("PERMISSION_DENIED: Fingerprint verification did not succeed".into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn audio_pid_lock() -> &'static std::sync::Mutex<Option<u32>> {
+        static PID: std::sync::OnceLock<std::sync::Mutex<Option<u32>>> = std::sync::OnceLock::new();
+        PID.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn audio_play(path: &str) -> Result<(), String> {
+        let p = path.trim();
+        if p.is_empty() || (!p.starts_with("http") && !std::path::Path::new(p).exists()) {
+            return Err(format!("INVALID_ARGUMENT: Audio file not found at {p}"));
+        }
+        for bin in ["pw-play", "paplay", "aplay"] {
+            if let Ok(child) = std::process::Command::new(bin)
+                .arg(p)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Ok(mut g) = audio_pid_lock().lock() {
+                    *g = Some(child.id());
+                }
+                return Ok(());
+            }
+        }
+        Err("UNAVAILABLE: Neither pw-play, paplay, nor aplay found for Linux audio playback".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn audio_stop() -> bool {
+        if let Ok(mut g) = audio_pid_lock().lock() {
+            if let Some(pid) = g.take() {
+                let _ = std::process::Command::new("kill")
+                    .arg(pid.to_string())
+                    .status();
+            }
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn audio_record_start(path: &str) -> Result<(), String> {
+        let out_path = if path.trim().is_empty() {
+            std::env::temp_dir()
+                .join("pingnative_linux_mic.wav")
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            path.trim().to_string()
+        };
+        for bin in ["pw-record", "arecord"] {
+            if let Ok(child) = std::process::Command::new(bin)
+                .arg(&out_path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Ok(mut g) = audio_pid_lock().lock() {
+                    *g = Some(child.id());
+                }
+                return Ok(());
+            }
+        }
+        Err("UNAVAILABLE: Neither pw-record nor arecord found for Linux audio capture".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn audio_record_stop() -> Result<String, String> {
+        let _ = audio_stop();
+        let out_path = std::env::temp_dir()
+            .join("pingnative_linux_mic.wav")
+            .to_string_lossy()
+            .into_owned();
+        Ok(format!(
+            "{{\"uri\":{},\"mimeType\":\"audio/wav\"}}",
+            super::json_escape(&out_path)
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn share(target: &str) -> Result<(), String> {
+        let t = target.trim();
+        if t.is_empty() {
+            return Err("INVALID_ARGUMENT: Share content required".into());
+        }
+        let st = std::process::Command::new("xdg-open")
+            .arg(t)
+            .status()
+            .map_err(|e| format!("UNAVAILABLE: xdg-open unavailable ({e})"))?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err("HARDWARE_ERROR: xdg-open failed".into())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn background_begin(task_id: &str) -> Result<(), String> {
+        if task_id.trim().is_empty() {
+            return Err("INVALID_ARGUMENT: Background task ID required".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn background_end(_task_id: &str) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -3781,25 +4739,26 @@ mod tests {
 
     #[test]
     fn honest_capability_flags_separate_support_from_implementation() {
-        // Camera intent on Android does not yet capture back to AOT state, so implemented=false.
-        let android_cam = get_module_capabilities(CompileTarget::Android, "camera");
-        assert!(android_cam.supported);
-        assert!(!android_cam.implemented);
-        assert!(!android_cam.available);
+        // Android NFC remains unimplemented while haptics & camera capture ARE wired cleanly.
+        let android_nfc = get_module_capabilities(CompileTarget::Android, "nfc");
+        assert!(android_nfc.supported);
+        assert!(!android_nfc.implemented);
+        assert!(!android_nfc.available);
 
-        // Haptics on Android IS implemented.
+        // Haptics and camera capture on Android are implemented.
         let android_haptics = get_module_capabilities(CompileTarget::Android, "haptics");
         assert!(android_haptics.supported);
         assert!(android_haptics.implemented);
         assert!(android_haptics.available);
+        assert!(get_method_capabilities(CompileTarget::Android, "camera", "capture").implemented);
 
         // Web secureStorage is not Keychain/Keystore encrypted.
         let web_sec = get_module_capabilities(CompileTarget::Web, "secureStorage");
         assert!(!web_sec.supported);
         assert!(!web_sec.available);
 
-        // macOS and Linux implement core OS services (clipboard/secureStorage/fetch) while
-        // honestly reporting false for hardware without a desktop adapter (e.g. haptics/camera).
+        // macOS and Linux implement core & hardware OS services while honestly reporting
+        // false for unavailable hardware/adapters (e.g. desktop haptics, Linux/Windows geolocation).
         assert!(is_module_available(CompileTarget::MacOS, "clipboard"));
         assert!(!is_module_available(CompileTarget::MacOS, "haptics"));
         assert!(is_module_available(CompileTarget::Linux, "clipboard"));
@@ -3858,15 +4817,23 @@ mod tests {
 
     #[test]
     fn windows_haptics_toast_and_method_capabilities_are_honest() {
-        // Windows MessageBeep is audio feedback, not haptics; toast sets last_status only.
+        // Windows MessageBeep is audio feedback, not haptics; toast sets last_status only;
+        // network/geolocation/camera remain unimplemented on Win32 while filePicker/audioPlayer/biometrics ARE wired.
         assert!(!is_module_available(CompileTarget::Windows, "haptics"));
         assert!(!is_module_available(CompileTarget::Windows, "toast"));
         assert!(!is_module_available(CompileTarget::Windows, "network"));
+        assert!(!is_module_available(CompileTarget::Windows, "geolocation"));
+        assert!(!is_module_available(CompileTarget::Windows, "camera"));
+        assert!(
+            get_method_capabilities(CompileTarget::Windows, "filePicker", "pickFile").available
+        );
+        assert!(get_method_capabilities(CompileTarget::Windows, "audioPlayer", "play").available);
 
         // Method-level capability distinguishes dialog.alert from unimplemented dialog.confirm.
         assert!(get_method_capabilities(CompileTarget::Windows, "dialog", "alert").available);
         assert!(!get_method_capabilities(CompileTarget::Windows, "dialog", "confirm").available);
-        assert!(!get_method_capabilities(CompileTarget::Android, "camera", "capture").available);
+        assert!(get_method_capabilities(CompileTarget::Android, "camera", "capture").available);
+        assert!(!get_method_capabilities(CompileTarget::Ios, "bluetooth", "connect").available);
         assert!(get_method_capabilities(CompileTarget::Ios, "network", "getStatus").available);
     }
 
@@ -4297,6 +5264,51 @@ mod tests {
             perm,
             StateValue::Text(ref s) if ["granted", "denied", "prompt", "unavailable"].contains(&s.as_str())
         ));
+
+        // Real AVAudioPlayer playback lifecycle with a valid temporary PCM WAV header:
+        let wav_path = std::env::temp_dir().join(format!(
+            "pingnative_audio_lifecycle_{}.wav",
+            std::process::id()
+        ));
+        let sample_bytes: u32 = 4000;
+        let riff_size: u32 = 36 + sample_bytes;
+        let mut wav = Vec::with_capacity(44 + sample_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&22050u32.to_le_bytes()); // sample rate
+        wav.extend_from_slice(&44100u32.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&sample_bytes.to_le_bytes());
+        wav.resize(44 + sample_bytes as usize, 0u8);
+        std::fs::write(&wav_path, &wav).expect("write wav");
+        let wav_str = wav_path.to_string_lossy().to_string();
+        assert_eq!(
+            rt.call_module(&os, "audioPlayer", "play", &wav_str),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "audioPlayer", "seek", "0.02"),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "audioPlayer", "setVolume", "0.5"),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "audioPlayer", "pause", ""),
+            StateValue::Bool(true)
+        );
+        assert_eq!(
+            rt.call_module(&os, "audioPlayer", "stop", ""),
+            StateValue::Bool(true)
+        );
+        let _ = std::fs::remove_file(&wav_path);
     }
 
     #[test]

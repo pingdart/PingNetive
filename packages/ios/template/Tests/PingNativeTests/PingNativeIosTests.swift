@@ -187,6 +187,42 @@ final class PingNativeIosTests: XCTestCase {
         }
         waitForExpectations(timeout: 3.0)
 
+        // Real AVAudioPlayer lifecycle against a valid PCM WAV buffer in Simulator:
+        let wavUrl = FileManager.default.temporaryDirectory.appendingPathComponent("pingnative_ios_test_\(UUID().uuidString).wav")
+        var wavData = Data()
+        func appendLE32(_ v: UInt32) { var le = v.littleEndian; wavData.append(Data(bytes: &le, count: 4)) }
+        func appendLE16(_ v: UInt16) { var le = v.littleEndian; wavData.append(Data(bytes: &le, count: 2)) }
+        let sampleLen: UInt32 = 4000
+        wavData.append("RIFF".data(using: .ascii)!)
+        appendLE32(36 + sampleLen)
+        wavData.append("WAVEfmt ".data(using: .ascii)!)
+        appendLE32(16); appendLE16(1); appendLE16(1)
+        appendLE32(22050); appendLE32(44100); appendLE16(2); appendLE16(16)
+        wavData.append("data".data(using: .ascii)!)
+        appendLE32(sampleLen)
+        wavData.append(Data(count: Int(sampleLen)))
+        try? wavData.write(to: wavUrl)
+        defer { try? FileManager.default.removeItem(at: wavUrl) }
+
+        let playExp = expectation(description: "Valid WAV audioPlayer lifecycle")
+        PingNativeNative.dispatch(from: view, module: "audioPlayer", method: "play", arg: wavUrl.path) { ok, _, err in
+            XCTAssertTrue(ok, "AVAudioPlayer failed: \(err ?? "")")
+            PingNativeNative.dispatch(from: view, module: "audioPlayer", method: "seek", arg: "0.02") { sOk, _, _ in
+                XCTAssertTrue(sOk)
+                PingNativeNative.dispatch(from: view, module: "audioPlayer", method: "setVolume", arg: "0.4") { vOk, _, _ in
+                    XCTAssertTrue(vOk)
+                    PingNativeNative.dispatch(from: view, module: "audioPlayer", method: "pause", arg: "") { pOk, _, _ in
+                        XCTAssertTrue(pOk)
+                        PingNativeNative.dispatch(from: view, module: "audioPlayer", method: "stop", arg: "") { stOk, _, _ in
+                            XCTAssertTrue(stOk)
+                            playExp.fulfill()
+                        }
+                    }
+                }
+            }
+        }
+        waitForExpectations(timeout: 5.0)
+
         let bgRegExp = expectation(description: "Background task register")
         PingNativeNative.dispatch(from: view, module: "backgroundTask", method: "register", arg: "ios_sync_test") { ok, val, _ in
             XCTAssertTrue(ok)

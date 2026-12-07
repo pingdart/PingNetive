@@ -25,6 +25,47 @@ pub use layout::{
 };
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct UiaNode {
+    pub control_type: &'static str,
+    pub name: String,
+    pub rect: LayoutRect,
+}
+
+/// Extracts Windows UI Automation (`UIA`) semantic nodes cleanly from a computed `LayoutNode` tree.
+pub fn collect_uia_nodes(node: &LayoutNode) -> Vec<UiaNode> {
+    fn walk(cur: &LayoutNode, out: &mut Vec<UiaNode>) {
+        let ctrl_type = match cur.tag.as_str() {
+            "button" => Some("Button"),
+            "input" => Some("Edit"),
+            "a" => Some("Hyperlink"),
+            "h1" | "h2" | "h3" | "p" | "span" => Some("Text"),
+            _ if cur.on_click.is_some() || cur.on_click_nav.is_some() => Some("Button"),
+            _ => None,
+        };
+        if let Some(ct) = ctrl_type {
+            let label = cur
+                .text
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(cur.placeholder.as_deref())
+                .unwrap_or(cur.tag.as_str())
+                .to_string();
+            out.push(UiaNode {
+                control_type: ct,
+                name: label,
+                rect: cur.rect,
+            });
+        }
+        for child in &cur.children {
+            walk(child, out);
+        }
+    }
+    let mut nodes = Vec::new();
+    walk(node, &mut nodes);
+    nodes
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum DrawCommand {
     FillRect {
         rect: LayoutRect,
@@ -1845,5 +1886,18 @@ mod tests {
         let after = layout_perf_metrics();
         assert_eq!(after.text_cache_len, 0);
         assert_eq!(after.wrap_cache_len, 0);
+    }
+
+    #[test]
+    fn collects_win32_uia_nodes_for_buttons_inputs_and_text() {
+        let _guard = crate::layout_test_guard();
+        let engine = PingEngine::new(CounterApp, 480.0, 320.0);
+        let uia = collect_uia_nodes(engine.layout().expect("layout"));
+        assert!(uia
+            .iter()
+            .any(|n| n.control_type == "Text" && n.name == "Counter: 0"));
+        assert!(uia
+            .iter()
+            .any(|n| n.control_type == "Button" && n.name == "Increment"));
     }
 }

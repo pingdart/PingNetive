@@ -176,3 +176,33 @@ test("P0/P1 hardware SDK modules reject cleanly without bridge and route through
     delete globalThis.__PINGNATIVE_NATIVE__;
   }
 });
+
+test("Universal native contract handles AbortSignal cancellation, timeouts, and bridge permissions", async () => {
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    () => native.geolocation.getCurrentPosition({ signal: ac.signal } ),
+    (err) => err instanceof NativeApiError && err.code === "CANCELLED",
+  );
+
+  globalThis.__PINGNATIVE_NATIVE__ = {
+    isAvailable: () => true,
+    invoke: async (mod, method) => {
+      if (method === "checkPermissions") return "granted";
+      if (mod === "bluetoothLE" && method === "scan") {
+        return await new Promise((resolve) => setTimeout(() => resolve([]), 200));
+      }
+      return true;
+    },
+  };
+  try {
+    const perm = await native.camera.checkPermissions();
+    assert.equal(perm.granted, true);
+    await assert.rejects(
+      () => native.bluetoothLE.scan({ timeout: 25 }),
+      (err) => err instanceof NativeApiError && err.code === "TIMEOUT",
+    );
+  } finally {
+    delete globalThis.__PINGNATIVE_NATIVE__;
+  }
+});

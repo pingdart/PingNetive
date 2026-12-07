@@ -1,6 +1,6 @@
 {
   "name": "@pingnative/css",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "license": "MIT",
   "description": "PingCSS: Tailwind-compatible utility schema shared between Web and PingEngine",
   "type": "module",

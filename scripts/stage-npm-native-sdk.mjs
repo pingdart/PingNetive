@@ -40,7 +40,7 @@ for (const { pkg, crate } of CRATE_MAP) {
 
   const rawToml = fs.readFileSync(path.join(srcDir, "Cargo.toml"), "utf8");
   const standaloneToml = rawToml
-    .replace(/^version\.workspace\s*=\s*true$/m, 'version = "0.1.0-alpha.3"')
+    .replace(/^version\.workspace\s*=\s*true$/m, 'version = "0.1.0-alpha.4"')
     .replace(/^edition\.workspace\s*=\s*true$/m, 'edition = "2021"')
     .replace(/^license\.workspace\s*=\s*true$/m, 'license = "MIT"');
   fs.writeFileSync(path.join(dstDir, "Cargo.toml"), standaloneToml, "utf8");

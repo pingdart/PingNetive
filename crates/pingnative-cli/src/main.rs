@@ -82,7 +82,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         "doctor" => scanner::run_doctor(),
         "info" => {
-            println!("PingNative CLI & Engine v0.1.0-alpha.3");
+            println!("PingNative CLI & Engine v0.1.0-alpha.4");
             println!(
                 "  Host OS / Arch : {} / {}",
                 env::consts::OS,
@@ -137,7 +137,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
             let apply = std::env::args().any(|a| a == "--apply");
             let yes = std::env::args().any(|a| a == "--yes");
             let revert = std::env::args().any(|a| a == "--revert");
-            scanner::run_migration_assistant(&app_dir, apply, yes, revert, json_flag)
+            let force = std::env::args().any(|a| a == "--force");
+            scanner::run_migration_assistant(&app_dir, apply, yes, revert, force, json_flag)
         }
         "routes" => {
             let manifest = scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
@@ -1032,26 +1033,38 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn build_macos_info_plist(cfg: &AppConfig, exe_name: &str) -> String {
-    let mut extra_plist = String::new();
+    let mut keys: Vec<(&'static str, &'static str)> = vec![
+        ("NSCameraUsageDescription", "Allow camera access"),
+        ("NSMicrophoneUsageDescription", "Allow microphone access"),
+        (
+            "NSLocationUsageDescription",
+            "Allow location access for nearby services",
+        ),
+        (
+            "NSLocationWhenInUseUsageDescription",
+            "Allow location access for nearby services",
+        ),
+        (
+            "NSBluetoothAlwaysUsageDescription",
+            "Allow Bluetooth device connections",
+        ),
+        ("NSContactsUsageDescription", "Allow contacts access"),
+        (
+            "NSPhotoLibraryUsageDescription",
+            "Allow photo library access",
+        ),
+    ];
     for p in &cfg.native_permissions {
-        let (key, desc) = match p.as_str() {
-            "camera" => ("NSCameraUsageDescription", "Allow camera access"),
-            "microphone" => ("NSMicrophoneUsageDescription", "Allow microphone access"),
-            "photos" => (
-                "NSPhotoLibraryUsageDescription",
-                "Allow photo library access",
-            ),
-            "bluetooth" => (
-                "NSBluetoothAlwaysUsageDescription",
-                "Allow Bluetooth device connections",
-            ),
-            "location" | "backgroundLocation" => {
-                ("NSLocationUsageDescription", "Allow location access")
-            }
-            "contacts" => ("NSContactsUsageDescription", "Allow contacts access"),
+        let entry = match p.as_str() {
             "calendar" => ("NSCalendarsUsageDescription", "Allow calendar access"),
             _ => continue,
         };
+        if !keys.iter().any(|(k, _)| *k == entry.0) {
+            keys.push(entry);
+        }
+    }
+    let mut extra_plist = String::new();
+    for (key, desc) in keys {
         extra_plist.push_str(&format!(
             "    <key>{key}</key>\n    <string>{desc}</string>\n"
         ));
@@ -2352,6 +2365,9 @@ object PingNativeAppConfig {{
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
 {perm_lines}
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
     <application
         android:allowBackup="true"
         android:hardwareAccelerated="true"
@@ -2589,29 +2605,36 @@ fn sync_ios_config(app_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
 
     sync_ios_icons(app_dir, &ios_out, cfg)?;
 
-    let mut plist_entries = String::new();
+    let mut ios_keys: Vec<(&'static str, &'static str)> = vec![
+        ("NSCameraUsageDescription", "Allow camera access"),
+        ("NSMicrophoneUsageDescription", "Allow microphone access"),
+        (
+            "NSPhotoLibraryUsageDescription",
+            "Allow photo library access",
+        ),
+        (
+            "NSBluetoothAlwaysUsageDescription",
+            "Allow Bluetooth device connections",
+        ),
+        (
+            "NSLocationWhenInUseUsageDescription",
+            "Allow location access",
+        ),
+        ("NSFaceIDUsageDescription", "Allow Face ID authentication"),
+        ("NSContactsUsageDescription", "Allow contacts access"),
+    ];
     for p in &cfg.native_permissions {
-        let (key, desc) = match p.as_str() {
-            "camera" => ("NSCameraUsageDescription", "Allow camera access"),
-            "microphone" => ("NSMicrophoneUsageDescription", "Allow microphone access"),
-            "photos" => (
-                "NSPhotoLibraryUsageDescription",
-                "Allow photo library access",
-            ),
-            "bluetooth" => (
-                "NSBluetoothAlwaysUsageDescription",
-                "Allow Bluetooth device connections",
-            ),
-            "location" | "backgroundLocation" => (
-                "NSLocationWhenInUseUsageDescription",
-                "Allow location access",
-            ),
-            "biometrics" => ("NSFaceIDUsageDescription", "Allow Face ID authentication"),
-            "contacts" => ("NSContactsUsageDescription", "Allow contacts access"),
+        let entry = match p.as_str() {
             "calendar" => ("NSCalendarsUsageDescription", "Allow calendar access"),
             "nfc" => ("NFCReaderUsageDescription", "Allow NFC scanning"),
             _ => continue,
         };
+        if !ios_keys.iter().any(|(k, _)| *k == entry.0) {
+            ios_keys.push(entry);
+        }
+    }
+    let mut plist_entries = String::new();
+    for (key, desc) in ios_keys {
         plist_entries.push_str(&format!(
             "    <key>{key}</key>\n    <string>{desc}</string>\n"
         ));
@@ -3142,8 +3165,31 @@ fn generate_capability_matrix_markdown() -> String {
             "Biometric Auth (Fingerprint / Face)",
         ),
         ("camera", "capture", "Camera Capture"),
-        ("microphone", "record", "Audio / Microphone"),
-        ("bluetooth", "scan", "Bluetooth / BLE"),
+        ("videoRecorder", "start", "Video Capture Recorder"),
+        ("microphone", "record", "Audio / Microphone Recording"),
+        (
+            "audioPlayer",
+            "play",
+            "Audio Playback (`play`, `pause`, `stop`, `seek`, `setVolume`)",
+        ),
+        ("bluetooth", "scan", "Classic Bluetooth / Radio"),
+        (
+            "bluetoothLE",
+            "scan",
+            "Bluetooth Low Energy (`isEnabled`, `scan`)",
+        ),
+        ("contacts", "getAll", "OS Contacts Reader"),
+        ("share", "share", "Native Share Sheet / Intent"),
+        ("backgroundTask", "register", "Background Task Lifecycle"),
+        ("permissions", "check", "OS Runtime Permission Queries"),
+        (
+            "accelerometer",
+            "getCurrent",
+            "Accelerometer Hardware Sensor",
+        ),
+        ("gyroscope", "getCurrent", "Gyroscope Hardware Sensor"),
+        ("magnetometer", "getCurrent", "Magnetometer Hardware Sensor"),
+        ("orientation", "getCurrent", "Device Orientation Sensor"),
     ];
     let mut out = String::from(
         "| Module (`native.<mod>`) | Web (`support`) | Android (`impl`) | iOS (`impl`) | Windows (`impl`) | macOS (`impl`) | Linux (`impl`) |\n| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n",
@@ -3176,7 +3222,7 @@ fn generate_capability_matrix_markdown() -> String {
 
 fn print_help() {
     println!(
-        "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.3
+        "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.4
 Usage:
   pingnative info
   pingnative doctor
@@ -3185,7 +3231,7 @@ Usage:
   pingnative routes --app <path>
   pingnative check --app <path> [--json] [--skip-typecheck]
   pingnative inspect --app <path> [--json]
-  pingnative migrate --app <path> [--dry-run] [--apply --yes] [--revert] [--json]
+  pingnative migrate --app <path> [--dry-run] [--apply --yes] [--revert [--force]] [--json]
   pingnative bench --app <path> [--json] [--with-aot-build]
   pingnative clean --app <path>
   pingnative compile --app <path> [--out <dir>] [--skip-typecheck]
