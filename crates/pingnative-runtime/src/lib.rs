@@ -964,6 +964,28 @@ impl<A: NativeApp> RuntimeHost<A> {
     }
 }
 
+/// Normalizes a Web `public/` path or relative JSX image path (`"/images/x.png"`,
+/// `"./public/images/x.png"`, `"../public/images/x.png"`, `"public/images/x.png"`) into the
+/// canonical relative path inside the bundled `public/` directory (`"images/x.png"`).
+pub fn normalize_public_asset_rel(src: &str) -> String {
+    let mut s = src.trim().replace('\\', "/");
+    loop {
+        let trimmed = if let Some(rest) = s.strip_prefix('/') {
+            rest.to_string()
+        } else if let Some(rest) = s.strip_prefix("./") {
+            rest.to_string()
+        } else if let Some(rest) = s.strip_prefix("../") {
+            rest.to_string()
+        } else if s.len() >= 7 && s[..7].eq_ignore_ascii_case("public/") {
+            s[7..].to_string()
+        } else {
+            break;
+        };
+        s = trimmed;
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1018,5 +1040,29 @@ mod tests {
         assert_eq!(store.batched_commits(), 1);
         assert_eq!(store.get_i64(0), 42);
         assert_eq!(store.get_text(1), "b");
+    }
+
+    #[test]
+    fn normalizes_web_and_relative_public_asset_paths() {
+        assert_eq!(
+            normalize_public_asset_rel("/images/test.png"),
+            "images/test.png"
+        );
+        assert_eq!(
+            normalize_public_asset_rel("../public/images/test.png"),
+            "images/test.png"
+        );
+        assert_eq!(
+            normalize_public_asset_rel("./public/images/test.png"),
+            "images/test.png"
+        );
+        assert_eq!(
+            normalize_public_asset_rel("public/images/test.png"),
+            "images/test.png"
+        );
+        assert_eq!(
+            normalize_public_asset_rel("images/test.png"),
+            "images/test.png"
+        );
     }
 }

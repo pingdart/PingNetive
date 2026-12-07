@@ -922,6 +922,55 @@ export default function MediaAndAuth() {
     }
 
     #[test]
+    fn lowers_img_width_height_attrs_and_inline_styles_into_native_layout() {
+        let tsx = r##"
+export default function ImageScreen() {
+  return (
+    <div className="p-4 flex flex-col">
+      <img src="../public/images/test.png" alt="Test Image" width={800} height={200} />
+      <img src="/images/test.png" width={300} height={150} className="rounded-lg" style={{ borderRadius: 20, borderWidth: 2, borderColor: "#2563EB", opacity: 0.8 }} />
+    </div>
+  );
+}
+"##;
+        let ir = compile_tsx_for_target(tsx, pingnative_runtime::CompileTarget::Windows)
+            .expect("image attrs and styles compile cleanly");
+        let rust = emit_rust_module(&ir);
+        assert!(rust.contains("w-[800px] h-[200px]"), "rust={rust}");
+        assert!(rust.contains("rounded-[20px]"), "rust={rust}");
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let tree = host.tree();
+        assert_eq!(
+            tree.children[0].image_src.as_deref(),
+            Some("../public/images/test.png")
+        );
+        assert_eq!(
+            tree.children[0].style.width,
+            pingnative_css::Dimension::Px(800.0)
+        );
+        assert_eq!(
+            tree.children[0].style.height,
+            pingnative_css::Dimension::Px(200.0)
+        );
+
+        assert_eq!(
+            tree.children[1].image_src.as_deref(),
+            Some("/images/test.png")
+        );
+        assert_eq!(
+            tree.children[1].style.width,
+            pingnative_css::Dimension::Px(300.0)
+        );
+        assert_eq!(
+            tree.children[1].style.height,
+            pingnative_css::Dimension::Px(150.0)
+        );
+        assert!((tree.children[1].style.border_radius - 20.0).abs() < 0.01);
+        assert!((tree.children[1].style.opacity - 0.8).abs() < 0.01);
+    }
+
+    #[test]
     fn verifies_six_target_react_semantic_parity_including_context_and_linux() {
         let tsx = r#"
 import { useState, useMemo, useReducer, createContext, useContext } from "react";

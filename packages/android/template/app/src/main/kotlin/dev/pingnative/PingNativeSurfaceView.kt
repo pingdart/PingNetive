@@ -1178,30 +1178,53 @@ class PingNativeSurfaceView(context: Context) : View(context) {
         canvas.drawText(text, drawX, baselineY, textPaint)
     }
 
+    private fun normalizePublicRel(src: String): String {
+        var rel = src.trim().replace('\\', '/')
+        while (rel.isNotEmpty()) {
+            rel = when {
+                rel.startsWith("/") -> rel.substring(1)
+                rel.startsWith("./") -> rel.substring(2)
+                rel.startsWith("../") -> rel.substring(3)
+                rel.lowercase().startsWith("public/") -> rel.substring(7)
+                else -> return rel
+            }
+        }
+        return rel
+    }
+
     private fun resolveBitmap(src: String): Bitmap? {
         imageBitmapCache.get(src)?.let { return it }
-        if (!src.startsWith("http://") && !src.startsWith("https://")) {
-            val rel = src.trimStart('/')
-            for (cand in listOf("public/$rel", rel)) {
-                try {
-                    context.assets.open(cand).use { stream ->
-                        val bmp = BitmapFactory.decodeStream(stream)
-                        if (bmp != null) {
-                            imageBitmapCache.put(src, bmp)
-                            return bmp
+        val fetchUrl: String? = if (src.startsWith("http://") || src.startsWith("https://")) {
+            src
+        } else {
+            val rel = normalizePublicRel(src)
+            if (rel.isNotEmpty()) {
+                for (cand in listOf("public/$rel", rel)) {
+                    try {
+                        context.assets.open(cand).use { stream ->
+                            val bmp = BitmapFactory.decodeStream(stream)
+                            if (bmp != null) {
+                                imageBitmapCache.put(src, bmp)
+                                return bmp
+                            }
                         }
+                    } catch (_: Exception) {
                     }
-                } catch (_: Exception) {
                 }
             }
-            return null
+            if (devFrame != null && rel.isNotEmpty()) {
+                "http://127.0.0.1:18999/asset?path=${URLEncoder.encode(rel, "UTF-8")}"
+            } else {
+                null
+            }
         }
+        val remoteUrl = fetchUrl ?: return null
         synchronized(imagePending) {
             if (!imagePending.add(src)) return null
         }
         imageExecutor.execute {
             try {
-                val conn = (URL(src).openConnection() as HttpURLConnection).apply {
+                val conn = (URL(remoteUrl).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 8_000
                     readTimeout = 8_000
                 }

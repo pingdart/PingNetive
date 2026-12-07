@@ -633,31 +633,6 @@ fn resolve_linux_image_path(src: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let clean = trimmed.trim_start_matches('/');
-    if std::path::Path::new(trimmed).is_file() {
-        return Some(trimmed.to_string());
-    }
-    if let Some(root) = std::env::var_os("PINGNATIVE_ASSET_ROOT") {
-        let root_p = std::path::PathBuf::from(root);
-        for cand in [root_p.join("public").join(clean), root_p.join(clean)] {
-            if cand.is_file() {
-                return Some(cand.to_string_lossy().into_owned());
-            }
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for cand in [
-                dir.join("public").join(clean),
-                dir.join(clean),
-                dir.join("../share/pingnative/public").join(clean),
-            ] {
-                if cand.is_file() {
-                    return Some(cand.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let hex = pingnative_runtime::sha256_hex(trimmed.as_bytes());
         let cache = std::env::temp_dir().join(format!("pingnative_img_{}.img", &hex[..24]));
@@ -669,6 +644,42 @@ fn resolve_linux_image_path(src: &str) -> Option<String> {
                 return Some(cache.to_string_lossy().into_owned());
             }
         }
+        return None;
+    }
+    let clean = pingnative_runtime::normalize_public_asset_rel(trimmed);
+    if !clean.is_empty() {
+        if let Some(root) = std::env::var_os("PINGNATIVE_ASSET_ROOT") {
+            let root_p = std::path::PathBuf::from(root);
+            for cand in [root_p.join("public").join(&clean), root_p.join(&clean)] {
+                if cand.is_file() {
+                    return Some(cand.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                for cand in [
+                    dir.join("public").join(&clean),
+                    dir.join(&clean),
+                    dir.join("../share/pingnative/public").join(&clean),
+                ] {
+                    if cand.is_file() {
+                        return Some(cand.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        for cand in [
+            std::path::PathBuf::from("public").join(&clean),
+            std::path::PathBuf::from(&clean),
+        ] {
+            if cand.is_file() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if std::path::Path::new(trimmed).is_file() {
+        return Some(trimmed.to_string());
     }
     None
 }

@@ -1227,6 +1227,8 @@ impl<'a> Parser<'a> {
             String::new()
         };
         let mut class_segments: Vec<TextSegmentIr> = Vec::new();
+        let mut attr_classes: Vec<String> = Vec::new();
+        let mut inline_style_classes: Vec<String> = Vec::new();
         let mut key_expr: Option<ExprIr> = None;
         let mut on_click: Option<u32> = None;
         let mut on_change: Option<u32> = None;
@@ -1290,6 +1292,10 @@ impl<'a> Parser<'a> {
                             navigate_to = Some(s);
                         } else if attr_name == "src" && (raw_tag == "img" || raw_tag == "Image") {
                             image_src = vec![TextSegmentIr::Literal(s)];
+                        } else if attr_name == "width" || attr_name == "height" {
+                            if let Some(tok) = dim_attr_to_class(&attr_name, &s) {
+                                attr_classes.push(tok);
+                            }
                         } else if attr_name == "type" {
                             if raw_tag == "button" {
                                 button_type = Some(s);
@@ -1674,6 +1680,33 @@ impl<'a> Parser<'a> {
                             }
                             self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
                             continue;
+                        } else if attr_name == "style" {
+                            self.parse_inline_style_tokens(&mut inline_style_classes)?;
+                            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                            continue;
+                        } else if attr_name == "width" || attr_name == "height" {
+                            if let Ok(expr) = self.parse_expr() {
+                                if let Some(val) = self
+                                    .target
+                                    .and_then(|t| eval_const_value(&expr, t))
+                                    .or(match expr {
+                                        ExprIr::Literal(v) => Some(v),
+                                        _ => None,
+                                    })
+                                {
+                                    let s = match val {
+                                        StateValue::Int(n) => n.to_string(),
+                                        StateValue::Float(f) => format_style_num(f),
+                                        StateValue::Text(t) => t,
+                                        _ => String::new(),
+                                    };
+                                    if let Some(tok) = dim_attr_to_class(&attr_name, &s) {
+                                        attr_classes.push(tok);
+                                    }
+                                }
+                            }
+                            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                            continue;
                         } else {
                             self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
                             continue;
@@ -1690,6 +1723,33 @@ impl<'a> Parser<'a> {
                     "bottom" => bar.bottom_enabled = Some(true),
                     _ => {}
                 }
+            }
+        }
+
+        if class_segments.is_empty() {
+            let mut merged = Vec::new();
+            if !attr_classes.is_empty() {
+                merged.push(attr_classes.join(" "));
+            }
+            if !class_name.trim().is_empty() {
+                merged.push(class_name);
+            }
+            if !inline_style_classes.is_empty() {
+                merged.push(inline_style_classes.join(" "));
+            }
+            class_name = merged.join(" ");
+        } else {
+            if !attr_classes.is_empty() {
+                class_segments.insert(
+                    0,
+                    TextSegmentIr::Literal(format!("{} ", attr_classes.join(" "))),
+                );
+            }
+            if !inline_style_classes.is_empty() {
+                class_segments.push(TextSegmentIr::Literal(format!(
+                    " {}",
+                    inline_style_classes.join(" ")
+                )));
             }
         }
 
@@ -2004,6 +2064,80 @@ impl<'a> Parser<'a> {
             text_segments,
             children,
         })
+    }
+
+    fn parse_inline_style_tokens(&mut self, out: &mut Vec<String>) -> Result<(), CompileError> {
+        if self.peek().kind != TokenKind::LBrace {
+            return Ok(());
+        }
+        self.bump(); // inner `{`
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            let key = match self.peek().kind.clone() {
+                TokenKind::Ident(s) | TokenKind::StringLit(s) => {
+                    self.bump();
+                    s
+                }
+                TokenKind::Comma => {
+                    self.bump();
+                    continue;
+                }
+                _ => break,
+            };
+            if self.peek().kind != TokenKind::Colon {
+                break;
+            }
+            self.bump(); // `:`
+            match self.peek().kind.clone() {
+                TokenKind::Number(n, _) => {
+                    self.bump();
+                    inline_style_prop_to_class(&key, &format_style_num(n), true, out);
+                }
+                TokenKind::Minus => {
+                    self.bump();
+                    if let TokenKind::Number(n, _) = self.peek().kind {
+                        self.bump();
+                        inline_style_prop_to_class(&key, &format_style_num(-n), true, out);
+                    }
+                }
+                TokenKind::StringLit(s) => {
+                    self.bump();
+                    inline_style_prop_to_class(&key, &s, false, out);
+                }
+                _ => {
+                    let mut depth = 0usize;
+                    while self.peek().kind != TokenKind::Eof {
+                        match self.peek().kind {
+                            TokenKind::LParen | TokenKind::LBrace | TokenKind::LBracket => {
+                                depth += 1;
+                                self.bump();
+                            }
+                            TokenKind::RParen | TokenKind::RBracket if depth > 0 => {
+                                depth -= 1;
+                                self.bump();
+                            }
+                            TokenKind::RBrace => {
+                                if depth == 0 {
+                                    break;
+                                }
+                                depth -= 1;
+                                self.bump();
+                            }
+                            TokenKind::Comma if depth == 0 => break,
+                            _ => {
+                                self.bump();
+                            }
+                        }
+                    }
+                }
+            }
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+            }
+        }
+        if self.peek().kind == TokenKind::RBrace {
+            self.bump();
+        }
+        Ok(())
     }
 
     fn next_is_jsx_branch(&self) -> bool {
@@ -5682,4 +5816,222 @@ fn extract_native_option_summary(raw: &str) -> String {
         }
     }
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_style_num(n: f64) -> String {
+    if (n - n.round()).abs() < 1e-4 {
+        format!("{}", n.round() as i64)
+    } else {
+        format!("{n:.3}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+fn dim_attr_to_class(attr: &str, raw: &str) -> Option<String> {
+    let prefix = if attr == "width" { "w" } else { "h" };
+    format_dim_token(prefix, raw, false)
+}
+
+fn format_dim_token(prefix: &str, raw: &str, numeric_input: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(format!("{prefix}-auto"));
+    }
+    if trimmed == "100%" {
+        return Some(format!("{prefix}-full"));
+    }
+    if trimmed.ends_with('%') || trimmed.ends_with("px") {
+        return Some(format!("{prefix}-[{trimmed}]"));
+    }
+    if numeric_input || trimmed.parse::<f32>().is_ok() {
+        return Some(format!("{prefix}-[{trimmed}px]"));
+    }
+    None
+}
+
+fn format_len_px_token(prefix: &str, v: &str, is_num: bool) -> Option<String> {
+    if is_num || v.parse::<f32>().is_ok() {
+        Some(format!("{prefix}-[{v}px]"))
+    } else if v.ends_with("px") || v.ends_with('%') {
+        Some(format!("{prefix}-[{v}]"))
+    } else {
+        None
+    }
+}
+
+fn inline_style_prop_to_class(key: &str, raw: &str, is_num: bool, out: &mut Vec<String>) {
+    let v = raw.trim();
+    if v.is_empty() {
+        return;
+    }
+    match key {
+        "width" => {
+            if let Some(tok) = format_dim_token("w", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "minWidth" => {
+            if let Some(tok) = format_dim_token("min-w", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "maxWidth" => {
+            if let Some(tok) = format_dim_token("max-w", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "height" => {
+            if let Some(tok) = format_dim_token("h", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "minHeight" => {
+            if let Some(tok) = format_dim_token("min-h", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "maxHeight" => {
+            if let Some(tok) = format_dim_token("max-h", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "borderRadius" => {
+            if v == "9999px" || v == "50%" {
+                out.push("rounded-full".into());
+            } else if let Some(tok) = format_len_px_token("rounded", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "borderWidth" => {
+            if let Some(tok) = format_len_px_token("border", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "borderColor" => out.push(format!("border-[{v}]")),
+        "backgroundColor" => out.push(format!("bg-[{v}]")),
+        "color" => out.push(format!("text-[{v}]")),
+        "padding" => {
+            if let Some(tok) = format_len_px_token("p", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "paddingLeft" => {
+            if let Some(tok) = format_len_px_token("pl", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "paddingRight" => {
+            if let Some(tok) = format_len_px_token("pr", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "paddingTop" => {
+            if let Some(tok) = format_len_px_token("pt", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "paddingBottom" => {
+            if let Some(tok) = format_len_px_token("pb", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "paddingHorizontal" => {
+            if let Some(tok) = format_len_px_token("px", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "paddingVertical" => {
+            if let Some(tok) = format_len_px_token("py", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "margin" => {
+            if let Some(tok) = format_len_px_token("m", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "marginLeft" => {
+            if let Some(tok) = format_len_px_token("ml", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "marginRight" => {
+            if let Some(tok) = format_len_px_token("mr", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "marginTop" => {
+            if let Some(tok) = format_len_px_token("mt", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "marginBottom" => {
+            if let Some(tok) = format_len_px_token("mb", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "marginHorizontal" => {
+            if let Some(tok) = format_len_px_token("mx", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "marginVertical" => {
+            if let Some(tok) = format_len_px_token("my", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "gap" => {
+            if let Some(tok) = format_len_px_token("gap", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "fontSize" => {
+            if let Some(tok) = format_len_px_token("text", v, is_num) {
+                out.push(tok);
+            }
+        }
+        "fontWeight" => {
+            if matches!(v, "bold" | "700" | "800" | "900" | "600") {
+                out.push("font-bold".into());
+            } else if matches!(v, "normal" | "400" | "500") {
+                out.push("font-normal".into());
+            }
+        }
+        "opacity" => out.push(format!("opacity-[{v}]")),
+        "display" => match v {
+            "none" => out.push("hidden".into()),
+            "flex" => out.push("flex".into()),
+            _ => {}
+        },
+        "flexDirection" => match v {
+            "row" => out.push("flex-row".into()),
+            "column" => out.push("flex-col".into()),
+            _ => {}
+        },
+        "alignItems" => match v {
+            "center" => out.push("items-center".into()),
+            "flex-start" | "start" => out.push("items-start".into()),
+            "flex-end" | "end" => out.push("items-end".into()),
+            _ => {}
+        },
+        "justifyContent" => match v {
+            "center" => out.push("justify-center".into()),
+            "space-between" => out.push("justify-between".into()),
+            "flex-start" | "start" => out.push("justify-start".into()),
+            "flex-end" | "end" => out.push("justify-end".into()),
+            _ => {}
+        },
+        "textAlign" => match v {
+            "center" => out.push("text-center".into()),
+            "right" => out.push("text-right".into()),
+            "left" => out.push("text-left".into()),
+            _ => {}
+        },
+        _ => {}
+    }
 }

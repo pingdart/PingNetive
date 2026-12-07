@@ -302,6 +302,8 @@ type FnGdipLoadImageFromFile = unsafe extern "system" fn(*const u16, *mut *mut c
 type FnGdipLoadImageFromStream = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
 type FnGdipDrawImageRect =
     unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32;
+type FnGdipSetClipPath = unsafe extern "system" fn(*mut c_void, *mut c_void, i32) -> i32;
+type FnGdipResetClip = unsafe extern "system" fn(*mut c_void) -> i32;
 type FnGdipCreateHICONFromBitmap = unsafe extern "system" fn(*mut c_void, *mut HICON) -> i32;
 type FnGdipDisposeImage = unsafe extern "system" fn(*mut c_void) -> i32;
 
@@ -331,6 +333,8 @@ struct GdiPlusApi {
     load_image_file: FnGdipLoadImageFromFile,
     load_image_stream: FnGdipLoadImageFromStream,
     draw_image_rect: FnGdipDrawImageRect,
+    set_clip_path: Option<FnGdipSetClipPath>,
+    reset_clip: Option<FnGdipResetClip>,
     create_hicon_from_bitmap: Option<FnGdipCreateHICONFromBitmap>,
     dispose_image: Option<FnGdipDisposeImage>,
 }
@@ -389,6 +393,22 @@ impl GdiPlusApi {
             load_image_file: load_sym!("GdipLoadImageFromFile", FnGdipLoadImageFromFile),
             load_image_stream: load_sym!("GdipLoadImageFromStream", FnGdipLoadImageFromStream),
             draw_image_rect: load_sym!("GdipDrawImageRect", FnGdipDrawImageRect),
+            set_clip_path: {
+                let ptr = GetProcAddress(hmod, c"GdipSetClipPath".as_ptr().cast());
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, FnGdipSetClipPath>(ptr))
+                }
+            },
+            reset_clip: {
+                let ptr = GetProcAddress(hmod, c"GdipResetClip".as_ptr().cast());
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const c_void, FnGdipResetClip>(ptr))
+                }
+            },
             create_hicon_from_bitmap: {
                 let ptr = GetProcAddress(hmod, c"GdipCreateHICONFromBitmap".as_ptr().cast());
                 if ptr.is_null() {
@@ -437,14 +457,23 @@ impl GdiPlusApi {
             let bytes = pingnative_runtime::http_fetch_bytes(src).ok()?;
             return self.load_image_from_bytes(&bytes);
         }
-        let rel = src.trim_start_matches('/');
+        let rel = pingnative_runtime::normalize_public_asset_rel(src);
         let mut candidates = Vec::new();
-        if let Some(root) = std::env::var_os("PINGNATIVE_ASSET_ROOT") {
-            let base = std::path::PathBuf::from(root);
-            candidates.push(base.join("public").join(rel));
-            candidates.push(base.join(rel));
+        if !rel.is_empty() {
+            if let Some(root) = std::env::var_os("PINGNATIVE_ASSET_ROOT") {
+                let base = std::path::PathBuf::from(root);
+                candidates.push(base.join("public").join(&rel));
+                candidates.push(base.join(&rel));
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("public").join(&rel));
+                    candidates.push(dir.join(&rel));
+                }
+            }
+            candidates.push(std::path::PathBuf::from("public").join(&rel));
+            candidates.push(std::path::PathBuf::from(&rel));
         }
-        candidates.push(std::path::PathBuf::from("public").join(rel));
         candidates.push(std::path::PathBuf::from(src));
         let path = candidates.into_iter().find(|p| p.is_file())?;
         let wide = to_wide(&path.to_string_lossy());
@@ -1134,17 +1163,34 @@ impl<A: NativeApp> PreviewBridge for PingEngine<A> {
                 DrawCommand::DrawImage {
                     rect,
                     src,
-                    border_radius: _,
+                    border_radius,
                 } => unsafe {
                     let x = rect.x * s;
                     let y = rect.y * s;
                     let w = rect.width * s;
                     let h = rect.height * s;
+                    let r = (*border_radius * s).clamp(0.0, (w * 0.5).min(h * 0.5));
                     if let (Some(g), Some(gfx)) =
                         (gdip, get_gdip(&mut graphics, &mut d2d_active, &clip_rects))
                     {
                         if let Some(img) = g.cached_image(src) {
+                            let mut clipped_round = false;
+                            if r > 0.5 {
+                                if let Some(set_clip) = g.set_clip_path {
+                                    let path = g.rounded_rect_path(x, y, w, h, r);
+                                    if !path.is_null() {
+                                        // CombineModeReplace = 0
+                                        clipped_round = set_clip(gfx, path, 0) == 0;
+                                        (g.delete_path)(path);
+                                    }
+                                }
+                            }
                             let _ = (g.draw_image_rect)(gfx, img, x, y, w, h);
+                            if clipped_round {
+                                if let Some(reset_clip) = g.reset_clip {
+                                    let _ = reset_clip(gfx);
+                                }
+                            }
                             continue;
                         }
                     }

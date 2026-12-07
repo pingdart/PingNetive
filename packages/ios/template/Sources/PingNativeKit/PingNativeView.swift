@@ -414,7 +414,20 @@ public final class PingNativeView: UIView, UIKeyInput {
             return cached
         }
         if !src.hasPrefix("http://") && !src.hasPrefix("https://") {
-            let trimmed = src.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            var trimmed = src.replacingOccurrences(of: "\\", with: "/")
+            while !trimmed.isEmpty {
+                if trimmed.hasPrefix("/") {
+                    trimmed.removeFirst(1)
+                } else if trimmed.hasPrefix("./") {
+                    trimmed.removeFirst(2)
+                } else if trimmed.hasPrefix("../") {
+                    trimmed.removeFirst(3)
+                } else if trimmed.lowercased().hasPrefix("public/") {
+                    trimmed.removeFirst(7)
+                } else {
+                    break
+                }
+            }
             let ns = trimmed as NSString
             let dirPart = ns.deletingLastPathComponent
             let name = (ns.lastPathComponent as NSString).deletingPathExtension

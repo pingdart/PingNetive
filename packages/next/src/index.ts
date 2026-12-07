@@ -662,7 +662,9 @@ export function ensureGlobalsCssFontImport(
  * Wraps a Next.js config so PingNative packages and single-source fonts work seamlessly with App Router SSR & SEO.
  */
 export function withPingNative<T extends NextConfigLike>(nextConfig: T): T {
-  const { pingnativeDir, ...restConfig } = nextConfig;
+  const { pingnativeDir, rewrites: userRewrites, ...restConfig } = nextConfig as T & {
+    rewrites?: () => Promise<unknown> | unknown;
+  };
   const resolvedDir = pingnativeDir ?? process.cwd();
   syncWebFontsCss(resolvedDir);
   syncWebIcons(resolvedDir);
@@ -671,9 +673,35 @@ export function withPingNative<T extends NextConfigLike>(nextConfig: T): T {
     ? restConfig.transpilePackages
     : [];
 
+  const publicAliasRule = {
+    source: "/public/:path*",
+    destination: "/:path*",
+  };
+
   return {
     ...restConfig,
     reactStrictMode: restConfig.reactStrictMode ?? true,
+    rewrites: async () => {
+      if (typeof userRewrites !== "function") {
+        return [publicAliasRule];
+      }
+      const existingRewrites = await userRewrites();
+      if (Array.isArray(existingRewrites)) {
+        return [...existingRewrites, publicAliasRule];
+      }
+      if (existingRewrites && typeof existingRewrites === "object") {
+        const obj = existingRewrites as {
+          beforeFiles?: unknown[];
+          afterFiles?: unknown[];
+          fallback?: unknown[];
+        };
+        return {
+          ...obj,
+          beforeFiles: [...(obj.beforeFiles ?? []), publicAliasRule],
+        };
+      }
+      return [publicAliasRule];
+    },
     transpilePackages: Array.from(
       new Set([
         ...existing,
@@ -684,5 +712,5 @@ export function withPingNative<T extends NextConfigLike>(nextConfig: T): T {
         "@pingnative/router",
       ])
     ),
-  } as T;
+  } as unknown as T;
 }

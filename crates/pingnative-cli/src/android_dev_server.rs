@@ -387,6 +387,49 @@ fn handle_client(mut stream: TcpStream, state: &Arc<Mutex<LiveDevState>>) {
                 "UNCHANGED\n".to_string()
             }
         }
+        "/asset" => {
+            let rel = params
+                .get("path")
+                .map(|p| pingnative_runtime::normalize_public_asset_rel(p))
+                .unwrap_or_default();
+            let public_root = {
+                let Ok(guard) = state.lock() else {
+                    return;
+                };
+                guard.app_dir.join("public")
+            };
+            let candidate = public_root.join(&rel);
+            let bytes = if !rel.is_empty() {
+                if let (Ok(canon_root), Ok(canon_file)) =
+                    (public_root.canonicalize(), candidate.canonicalize())
+                {
+                    if canon_file.starts_with(&canon_root) && canon_file.is_file() {
+                        fs::read(&canon_file).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(data) = bytes {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&data);
+                let _ = stream.flush();
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            }
+            return;
+        }
         _ => "PINGNATIVE_DEV\n".to_string(),
     };
 

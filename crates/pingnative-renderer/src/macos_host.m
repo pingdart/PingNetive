@@ -559,7 +559,20 @@ static NSImage *pn_resolve_image(PingNativeMacView *view, NSString *src) {
     if (cached) return cached;
 
     if (![src hasPrefix:@"http://"] && ![src hasPrefix:@"https://"]) {
-        NSString *clean = [src stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/"]];
+        NSString *clean = [src stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+        while (clean.length > 0) {
+            if ([clean hasPrefix:@"/"]) {
+                clean = [clean substringFromIndex:1];
+            } else if ([clean hasPrefix:@"./"]) {
+                clean = [clean substringFromIndex:2];
+            } else if ([clean hasPrefix:@"../"]) {
+                clean = [clean substringFromIndex:3];
+            } else if ([[clean lowercaseString] hasPrefix:@"public/"]) {
+                clean = [clean substringFromIndex:7];
+            } else {
+                break;
+            }
+        }
         NSMutableArray<NSString *> *candidates = [NSMutableArray array];
         const char *assetRootEnv = getenv("PINGNATIVE_ASSET_ROOT");
         if (assetRootEnv && assetRootEnv[0]) {
