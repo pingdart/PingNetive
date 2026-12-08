@@ -103,7 +103,7 @@ export function Navbar() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`rounded-lg px-3 py-2 text-sm font-${font} transition-colors ${active
+                  className={`rounded-[50px] px-3 py-2 text-sm font-${font} transition-colors ${active
                     ? "bg-blue-600 text-white"
                     : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                     }`}

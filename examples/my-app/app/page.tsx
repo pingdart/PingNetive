@@ -176,20 +176,21 @@ export default function Home() {
   return (
     <div
       suppressHydrationWarning
-      className={`flex flex-col items-center p-8 gap-4 ${
-        font === "magettas"
-          ? "font-display"
-          : font === "sans"
-            ? "font-sans"
-            : font === "serif"
-              ? "font-serif"
-              : "font-mono"
-      }`}
+      className={`flex flex-col items-center p-8 gap-4 ${font === "magettas"
+        ? "font-display"
+        : font === "sans"
+          ? "font-sans"
+          : font === "serif"
+            ? "font-serif"
+            : "font-mono"
+        }`}
     >
       <h1 className="text-2xl font-bold text-slate-900">Counter: {count}</h1>
       <p suppressHydrationWarning className="text-sm text-slate-600 text-center">
         Active Font: {font === "magettas" ? "Magettas (Custom)" : font === "sans" ? "System Sans" : font === "serif" ? "System Serif" : "Monospace"}
       </p>
+
+      <img src="../public/images/test.png" alt="Test Image" width={800} height={200} style={{ borderRadius: "10px" }} />
 
       <div className="flex flex-wrap items-center justify-center gap-3">
         <button
@@ -325,31 +326,28 @@ export default function Home() {
 
               <div className="flex flex-row gap-2">
                 <button
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold ${
-                    paymentMethod === "UPI"
-                      ? "bg-blue-700 text-white"
-                      : "bg-slate-100 text-slate-700"
-                  }`}
+                  className={`px-3 py-2 rounded-lg text-xs font-semibold ${paymentMethod === "UPI"
+                    ? "bg-blue-700 text-white"
+                    : "bg-slate-100 text-slate-700"
+                    }`}
                   onClick={() => setPaymentMethod("UPI")}
                 >
                   UPI
                 </button>
                 <button
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold ${
-                    paymentMethod === "Card"
-                      ? "bg-blue-700 text-white"
-                      : "bg-slate-100 text-slate-700"
-                  }`}
+                  className={`px-3 py-2 rounded-lg text-xs font-semibold ${paymentMethod === "Card"
+                    ? "bg-blue-700 text-white"
+                    : "bg-slate-100 text-slate-700"
+                    }`}
                   onClick={() => setPaymentMethod("Card")}
                 >
                   Card
                 </button>
                 <button
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold ${
-                    paymentMethod === "NetBanking"
-                      ? "bg-blue-700 text-white"
-                      : "bg-slate-100 text-slate-700"
-                  }`}
+                  className={`px-3 py-2 rounded-lg text-xs font-semibold ${paymentMethod === "NetBanking"
+                    ? "bg-blue-700 text-white"
+                    : "bg-slate-100 text-slate-700"
+                    }`}
                   onClick={() => setPaymentMethod("NetBanking")}
                 >
                   NetBanking
