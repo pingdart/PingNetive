@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use pingnative_css::{AlignItems, Dimension, FlexDirection, JustifyContent, Style};
-use pingnative_runtime::{EventId, RenderNode};
+use pingnative_runtime::{EventId, PortalSpec, RenderNode};
 
 const TEXT_CACHE_CAP: usize = 4096;
 const WRAP_CACHE_CAP: usize = 2048;
@@ -321,6 +321,7 @@ impl LayoutRect {
 #[derive(Debug, Clone)]
 pub struct LayoutNode {
     pub id: u32,
+    pub dom_id: Option<String>,
     pub tag: String,
     pub rect: LayoutRect,
     pub style: Style,
@@ -334,6 +335,7 @@ pub struct LayoutNode {
     pub on_submit: Option<EventId>,
     pub is_password: bool,
     pub placeholder: Option<String>,
+    pub portal: Option<PortalSpec>,
     pub virtual_scroll_id: Option<u32>,
     pub a11y_role: Option<String>,
     pub a11y_set_size: Option<usize>,
@@ -611,6 +613,7 @@ pub fn subtree_signature(node: &RenderNode) -> u64 {
 fn compute_node_signature(node: &RenderNode, mut table: Option<&mut HashMap<usize, u64>>) -> u64 {
     let mut h = DefaultHasher::new();
     node.id.hash(&mut h);
+    node.dom_id.hash(&mut h);
     node.key.hash(&mut h);
     node.tag.hash(&mut h);
     node.style.hash_into(&mut h);
@@ -624,6 +627,18 @@ fn compute_node_signature(node: &RenderNode, mut table: Option<&mut HashMap<usiz
     node.on_submit.hash(&mut h);
     node.is_password.hash(&mut h);
     node.placeholder.hash(&mut h);
+    if let Some(p) = &node.portal {
+        1u8.hash(&mut h);
+        p.container_id.hash(&mut h);
+        p.kind.hash(&mut h);
+        p.layer.hash(&mut h);
+        p.trap_focus.hash(&mut h);
+        p.close_on_escape.hash(&mut h);
+        p.close_on_outside_click.hash(&mut h);
+        p.on_dismiss.hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
     if let Some(v) = &node.virtual_spec {
         1u8.hash(&mut h);
         v.kind.hash(&mut h);
@@ -745,6 +760,7 @@ fn resolve_inherited_styles(
         .collect();
     RenderNode {
         id: node.id,
+        dom_id: node.dom_id.clone(),
         key: node.key.clone(),
         tag: node.tag.clone(),
         style,
@@ -759,6 +775,7 @@ fn resolve_inherited_styles(
         is_password: node.is_password,
         placeholder: node.placeholder.clone(),
         system_bar: node.system_bar.clone(),
+        portal: node.portal.clone(),
         virtual_spec: node.virtual_spec.clone(),
         children,
     }
@@ -796,7 +813,7 @@ fn resolve_constrained_width(node: &RenderNode, avail_w: Option<f32>) -> Option<
     if let Some(mw) = node.style.max_width {
         w = w.min(mw);
     }
-    if !node.style.position_fixed && !node.style.position_absolute {
+    if !node.style.position_fixed && !node.style.position_absolute && node.portal.is_none() {
         if let Some(aw) = avail_w {
             w = w.min(aw);
         }
@@ -823,7 +840,36 @@ fn apply_height_constraints(style: &Style, h: f32, width: f32, avail_h: Option<f
 }
 
 fn is_flow_child(c: &RenderNode) -> bool {
-    !c.style.display_none && !c.style.position_fixed && !c.style.position_absolute
+    !c.style.display_none
+        && !c.style.position_fixed
+        && !c.style.position_absolute
+        && c.portal.is_none()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_non_flow_child(
+    child: &RenderNode,
+    parent_x: f32,
+    parent_y: f32,
+    parent_w: f32,
+    parent_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    ctx: &mut LayoutPassCtx<'_>,
+    out: &mut Vec<LayoutNode>,
+) {
+    if child.style.display_none {
+        return;
+    }
+    if child.portal.is_some() || child.style.position_fixed {
+        out.push(layout_positioned_node(
+            child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h, ctx,
+        ));
+    } else if child.style.position_absolute {
+        out.push(layout_positioned_node(
+            child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx,
+        ));
+    }
 }
 
 fn measure_intrinsic(
@@ -1147,6 +1193,7 @@ fn layout_node(
     if node.style.display_none {
         return LayoutNode {
             id: node.id,
+            dom_id: node.dom_id.clone(),
             tag: node.tag.clone(),
             rect: LayoutRect::default(),
             style: node.style.clone(),
@@ -1160,6 +1207,7 @@ fn layout_node(
             on_submit: None,
             is_password: false,
             placeholder: None,
+            portal: None,
             virtual_scroll_id: None,
             a11y_role: None,
             a11y_set_size: None,
@@ -1264,6 +1312,13 @@ fn layout_node(
             Some(role.to_string()),
             Some(v.total_count),
         )
+    } else if let Some(p) = &node.portal {
+        let role = match p.kind.as_str() {
+            "tooltip" => "tooltip",
+            "dropdown" | "popover" | "contextmenu" | "menu" => "menu",
+            _ => "dialog",
+        };
+        (None, Some(role.to_string()), None)
     } else if node.tag == "__section_header" {
         (None, Some("sectionheader".to_string()), None)
     } else {
@@ -1272,6 +1327,7 @@ fn layout_node(
 
     let result = LayoutNode {
         id: node.id,
+        dom_id: node.dom_id.clone(),
         tag: node.tag.clone(),
         rect: LayoutRect {
             x,
@@ -1290,6 +1346,7 @@ fn layout_node(
         on_submit: node.on_submit,
         is_password: node.is_password,
         placeholder: node.placeholder.clone(),
+        portal: node.portal.clone(),
         virtual_scroll_id,
         a11y_role,
         a11y_set_size,
@@ -1605,18 +1662,9 @@ fn layout_children(
     }
 
     for child in &parent.children {
-        if child.style.display_none {
-            continue;
-        }
-        if child.style.position_fixed {
-            out.push(layout_positioned_node(
-                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h, ctx,
-            ));
-        } else if child.style.position_absolute {
-            out.push(layout_positioned_node(
-                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx,
-            ));
-        }
+        append_non_flow_child(
+            child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx, &mut out,
+        );
     }
 
     out
@@ -1707,18 +1755,9 @@ fn layout_grid_children(
     }
 
     for child in &parent.children {
-        if child.style.display_none {
-            continue;
-        }
-        if child.style.position_fixed {
-            out.push(layout_positioned_node(
-                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h, ctx,
-            ));
-        } else if child.style.position_absolute {
-            out.push(layout_positioned_node(
-                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx,
-            ));
-        }
+        append_non_flow_child(
+            child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx, &mut out,
+        );
     }
 
     out
@@ -1850,18 +1889,9 @@ fn layout_wrapped_row_children(
     }
 
     for child in &parent.children {
-        if child.style.display_none {
-            continue;
-        }
-        if child.style.position_fixed {
-            out.push(layout_positioned_node(
-                child, 0.0, 0.0, viewport_w, viewport_h, viewport_w, viewport_h, ctx,
-            ));
-        } else if child.style.position_absolute {
-            out.push(layout_positioned_node(
-                child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx,
-            ));
-        }
+        append_non_flow_child(
+            child, parent_x, parent_y, parent_w, parent_h, viewport_w, viewport_h, ctx, &mut out,
+        );
     }
     out
 }

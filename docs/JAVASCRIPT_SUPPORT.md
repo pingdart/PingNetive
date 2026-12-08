@@ -11,10 +11,14 @@ PingNative compiles application code and installed third-party `node_modules` li
 - **Standard Library, `Date` & Pure-Rust RegExp**: `web_apis.rs` provides pure-Rust `Date` (`new Date()`, `Date.now`, `Date.parse`, `Date.UTC`, getters/setters/`toISOString`), `js_regex_test`, `js_regex_replace`, `js_regex_match`, `js_math_call`, `js_object_call`, `js_array_from`, `js_typeof`, `URL`/`URLSearchParams`, and OS-CSPRNG `crypto.randomUUID()` / `crypto.getRandomValues()`.
 - **Rust Code Generation**: `emit_rust_js_bundle` lowers parsed functions into standalone `__ping_js_fn_{id}` Rust functions referenced from `ExprIr::JsModuleCall` by generated app code. `interpreter.rs` is a separate `IrNativeApp` preview path, not a production app dependency.
 - **React & TSX Integration**: `parser.rs` preserves child component `js_session` state and skips TSX component/hook files already lowered natively via `imported_components`/`imported_hooks`.
-- **Differential Preview Verification**: `compiles_arbitrary_node_modules_js_and_cjs_packages_with_node_parity` compares the `IrNativeApp`/`RuntimeHost` result for ESM & CJS package fixtures against live `node`. This does not execute the generated Rust functions.
+- **Differential Binary & Preview Verification**:
+  - `crates/pingnative-compiler/tests/aot_boundary.rs` (`compiles_and_executes_real_native_binary_with_p0_browser_apis_and_node_parity`) compiles TSX with production `emit_full_app_crate` into a standalone native Rust executable (no `pingnative-compiler`, no `IrNativeApp`, no JS engine) and verifies live output parity against `node`.
+  - `benchmarks/phase13_6/run_phase13_6_aot_diff.mjs` executes compiled native binaries (`aot-worker-136`) against live `node` across `lodash-es`, `zod`, `requestAnimationFrame`/`cancelAnimationFrame` with lexical mutable closures (`__PingJsEnv`), `ResizeObserver`, `IntersectionObserver`, `matchMedia`, `getComputedStyle`, `getBoundingClientRect`, `<Portal>` focus/Escape dismissal, and button state transitions (`7/7` cases).
+- **Production AOT Lowering Features**:
+  - Supports lexical mutable captured variables in closures via `__PingJsEnv` / `__PING_JS_CLOSURES` (`__ping_fn__:{packed}` callbacks), as well as `String(...)`, `Number(...)`, `Boolean(...)`, `parseInt(...)`, `parseFloat(...)`, and `performance.now()`.
 
 ## Explicit Non-Goals (Compile-Time Rejected)
 
 - Dynamic `eval()`, `new Function()`, arbitrary `Proxy` / prototype mutation, and dynamic runtime `require(variable)`.
-- Direct unshimmed browser DOM manipulation (`document.createElement`, direct layout/mutation) and Node-only native C++ addons.
-- The Phase 13.5F `requestAnimationFrame`, `ResizeObserver`, `IntersectionObserver`, `matchMedia`, `getComputedStyle`, and portal experiment is preview-only. Its synchronous/fixed-viewport behavior is not browser parity; generated native code rejects these unsupported calls with `PING-E1301` until real AOT lowerings exist. `performance.now()` has a direct runtime lowering.
+- Direct unshimmed browser DOM manipulation (`document.createElement`, `MutationObserver`, `getSelection`, `alert`/`confirm`/`prompt`) and Node-only native C++ addons.
+- While P0 browser APIs (`requestAnimationFrame`, `cancelAnimationFrame`, `performance.now`, `ResizeObserver`, `IntersectionObserver`, `matchMedia`, `getComputedStyle`, `getBoundingClientRect`, and React `createPortal`/`<Portal>`) lower to native `pingnative_runtime::browser::aot_*` and `PortalSpec` overlays, unimplemented DOM APIs continue to fail compilation explicitly with `PING-E1301`.

@@ -306,12 +306,26 @@ fn build_render_node(
         None => ir.id,
     };
 
-    let tag = if ir.tag == "__portal_preview__" {
-        "div"
+    let tag = if ir.portal.is_some() {
+        "portal"
     } else {
         &ir.tag
     };
     let mut node = RenderNode::element(node_id, tag, &class_name);
+    if let Some(did) = &ir.dom_id {
+        node = node.with_dom_id(did.clone());
+    }
+    if let Some(p) = &ir.portal {
+        node = node.with_portal(pingnative_runtime::PortalSpec {
+            container_id: None,
+            kind: p.kind.clone(),
+            layer: p.layer,
+            trap_focus: p.trap_focus,
+            close_on_escape: p.close_on_escape,
+            close_on_outside_click: p.close_on_outside_click,
+            on_dismiss: p.on_dismiss.map(EventId),
+        });
+    }
     if let Some(kexpr) = &ir.key_expr {
         node = node.with_key(eval_expr_env(kexpr, state, env).display());
     }
@@ -324,7 +338,14 @@ fn build_render_node(
     if let Some(svg) = &ir.svg_markup {
         node = node.with_svg_markup(svg.clone());
     }
-    if !ir.text_segments.is_empty() {
+    if ir.text_segments.len() == 1 {
+        if let TextSegmentIr::Expr(ref expr) = ir.text_segments[0] {
+            let val = eval_expr_env(expr, state, env);
+            node = node.with_vnode_or_text(node_id, val);
+        } else {
+            node = node.with_text(eval_segments(&ir.text_segments, state, env));
+        }
+    } else if !ir.text_segments.is_empty() {
         node = node.with_text(eval_segments(&ir.text_segments, state, env));
     }
     if let Some(ev) = nav_event.or(ir.on_click.map(EventId)) {

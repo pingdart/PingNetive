@@ -1,0 +1,11 @@
+[package]
+name = "aot-worker-136"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+pingnative-compiler = { path = "../../../crates/pingnative-compiler" }
+pingnative-runtime = { path = "../../../crates/pingnative-runtime" }
+

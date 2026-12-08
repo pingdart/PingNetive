@@ -300,9 +300,33 @@ pub struct JsxVirtualIr {
     pub render_section_header: Option<Box<JsxNodeIr>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalMetaIr {
+    pub kind: String,
+    pub layer: i32,
+    pub trap_focus: bool,
+    pub close_on_escape: bool,
+    pub close_on_outside_click: bool,
+    pub on_dismiss: Option<u32>,
+}
+
+impl Default for PortalMetaIr {
+    fn default() -> Self {
+        Self {
+            kind: "portal".into(),
+            layer: 50,
+            trap_focus: true,
+            close_on_escape: true,
+            close_on_outside_click: true,
+            on_dismiss: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsxNodeIr {
     pub id: u32,
+    pub dom_id: Option<String>,
     pub key_expr: Option<ExprIr>,
     pub tag: String,
     pub class_name: String,
@@ -320,6 +344,7 @@ pub struct JsxNodeIr {
     pub condition: Option<ExprIr>,
     pub repeat: Option<JsxRepeatIr>,
     pub system_bar: Option<SystemBarStyle>,
+    pub portal: Option<PortalMetaIr>,
     pub virtual_list: Option<JsxVirtualIr>,
     pub text_segments: Vec<TextSegmentIr>,
     pub children: Vec<JsxNodeIr>,
@@ -431,6 +456,11 @@ fn offset_node_events(node: &mut JsxNodeIr, event_offset: u32) {
     }
     if let Some(ev) = &mut node.on_submit {
         *ev += event_offset;
+    }
+    if let Some(p) = &mut node.portal {
+        if let Some(ev) = &mut p.on_dismiss {
+            *ev += event_offset;
+        }
     }
     if let Some(v) = &mut node.virtual_list {
         if let Some(ev) = &mut v.on_end_reached {

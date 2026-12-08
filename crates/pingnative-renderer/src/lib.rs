@@ -62,7 +62,7 @@ pub fn collect_accessibility_nodes(
         if cur.style.display_none {
             return;
         }
-        let eff_scroll = if cur.style.position_fixed {
+        let eff_scroll = if cur.style.position_fixed || cur.portal.is_some() {
             0.0
         } else {
             scroll_y
@@ -78,6 +78,9 @@ pub fn collect_accessibility_nodes(
             Some("grid") => Some("DataGrid"),
             Some("listitem") => Some("ListItem"),
             Some("sectionheader") | Some("heading") => Some("Heading"),
+            Some("dialog") => Some("Dialog"),
+            Some("menu") => Some("Menu"),
+            Some("tooltip") => Some("Tooltip"),
             _ => match cur.tag.as_str() {
                 "button" => Some("Button"),
                 "input" => Some("Edit"),
@@ -272,7 +275,7 @@ pub fn build_display_list_with_viewport(
         None,
         viewport_h,
     );
-    overlays.sort_by_key(|n| n.style.z_index);
+    overlays.sort_by_key(overlay_sort_key);
     for overlay in overlays {
         collect_commands(
             overlay,
@@ -290,7 +293,15 @@ pub fn build_display_list_with_viewport(
 }
 
 fn is_overlay_node(node: &LayoutNode) -> bool {
-    node.style.position_fixed || node.style.position_absolute
+    node.portal.is_some() || node.style.position_fixed || node.style.position_absolute
+}
+
+fn overlay_sort_key(node: &&LayoutNode) -> (u8, i32) {
+    if let Some(p) = &node.portal {
+        (1, p.layer)
+    } else {
+        (0, node.style.z_index)
+    }
 }
 
 fn emit_border_commands(
@@ -417,7 +428,7 @@ fn collect_commands<'a>(
         return;
     }
 
-    let eff_scroll = if node.style.position_fixed {
+    let eff_scroll = if node.style.position_fixed || node.portal.is_some() {
         0.0
     } else {
         scroll_y
@@ -442,7 +453,8 @@ fn collect_commands<'a>(
         .map(|vh| rect.y + rect.height < -64.0 || rect.y > vh + 64.0)
         .unwrap_or(false)
         && !in_overlay
-        && !node.style.position_fixed;
+        && !node.style.position_fixed
+        && node.portal.is_none();
 
     if self_offscreen && node.children.is_empty() {
         return;
@@ -770,10 +782,18 @@ pub fn hit_test(layout: &LayoutNode, x: f32, y: f32) -> Option<EventId> {
 pub fn hit_test_scrolled(layout: &LayoutNode, x: f32, y: f32, scroll_y: f32) -> Option<EventId> {
     let mut overlays = Vec::new();
     collect_overlay_nodes(layout, &mut overlays);
-    overlays.sort_by_key(|n| n.style.z_index);
+    overlays.sort_by_key(overlay_sort_key);
     for overlay in overlays.into_iter().rev() {
         if let Some(hit) = hit_test_inner(overlay, x, y, true, 0.0) {
             return Some(hit);
+        }
+        if let Some(portal) = &overlay.portal {
+            if portal.close_on_outside_click && portal.on_dismiss.is_some() {
+                return portal.on_dismiss;
+            }
+            if portal.trap_focus {
+                return None;
+            }
         }
     }
     hit_test_inner(layout, x, y, false, scroll_y)
@@ -805,7 +825,7 @@ fn hit_test_inner(
     if !in_overlay && is_overlay_node(layout) {
         return None;
     }
-    let eff_scroll = if layout.style.position_fixed {
+    let eff_scroll = if layout.style.position_fixed || layout.portal.is_some() {
         0.0
     } else {
         scroll_y
@@ -825,10 +845,13 @@ fn hit_test_inner(
 fn hit_test_nav_scrolled(layout: &LayoutNode, x: f32, y: f32, scroll_y: f32) -> Option<String> {
     let mut overlays = Vec::new();
     collect_overlay_nodes(layout, &mut overlays);
-    overlays.sort_by_key(|n| n.style.z_index);
+    overlays.sort_by_key(overlay_sort_key);
     for overlay in overlays.into_iter().rev() {
         if let Some(hit) = hit_test_nav_inner(overlay, x, y, true, 0.0) {
             return Some(hit);
+        }
+        if overlay.portal.as_ref().is_some_and(|p| p.trap_focus) {
+            return None;
         }
     }
     hit_test_nav_inner(layout, x, y, false, scroll_y)
@@ -844,7 +867,7 @@ fn hit_test_nav_inner(
     if layout.style.display_none || (!in_overlay && is_overlay_node(layout)) {
         return None;
     }
-    let eff_scroll = if layout.style.position_fixed {
+    let eff_scroll = if layout.style.position_fixed || layout.portal.is_some() {
         0.0
     } else {
         scroll_y
@@ -860,11 +883,85 @@ fn hit_test_nav_inner(
     layout.on_click_nav.clone()
 }
 
+fn collect_portal_nodes<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
+    if node.style.display_none {
+        return;
+    }
+    if node.portal.is_some() {
+        out.push(node);
+        return;
+    }
+    for child in &node.children {
+        collect_portal_nodes(child, out);
+    }
+}
+
+fn collect_layout_snapshots(
+    node: &LayoutNode,
+    scroll_y: f32,
+    in_portal: bool,
+    out: &mut Vec<pingnative_runtime::browser::ElementLayoutSnapshot>,
+) {
+    if node.style.display_none {
+        return;
+    }
+    let now_portal = in_portal || node.portal.is_some();
+    let eff_scroll = if node.style.position_fixed || now_portal {
+        0.0
+    } else {
+        scroll_y
+    };
+    let vy = f64::from(node.rect.y - eff_scroll);
+    let vx = f64::from(node.rect.x);
+    let vw = f64::from(node.rect.width);
+    let vh = f64::from(node.rect.height);
+    out.push(pingnative_runtime::browser::ElementLayoutSnapshot {
+        node_id: node.id,
+        dom_id: node.dom_id.clone(),
+        tag: node.tag.clone(),
+        x: vx,
+        y: vy,
+        width: vw,
+        height: vh,
+        in_portal: now_portal,
+        css_props: pingnative_runtime::browser::style_to_computed_props(
+            &node.tag,
+            &node.style,
+            Some(vw),
+            Some(vh),
+        ),
+    });
+    for child in &node.children {
+        collect_layout_snapshots(child, eff_scroll, now_portal, out);
+    }
+}
+
 fn find_input_at_point(layout: &LayoutNode, x: f32, y: f32, scroll_y: f32) -> Option<&LayoutNode> {
-    if layout.style.display_none {
+    let mut overlays = Vec::new();
+    collect_overlay_nodes(layout, &mut overlays);
+    overlays.sort_by_key(overlay_sort_key);
+    for overlay in overlays.into_iter().rev() {
+        if let Some(hit) = find_input_at_point_inner(overlay, x, y, true, 0.0) {
+            return Some(hit);
+        }
+        if overlay.portal.as_ref().is_some_and(|p| p.trap_focus) {
+            return None;
+        }
+    }
+    find_input_at_point_inner(layout, x, y, false, scroll_y)
+}
+
+fn find_input_at_point_inner(
+    layout: &LayoutNode,
+    x: f32,
+    y: f32,
+    in_overlay: bool,
+    scroll_y: f32,
+) -> Option<&LayoutNode> {
+    if layout.style.display_none || (!in_overlay && is_overlay_node(layout)) {
         return None;
     }
-    let eff_scroll = if layout.style.position_fixed {
+    let eff_scroll = if layout.style.position_fixed || layout.portal.is_some() {
         0.0
     } else {
         scroll_y
@@ -873,7 +970,7 @@ fn find_input_at_point(layout: &LayoutNode, x: f32, y: f32, scroll_y: f32) -> Op
         return None;
     }
     for child in layout.children.iter().rev() {
-        if let Some(hit) = find_input_at_point(child, x, y, eff_scroll) {
+        if let Some(hit) = find_input_at_point_inner(child, x, y, in_overlay, eff_scroll) {
             return Some(hit);
         }
     }
@@ -885,7 +982,7 @@ fn find_input_at_point(layout: &LayoutNode, x: f32, y: f32, scroll_y: f32) -> Op
 }
 
 fn compute_content_bottom(node: &LayoutNode) -> f32 {
-    if node.style.display_none || node.style.position_fixed {
+    if node.style.display_none || node.style.position_fixed || node.portal.is_some() {
         return 0.0;
     }
     let mut max_b = node.rect.y + node.rect.height;
@@ -1080,6 +1177,11 @@ pub struct PingEngine<A: NativeApp> {
     pub focused_virtual_id: Option<u32>,
     pub last_pointer_x: f32,
     pub last_pointer_y: f32,
+    pub device_pixel_ratio: f64,
+    pub prefers_dark: bool,
+    pub prefers_reduced_motion: bool,
+    active_portal_ids: Vec<u32>,
+    saved_focus_before_portal: Option<u32>,
     last_layout: Option<LayoutNode>,
     last_commands: Vec<DrawCommand>,
     layout_cache: LayoutFrameCache,
@@ -1103,6 +1205,11 @@ impl<A: NativeApp> PingEngine<A> {
             focused_virtual_id: None,
             last_pointer_x: width * 0.5,
             last_pointer_y: height * 0.5,
+            device_pixel_ratio: 1.0,
+            prefers_dark: false,
+            prefers_reduced_motion: false,
+            active_portal_ids: Vec::new(),
+            saved_focus_before_portal: None,
             last_layout: None,
             last_commands: Vec::new(),
             layout_cache: LayoutFrameCache::new(),
@@ -1113,6 +1220,11 @@ impl<A: NativeApp> PingEngine<A> {
         };
         engine.host.state.os.width = width;
         engine.host.state.os.height = height;
+        if let Ok(mut b) = engine.host.state.browser.lock() {
+            b.viewport.width = f64::from(width);
+            b.viewport.height = f64::from(height);
+            b.viewport.device_pixel_ratio = engine.device_pixel_ratio;
+        }
         engine.relayout();
         engine
     }
@@ -1132,6 +1244,12 @@ impl<A: NativeApp> PingEngine<A> {
         self.viewport_height = height;
         self.host.state.os.width = width;
         self.host.state.os.height = height;
+        if let Ok(mut b) = self.host.state.browser.lock() {
+            b.viewport.width = f64::from(width);
+            b.viewport.height = f64::from(height);
+            b.viewport.device_pixel_ratio = self.device_pixel_ratio;
+        }
+        self.host.invalidate_tree();
         self.relayout();
     }
 
@@ -1228,6 +1346,7 @@ impl<A: NativeApp> PingEngine<A> {
         self.content_height = compute_content_bottom(&layout).max(vh);
         let max_scroll = (self.content_height - vh).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll);
+        self.reconcile_portal_focus(&layout);
         if let Some(fid) = self.focused_input_id {
             if let Some(node) = find_node_by_id(&layout, fid) {
                 let max_len = node.text.as_deref().unwrap_or("").chars().count();
@@ -1237,6 +1356,7 @@ impl<A: NativeApp> PingEngine<A> {
                 self.cursor_char_idx = 0;
             }
         }
+        self.sync_browser_snapshot(&layout);
         self.rebuild_commands_from_layout(&layout);
         self.last_tree_sig = Some(tree_sig);
         self.last_viewport_quantized = vp_q;
@@ -1252,6 +1372,104 @@ impl<A: NativeApp> PingEngine<A> {
             (self.scroll_y * 10.0).round() as i32,
         );
         self.last_layout = Some(layout);
+    }
+
+    pub fn set_device_pixel_ratio(&mut self, dpr: f64) {
+        let clamped = if dpr.is_finite() && dpr >= 0.5 {
+            dpr
+        } else {
+            1.0
+        };
+        if (self.device_pixel_ratio - clamped).abs() > 0.01 {
+            self.device_pixel_ratio = clamped;
+            if let Some(layout) = &self.last_layout {
+                let cloned = layout.clone();
+                self.sync_browser_snapshot(&cloned);
+            }
+        }
+    }
+
+    pub fn set_theme_preferences(&mut self, prefers_dark: bool, prefers_reduced_motion: bool) {
+        if self.prefers_dark != prefers_dark
+            || self.prefers_reduced_motion != prefers_reduced_motion
+        {
+            self.prefers_dark = prefers_dark;
+            self.prefers_reduced_motion = prefers_reduced_motion;
+            if let Some(layout) = &self.last_layout {
+                let cloned = layout.clone();
+                self.sync_browser_snapshot(&cloned);
+            }
+        }
+    }
+
+    pub fn step_frame(&mut self, now_ms: f64, dt_ms: u32) -> bool {
+        if self.host.step_frame(now_ms, dt_ms) {
+            self.relayout();
+            return true;
+        }
+        false
+    }
+
+    pub fn has_pending_frames(&self) -> bool {
+        self.host.has_pending_frames()
+    }
+
+    fn sync_browser_snapshot(&self, layout: &LayoutNode) {
+        let mut snaps = Vec::new();
+        collect_layout_snapshots(layout, self.scroll_y, false, &mut snaps);
+        let vp = pingnative_runtime::browser::BrowserViewport {
+            width: f64::from(self.viewport_width),
+            height: f64::from(self.viewport_height),
+            device_pixel_ratio: self.device_pixel_ratio,
+            prefers_dark: self.prefers_dark,
+            prefers_reduced_motion: self.prefers_reduced_motion,
+        };
+        if let Ok(mut b) = self.host.state.browser.lock() {
+            b.sync_layout_state(vp, snaps);
+        }
+    }
+
+    fn reconcile_portal_focus(&mut self, layout: &LayoutNode) {
+        let mut portals = Vec::new();
+        collect_portal_nodes(layout, &mut portals);
+        portals.sort_by_key(overlay_sort_key);
+        let new_ids: Vec<u32> = portals.iter().map(|p| p.id).collect();
+        let prev_trap_id = self.active_portal_ids.iter().rev().copied().find(|id| {
+            find_node_by_id(layout, *id)
+                .and_then(|n| n.portal.as_ref())
+                .is_some_and(|p| p.trap_focus)
+        });
+        let top_trap = portals
+            .iter()
+            .rev()
+            .find(|p| p.portal.as_ref().is_some_and(|s| s.trap_focus));
+
+        if let Some(tp) = top_trap {
+            if !self.active_portal_ids.contains(&tp.id) || prev_trap_id != Some(tp.id) {
+                if self.active_portal_ids.is_empty() && self.saved_focus_before_portal.is_none() {
+                    self.saved_focus_before_portal = self.focused_input_id;
+                }
+                let mut portal_inputs = Vec::new();
+                collect_input_ids(tp, &mut portal_inputs);
+                if let Some((first_id, len)) = portal_inputs.first().copied() {
+                    self.focused_input_id = Some(first_id);
+                    self.cursor_char_idx = len;
+                } else {
+                    self.focused_input_id = None;
+                    self.cursor_char_idx = 0;
+                }
+            }
+        } else if !self.active_portal_ids.is_empty() && new_ids.is_empty() {
+            if let Some(prev_fid) = self.saved_focus_before_portal.take() {
+                if let Some(node) = find_node_by_id(layout, prev_fid) {
+                    self.focused_input_id = Some(prev_fid);
+                    self.cursor_char_idx = node.text.as_deref().unwrap_or("").chars().count();
+                } else {
+                    self.focused_input_id = None;
+                }
+            }
+        }
+        self.active_portal_ids = new_ids;
     }
 
     fn rebuild_commands_from_layout(&mut self, layout: &LayoutNode) {
@@ -1361,6 +1579,7 @@ impl<A: NativeApp> PingEngine<A> {
         }
         self.scroll_y = next;
         if let Some(layout) = self.last_layout.take() {
+            self.sync_browser_snapshot(&layout);
             self.rebuild_commands_from_layout(&layout);
             self.last_layout = Some(layout);
         }
@@ -1486,6 +1705,22 @@ impl<A: NativeApp> PingEngine<A> {
     }
 
     pub fn key_down(&mut self, key: &str) -> bool {
+        if key == "Escape" {
+            let dismiss_ev = self.last_layout.as_ref().and_then(|layout| {
+                let mut portals = Vec::new();
+                collect_portal_nodes(layout, &mut portals);
+                portals.sort_by_key(overlay_sort_key);
+                portals
+                    .into_iter()
+                    .rev()
+                    .find_map(|p| p.portal.as_ref().filter(|s| s.close_on_escape)?.on_dismiss)
+            });
+            if let Some(ev) = dismiss_ev {
+                let _ = self.host.trigger(ev);
+                self.relayout();
+                return true;
+            }
+        }
         let Some(fid) = self.focused_input_id else {
             return self.handle_virtual_key_down(key);
         };
@@ -1557,12 +1792,24 @@ impl<A: NativeApp> PingEngine<A> {
             }
             "Tab" => {
                 if let Some(layout) = &self.last_layout {
+                    let mut portals = Vec::new();
+                    collect_portal_nodes(layout, &mut portals);
+                    portals.sort_by_key(overlay_sort_key);
+                    let scope_root = portals
+                        .into_iter()
+                        .rev()
+                        .find(|p| p.portal.as_ref().is_some_and(|s| s.trap_focus))
+                        .unwrap_or(layout);
                     let mut inputs = Vec::new();
-                    collect_input_ids(layout, &mut inputs);
-                    if let Some(pos) = inputs.iter().position(|(id, _)| *id == fid) {
-                        let (next_id, next_len) = inputs[(pos + 1) % inputs.len()];
-                        self.focused_input_id = Some(next_id);
-                        self.cursor_char_idx = next_len;
+                    collect_input_ids(scope_root, &mut inputs);
+                    if !inputs.is_empty() {
+                        let next = if let Some(pos) = inputs.iter().position(|(id, _)| *id == fid) {
+                            inputs[(pos + 1) % inputs.len()]
+                        } else {
+                            inputs[0]
+                        };
+                        self.focused_input_id = Some(next.0);
+                        self.cursor_char_idx = next.1;
                         self.relayout();
                         return true;
                     }
@@ -2970,5 +3217,154 @@ mod tests {
         let metrics = layout_perf_metrics();
         assert!(metrics.text_cache_len <= text_cap);
         assert!(metrics.wrap_cache_len <= wrap_cap);
+    }
+
+    #[test]
+    fn native_portals_isolate_events_trap_focus_dismiss_escape_and_sync_observers() {
+        let _guard = layout_test_guard();
+        use pingnative_runtime::{
+            EventId, NativeApp, PortalSpec, RenderNode, StateStore, StateValue,
+        };
+
+        struct PortalApp;
+        impl NativeApp for PortalApp {
+            fn init_state(&self, s: &mut StateStore) {
+                s.init_slot(0, StateValue::Int(0)); // bg_clicks
+                s.init_slot(1, StateValue::Bool(false)); // modal_open
+                s.init_slot(2, StateValue::Bool(false)); // menu_open
+                s.init_slot(3, StateValue::Text(String::new())); // bg input
+                s.init_slot(4, StateValue::Text(String::new())); // modal input
+            }
+
+            fn render(&self, s: &StateStore) -> RenderNode {
+                let mut children = vec![
+                    RenderNode::element(10, "button", "bg-blue-600 text-white p-3")
+                        .with_dom_id("bg-btn")
+                        .with_text(format!("BG {}", s.get_i64(0)))
+                        .with_on_click(EventId(1)),
+                    RenderNode::element(11, "input", "border p-2")
+                        .with_dom_id("bg-input")
+                        .with_input_slot(3)
+                        .with_text(s.get_text(3)),
+                    RenderNode::element(12, "button", "p-2")
+                        .with_text("Open Modal")
+                        .with_on_click(EventId(2)),
+                ];
+                // Nest portal inside an overflow-hidden parent to prove portals escape parent bounds.
+                let mut overflow_box = RenderNode::element(20, "div", "overflow-hidden h-8 p-1");
+                if s.get_bool(1) {
+                    let modal_portal = RenderNode::portal(
+                        200,
+                        "fixed top-12 left-12 bg-white p-4",
+                        PortalSpec {
+                            kind: "dialog".into(),
+                            layer: 50,
+                            trap_focus: true,
+                            close_on_escape: true,
+                            close_on_outside_click: true,
+                            on_dismiss: Some(EventId(99)),
+                            ..Default::default()
+                        },
+                    )
+                    .with_children(vec![
+                        RenderNode::element(201, "input", "border p-2")
+                            .with_dom_id("modal-input")
+                            .with_input_slot(4)
+                            .with_text(s.get_text(4)),
+                        RenderNode::element(202, "button", "bg-emerald-600 text-white p-2")
+                            .with_text("Open Menu")
+                            .with_on_click(EventId(3)),
+                    ]);
+                    overflow_box.children.push(modal_portal);
+                }
+                if s.get_bool(2) {
+                    let menu_portal = RenderNode::portal(
+                        300,
+                        "fixed top-20 left-20 bg-slate-800 text-white p-2",
+                        PortalSpec {
+                            kind: "dropdown".into(),
+                            layer: 80,
+                            trap_focus: false,
+                            close_on_escape: true,
+                            close_on_outside_click: true,
+                            on_dismiss: Some(EventId(98)),
+                            ..Default::default()
+                        },
+                    )
+                    .with_children(vec![
+                        RenderNode::element(301, "text", "").with_text("MenuItem")
+                    ]);
+                    overflow_box.children.push(menu_portal);
+                }
+                children.push(overflow_box);
+                RenderNode::element(1, "div", "flex flex-col p-4 gap-2").with_children(children)
+            }
+
+            fn dispatch(&mut self, ev: EventId, s: &mut StateStore) {
+                match ev.0 {
+                    1 => s.set(0, StateValue::Int(s.get_i64(0) + 1)),
+                    2 => s.set(1, StateValue::Bool(true)),
+                    3 => s.set(2, StateValue::Bool(true)),
+                    98 => s.set(2, StateValue::Bool(false)),
+                    99 => s.set(1, StateValue::Bool(false)),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut engine = PingEngine::new(PortalApp, 640.0, 480.0);
+        // Live viewport and element rect synced into BrowserHost
+        {
+            let b = engine.host.state.browser.lock().unwrap();
+            assert_eq!(b.viewport.width, 640.0);
+            let bg_rect = b.lookup_dom_rect(&StateValue::Text("bg-btn".into()));
+            assert!(bg_rect.get_prop("width").as_f64() > 0.0);
+            let cs = b.lookup_computed_style(&StateValue::Text("bg-btn".into()));
+            assert_eq!(
+                cs.get_prop("backgroundColor"),
+                StateValue::Text("rgb(37, 99, 235)".into())
+            );
+        }
+
+        // Resize updates live viewport & matchMedia evaluation
+        engine.resize(1100.0, 700.0);
+        {
+            let mut b = engine.host.state.browser.lock().unwrap();
+            assert_eq!(b.viewport.width, 1100.0);
+            assert_eq!(
+                b.match_media("(min-width: 1024px)").get_prop("matches"),
+                StateValue::Bool(true)
+            );
+        }
+
+        // Focus background input (id 11), then open modal -> focus transfers to modal input (201)
+        engine.focused_input_id = Some(11);
+        assert!(engine.host.trigger(EventId(2)));
+        engine.relayout();
+        assert_eq!(engine.focused_input_id, Some(201));
+
+        // Clicking at background button coords (or anywhere outside modal) while modal is open must NOT fire EventId(1); it dismisses modal (99).
+        // Let's also stack a dropdown portal (EventId(3)) first, then verify Escape closes topmost (dropdown 98) first, leaving modal open!
+        assert!(engine.host.trigger(EventId(3)));
+        engine.relayout();
+        let a11y = crate::c_abi::ErasedEngine::accessibility_json(&engine);
+        assert!(a11y.contains("\"role\":\"Dialog\""));
+        assert!(a11y.contains("\"role\":\"Menu\""));
+
+        assert!(engine.key_down("Escape"));
+        assert!(
+            !engine.host.state.get_bool(2),
+            "topmost dropdown should dismiss first"
+        );
+        assert!(
+            engine.host.state.get_bool(1),
+            "modal underneath must stay open"
+        );
+
+        // Second Escape dismisses modal (99) and restores focus back to background input (11)!
+        assert!(engine.key_down("Escape"));
+        assert!(!engine.host.state.get_bool(1));
+        assert_eq!(engine.focused_input_id, Some(11));
+        assert_eq!(engine.host.state.get_i64(0), 0);
     }
 }

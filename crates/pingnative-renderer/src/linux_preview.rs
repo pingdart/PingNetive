@@ -96,6 +96,7 @@ pub trait LinuxPreviewBridge {
 impl<A: NativeApp> LinuxPreviewBridge for PingEngine<A> {
     fn resize(&mut self, w: f32, h: f32, scale: f32) {
         self.host.state.os.pixel_ratio = scale.max(1.0);
+        PingEngine::set_device_pixel_ratio(self, f64::from(scale.max(1.0)));
         PingEngine::resize(self, w.max(1.0), h.max(1.0));
     }
 

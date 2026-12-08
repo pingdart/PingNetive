@@ -2502,84 +2502,22 @@ pub fn js_transform_stream_new() -> StateValue {
 
 /// Monotonic high-resolution millisecond clock backing `performance.now()` and `requestAnimationFrame`.
 pub fn js_performance_now_ms() -> f64 {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let start = EPOCH.get_or_init(Instant::now);
-    start.elapsed().as_secs_f64() * 1000.0
+    crate::browser::monotonic_now_ms()
 }
 
 /// DOMRect-compatible geometry snapshot for layout & ResizeObserver measurements.
 pub fn js_rect_from_bounds(x: f64, y: f64, width: f64, height: f64) -> StateValue {
-    let mut m = BTreeMap::new();
-    m.insert("__type".into(), StateValue::Text("DOMRect".into()));
-    m.insert("x".into(), StateValue::Float(x));
-    m.insert("y".into(), StateValue::Float(y));
-    m.insert("left".into(), StateValue::Float(x));
-    m.insert("top".into(), StateValue::Float(y));
-    m.insert("width".into(), StateValue::Float(width));
-    m.insert("height".into(), StateValue::Float(height));
-    m.insert("right".into(), StateValue::Float(x + width));
-    m.insert("bottom".into(), StateValue::Float(y + height));
-    StateValue::Object(m)
+    crate::browser::make_dom_rect(x, y, width, height)
 }
 
-/// Evaluates common responsive/preference CSS media queries against native viewport metrics.
+/// Evaluates CSS media queries against native viewport metrics.
 pub fn js_match_media(query: &str, viewport_w: f64, viewport_h: f64) -> StateValue {
-    let q = query.trim().to_ascii_lowercase();
-    let mut matches = true;
-    for part in q.split("and") {
-        let p = part
-            .trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .trim();
-        if let Some(rest) = p.strip_prefix("min-width:") {
-            let px = rest
-                .trim()
-                .trim_end_matches("px")
-                .trim()
-                .parse::<f64>()
-                .unwrap_or(0.0);
-            if viewport_w < px {
-                matches = false;
-            }
-        } else if let Some(rest) = p.strip_prefix("max-width:") {
-            let px = rest
-                .trim()
-                .trim_end_matches("px")
-                .trim()
-                .parse::<f64>()
-                .unwrap_or(viewport_w);
-            if viewport_w > px {
-                matches = false;
-            }
-        } else if let Some(rest) = p.strip_prefix("min-height:") {
-            let px = rest
-                .trim()
-                .trim_end_matches("px")
-                .trim()
-                .parse::<f64>()
-                .unwrap_or(0.0);
-            if viewport_h < px {
-                matches = false;
-            }
-        } else if let Some(rest) = p.strip_prefix("max-height:") {
-            let px = rest
-                .trim()
-                .trim_end_matches("px")
-                .trim()
-                .parse::<f64>()
-                .unwrap_or(viewport_h);
-            if viewport_h > px {
-                matches = false;
-            }
-        } else if let Some(rest) = p.strip_prefix("prefers-color-scheme:") {
-            matches &= rest.trim() == "light";
-        } else if let Some(rest) = p.strip_prefix("prefers-reduced-motion:") {
-            matches &= rest.trim() == "no-preference";
-        }
-    }
+    let vp = crate::browser::BrowserViewport {
+        width: viewport_w,
+        height: viewport_h,
+        ..Default::default()
+    };
+    let matches = crate::browser::eval_media_query(query, &vp);
     let mut m = BTreeMap::new();
     m.insert("__type".into(), StateValue::Text("MediaQueryList".into()));
     m.insert("media".into(), StateValue::Text(query.to_string()));
@@ -2587,25 +2525,9 @@ pub fn js_match_media(query: &str, viewport_w: f64, viewport_h: f64) -> StateVal
     StateValue::Object(m)
 }
 
-/// Extracts a computed style map from a layout/style descriptor object.
+/// Extracts a computed style map from live PingEngine layout or a descriptor object.
 pub fn js_get_computed_style(el: &StateValue) -> StateValue {
-    let mut style = BTreeMap::new();
-    style.insert(
-        "__type".into(),
-        StateValue::Text("CSSStyleDeclaration".into()),
-    );
-    if let StateValue::Object(m) = el {
-        let src = match m.get("style") {
-            Some(StateValue::Object(sm)) => sm,
-            _ => m,
-        };
-        for (k, v) in src {
-            if !k.starts_with("__") {
-                style.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    StateValue::Object(style)
+    crate::browser::aot_get_computed_style(el)
 }
 
 pub fn js_stream_call(

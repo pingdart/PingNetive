@@ -1,5 +1,6 @@
 //! PingRuntime: Zero-JS-engine reactive state and RenderNode tree runtime.
 
+pub mod browser;
 pub mod json;
 pub mod native;
 pub mod os;
@@ -260,6 +261,7 @@ pub struct StateStore {
     pub os: OsInfo,
     pub stor: Stor,
     pub native: NativeRuntime,
+    pub browser: std::sync::Arc<std::sync::Mutex<browser::BrowserHost>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,6 +290,7 @@ impl Default for StateStore {
             os: OsInfo::default(),
             stor: Stor::with_default_dir(),
             native: NativeRuntime::default(),
+            browser: std::sync::Arc::new(std::sync::Mutex::new(browser::BrowserHost::new())),
         }
     }
 }
@@ -315,6 +318,7 @@ impl StateStore {
             os: self.os.clone(),
             stor: Stor::with_default_dir(),
             native: NativeRuntime::default(),
+            browser: std::sync::Arc::clone(&self.browser),
         }
     }
 
@@ -905,9 +909,35 @@ impl PartialEq for VirtualSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalSpec {
+    pub container_id: Option<String>,
+    pub kind: String,
+    pub layer: i32,
+    pub trap_focus: bool,
+    pub close_on_escape: bool,
+    pub close_on_outside_click: bool,
+    pub on_dismiss: Option<EventId>,
+}
+
+impl Default for PortalSpec {
+    fn default() -> Self {
+        Self {
+            container_id: None,
+            kind: "portal".into(),
+            layer: 50,
+            trap_focus: true,
+            close_on_escape: true,
+            close_on_outside_click: true,
+            on_dismiss: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderNode {
     pub id: u32,
+    pub dom_id: Option<String>,
     pub key: Option<String>,
     pub tag: String,
     pub style: Style,
@@ -922,6 +952,7 @@ pub struct RenderNode {
     pub is_password: bool,
     pub placeholder: Option<String>,
     pub system_bar: Option<SystemBarStyle>,
+    pub portal: Option<PortalSpec>,
     pub virtual_spec: Option<VirtualSpec>,
     pub children: Vec<RenderNode>,
 }
@@ -930,6 +961,7 @@ impl RenderNode {
     pub fn element(id: u32, tag: &str, class_name: &str) -> Self {
         Self {
             id,
+            dom_id: None,
             key: None,
             tag: tag.to_string(),
             style: parse_tag_with_classes(tag, class_name),
@@ -944,9 +976,24 @@ impl RenderNode {
             is_password: false,
             placeholder: None,
             system_bar: None,
+            portal: None,
             virtual_spec: None,
             children: Vec::new(),
         }
+    }
+
+    pub fn portal(id: u32, class_name: &str, spec: PortalSpec) -> Self {
+        Self::element(id, "portal", class_name).with_portal(spec)
+    }
+
+    pub fn with_dom_id(mut self, dom_id: impl Into<String>) -> Self {
+        self.dom_id = Some(dom_id.into());
+        self
+    }
+
+    pub fn with_portal(mut self, spec: PortalSpec) -> Self {
+        self.portal = Some(spec);
+        self
     }
 
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
@@ -1018,6 +1065,21 @@ impl RenderNode {
         self.children = children;
         self
     }
+
+    /// Attaches a compiled JS/TS AOT return value as either a native `RenderNode`/portal child
+    /// (when `__pn_jsx` VNode metadata is present) or formatted text content.
+    pub fn with_vnode_or_text(mut self, base_id: u32, val: StateValue) -> Self {
+        let mut nid = base_id.saturating_mul(100).saturating_add(90);
+        if let Some(child) = render_node_from_vnode(&val, &mut nid) {
+            self.children.push(child);
+        } else {
+            let txt = val.display();
+            if !txt.is_empty() {
+                self.text = Some(txt);
+            }
+        }
+        self
+    }
 }
 
 pub fn find_system_bar(node: &RenderNode) -> Option<SystemBarStyle> {
@@ -1052,8 +1114,11 @@ pub struct RuntimeHost<A: NativeApp> {
 impl<A: NativeApp> RuntimeHost<A> {
     pub fn new(mut app: A) -> Self {
         let mut state = StateStore::new();
-        app.init_state(&mut state);
-        app.sync_effects(&mut state);
+        {
+            let _scope = browser::BrowserContextScope::enter(std::sync::Arc::clone(&state.browser));
+            app.init_state(&mut state);
+            app.sync_effects(&mut state);
+        }
         Self {
             app,
             state,
@@ -1062,6 +1127,8 @@ impl<A: NativeApp> RuntimeHost<A> {
     }
 
     pub fn set_storage_dir(&mut self, dir: std::path::PathBuf) {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
         self.app.unmount_effects(&mut self.state);
         self.state.native.cancel_all_async();
         self.state.reset_effects();
@@ -1099,7 +1166,14 @@ impl<A: NativeApp> RuntimeHost<A> {
         }
     }
 
+    pub fn invalidate_tree(&mut self) {
+        self.cached_tree = None;
+        self.state.dirty = true;
+    }
+
     pub fn tree(&mut self) -> &RenderNode {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
         self.pump_deferred();
         self.app.sync_effects(&mut self.state);
         self.pump_deferred();
@@ -1111,6 +1185,8 @@ impl<A: NativeApp> RuntimeHost<A> {
     }
 
     pub fn trigger(&mut self, event: EventId) -> bool {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
         self.state.begin_batch();
         self.app.dispatch(event, &mut self.state);
         self.pump_deferred();
@@ -1120,6 +1196,8 @@ impl<A: NativeApp> RuntimeHost<A> {
     }
 
     pub fn advance_animations(&mut self, dt_ms: u32) -> bool {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
         if self.state.advance_animations(dt_ms) {
             self.cached_tree = None;
             return true;
@@ -1127,14 +1205,139 @@ impl<A: NativeApp> RuntimeHost<A> {
         false
     }
 
+    /// Executes due `requestAnimationFrame` & layout/media observer callbacks for
+    /// one native frame tick and advances active UI transitions.
+    pub fn step_frame(&mut self, now_ms: f64, dt_ms: u32) -> bool {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
+        let mut changed = false;
+        if browser::step_host_frame(&self.state.browser, now_ms) > 0 {
+            self.pump_deferred();
+            self.app.sync_effects(&mut self.state);
+            self.pump_deferred();
+            self.state.dirty = true;
+            self.cached_tree = None;
+            changed = true;
+        }
+        if self.state.advance_animations(dt_ms) {
+            self.cached_tree = None;
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn has_pending_frames(&self) -> bool {
+        if !self.state.motions.is_empty() {
+            return true;
+        }
+        self.state
+            .browser
+            .lock()
+            .map(|b| b.pending_raf_count() > 0 || b.pending_callback_count() > 0)
+            .unwrap_or(false)
+    }
+
     pub fn poll_reload(&mut self) -> bool {
-        let anim_changed = self.state.advance_animations(16);
-        if self.app.poll_reload(&mut self.state) || anim_changed {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
+        let now_ms = browser::monotonic_now_ms();
+        let stepped = self.step_frame(now_ms, 16);
+        if self.app.poll_reload(&mut self.state) || stepped {
             self.cached_tree = None;
             return true;
         }
         false
     }
+}
+
+/// Converts a JSX/Portal `StateValue` VNode produced by compiled AOT JavaScript
+/// helpers (`createPortal(...)` / `React.createElement(...)`) into a native `RenderNode`.
+pub fn render_node_from_vnode(val: &StateValue, next_id: &mut u32) -> Option<RenderNode> {
+    let StateValue::Object(m) = val else {
+        return None;
+    };
+    if !m.get("__pn_jsx").is_some_and(StateValue::as_bool) {
+        return None;
+    }
+    let id = *next_id;
+    *next_id = next_id.saturating_add(1);
+    let is_portal = m.get("__pn_portal").is_some_and(StateValue::as_bool);
+    let props = m.get("props").unwrap_or(&StateValue::Null);
+    let cls = props.get_prop("className").display();
+    let raw_tag = m
+        .get("type")
+        .map(StateValue::display)
+        .unwrap_or_else(|| "div".into());
+    let tag = if is_portal {
+        "portal"
+    } else if raw_tag.is_empty() {
+        "div"
+    } else {
+        raw_tag.as_str()
+    };
+    let mut node = RenderNode::element(id, tag, &cls);
+    let did = props.get_prop("id").display();
+    if !did.is_empty() {
+        node = node.with_dom_id(did);
+    }
+    if is_portal {
+        let layer = match props.get_prop("__portal_layer") {
+            StateValue::Int(n) => n as i32,
+            _ => 50,
+        };
+        let kind = {
+            let k = props.get_prop("__portal_kind").display();
+            if k.is_empty() {
+                "portal".into()
+            } else {
+                k
+            }
+        };
+        let container_id = {
+            let cid = props.get_prop("__portal_target").get_prop("id").display();
+            if cid.is_empty() {
+                None
+            } else {
+                Some(cid)
+            }
+        };
+        let trap_focus = !matches!(props.get_prop("trapFocus"), StateValue::Bool(false));
+        let close_on_escape = !matches!(props.get_prop("closeOnEscape"), StateValue::Bool(false));
+        let close_on_outside_click = !matches!(
+            props.get_prop("closeOnOutsideClick"),
+            StateValue::Bool(false)
+        );
+        node = node.with_portal(PortalSpec {
+            container_id,
+            kind,
+            layer,
+            trap_focus,
+            close_on_escape,
+            close_on_outside_click,
+            on_dismiss: None,
+        });
+    }
+    let mut children = Vec::new();
+    let mut text_parts = Vec::new();
+    if let Some(StateValue::Array(ch)) = m.get("children") {
+        for item in ch {
+            if let Some(child_node) = render_node_from_vnode(item, next_id) {
+                children.push(child_node);
+            } else {
+                let s = item.display();
+                if !s.is_empty() {
+                    text_parts.push(s);
+                }
+            }
+        }
+    }
+    if !text_parts.is_empty() {
+        node = node.with_text(text_parts.join(""));
+    }
+    if !children.is_empty() {
+        node = node.with_children(children);
+    }
+    Some(node)
 }
 
 /// Normalizes a Web `public/` path or relative JSX image path (`"/images/x.png"`,

@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target/
+**/.aot_target_cache/
+benchmarks/**/target/
 **/*.rs.bk
 *.pdb
 

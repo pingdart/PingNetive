@@ -84,26 +84,26 @@ export default function Page() {
 }
 
 #[test]
-fn production_codegen_rejects_preview_only_browser_apis_explicitly() {
+fn production_codegen_lowers_p0_browser_apis_and_rejects_unimplemented_dom() {
     let dir = std::env::temp_dir().join(format!(
-        "pingnative_preview_api_aot_{}_{}",
+        "pingnative_browser_api_aot_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    let package_dir = dir.join("node_modules/preview-api-fixture");
+    let package_dir = dir.join("node_modules/browser-api-fixture");
     std::fs::create_dir_all(dir.join("app")).unwrap();
     std::fs::create_dir_all(&package_dir).unwrap();
     std::fs::write(
         dir.join("package.json"),
-        r#"{"name":"preview-api-app","dependencies":{"preview-api-fixture":"1.0.0"}}"#,
+        r#"{"name":"browser-api-app","dependencies":{"browser-api-fixture":"1.0.0"}}"#,
     )
     .unwrap();
     std::fs::write(
         package_dir.join("package.json"),
-        r#"{"name":"preview-api-fixture","version":"1.0.0","type":"module","main":"./index.js"}"#,
+        r#"{"name":"browser-api-fixture","version":"1.0.0","type":"module","main":"./index.js"}"#,
     )
     .unwrap();
     std::fs::write(
@@ -114,16 +114,16 @@ export function Portal(props) {
   return createPortal(props?.children ?? null, null);
 }
 export function probe() {
-  requestAnimationFrame(() => {});
-  window.cancelAnimationFrame(0);
+  const rafId = requestAnimationFrame(() => {});
+  window.cancelAnimationFrame(rafId);
   const observer = new ResizeObserver(() => {});
   observer.observe({ width: 10, height: 10 });
   const intersection = new IntersectionObserver(() => {});
-  intersection.observe({});
+  intersection.observe({ x: 0, y: 0, width: 10, height: 10 });
   const media = window.matchMedia("(min-width: 1px)");
-  getComputedStyle({ style: {} });
-  createPortal(null, null);
-  return media.matches + performance.now() + window.innerWidth;
+  const cs = getComputedStyle({ tag: "div", className: "bg-blue-600" });
+  const rect = ({ x: 5, y: 6, width: 40, height: 20 }).getBoundingClientRect();
+  return String(media.matches) + ":" + String(rect.width) + ":" + cs.getPropertyValue("display") + ":" + String(window.innerWidth > 0) + ":" + String(performance.now() >= 0);
 }
 "#,
     )
@@ -132,34 +132,323 @@ export function probe() {
     std::fs::write(
         &entry,
         r#"
-import { Portal, probe } from "preview-api-fixture";
+import { Portal, probe } from "browser-api-fixture";
 export default function Page() {
-  return <div>{probe()}<Portal><text>preview</text></Portal></div>;
+  return <div>{probe()}<Portal><text>overlay</text></Portal></div>;
 }
 "#,
     )
     .unwrap();
 
-    let ir = compile_tsx_file(&entry).expect("preview-only APIs should compile for dev preview");
+    let ir = compile_tsx_file(&entry).expect("P0 browser APIs should compile to native AOT IR");
     let generated = emit_rust_module(&ir);
-    for api in [
-        "requestAnimationFrame",
-        "cancelAnimationFrame",
-        "ResizeObserver",
-        "IntersectionObserver",
-        "matchMedia",
-        "getComputedStyle",
-        "createPortal",
-        "innerWidth",
+    assert!(
+        !generated.contains("PING-E1301"),
+        "P0 browser APIs + Portal must lower to native AOT without PING-E1301:\n{generated}"
+    );
+    for runtime_symbol in [
+        "aot_request_animation_frame",
+        "aot_cancel_animation_frame",
+        "aot_new_resize_observer",
+        "aot_new_intersection_observer",
+        "aot_match_media",
+        "aot_get_computed_style",
+        "aot_window_inner_width",
+        "aot_performance_now",
+        "__ping_js_make_portal",
+        "RenderNode::element",
+        "PortalSpec",
     ] {
         assert!(
-            generated.contains(&format!("PING-E1301: `{api}`")),
-            "native codegen must reject preview-only API {api} rather than return a fallback"
+            generated.contains(runtime_symbol),
+            "generated Rust missing native AOT lowering symbol {runtime_symbol}"
         );
     }
-    assert!(generated.contains("js_performance_now_ms()"));
-    assert!(generated
-        .contains("PING-E1301: React portal preview placeholder has no native AOT lowering"));
+
+    // Genuinely unimplemented DOM APIs (MutationObserver, document.createElement) MUST still emit PING-E1301
+    let bad_dir = dir.join("node_modules/unsupported-dom-fixture");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(
+        bad_dir.join("package.json"),
+        r#"{"name":"unsupported-dom-fixture","version":"1.0.0","type":"module","main":"./index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bad_dir.join("index.js"),
+        r#"
+export function badDom() {
+  const mo = new MutationObserver(() => {});
+  const el = document.createElement("div");
+  return String(mo) + String(el);
+}
+"#,
+    )
+    .unwrap();
+    let bad_entry = dir.join("app/bad.tsx");
+    std::fs::write(
+        &bad_entry,
+        "import { badDom } from \"unsupported-dom-fixture\";\nexport default function Bad() { return <div>{badDom()}</div>; }\n",
+    )
+    .unwrap();
+    let bad_ir = compile_tsx_file(&bad_entry).unwrap();
+    let bad_gen = emit_rust_module(&bad_ir);
+    assert!(bad_gen.contains("PING-E1301: `MutationObserver`"));
+    assert!(bad_gen.contains("PING-E1301: `createElement`"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compiles_and_executes_real_native_binary_with_p0_browser_apis_and_node_parity() {
+    let dir = std::env::temp_dir().join(format!(
+        "pingnative_aot_exec_parity_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let package_dir = dir.join("node_modules/real-browser-npm");
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    std::fs::create_dir_all(&package_dir).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"real-aot-binary-app","dependencies":{"real-browser-npm":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package_dir.join("package.json"),
+        r#"{"name":"real-browser-npm","version":"1.0.0","type":"module","main":"./index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package_dir.join("index.js"),
+        r#"
+export function computeMetrics(items) {
+  const sum = items.reduce((a, b) => a + b * 2, 0);
+  const re = /^[a-z]+-[0-9]+$/i;
+  return sum + ":" + String(re.test("Ping-42"));
+}
+
+export function scheduleAndMeasure(targetId) {
+  let rafRuns = 0;
+  let observedW = 0;
+  let intersecting = false;
+  const id1 = requestAnimationFrame((ts) => {
+    if (ts >= 0) rafRuns += 1;
+  });
+  const id2 = requestAnimationFrame(() => {
+    rafRuns += 100;
+  });
+  cancelAnimationFrame(id2);
+
+  const ro = new ResizeObserver((entries) => {
+    observedW = entries[0].contentRect.width;
+  });
+  ro.observe({ id: targetId });
+
+  const io = new IntersectionObserver((entries) => {
+    intersecting = entries[0].isIntersecting;
+  });
+  io.observe({ id: targetId });
+
+  return () => {
+    const mqWideNow = window.matchMedia("(min-width: 1024px)").matches;
+    const cs = getComputedStyle({ id: targetId });
+    const rect = ({ id: targetId }).getBoundingClientRect();
+    return [
+      id1 >= 1,
+      rafRuns,
+      observedW,
+      intersecting,
+      mqWideNow,
+      cs.getPropertyValue("paddingTop"),
+      rect.width,
+      window.innerWidth,
+      performance.now() >= 0
+    ].join("|");
+  };
+}
+"#,
+    )
+    .unwrap();
+
+    let entry = dir.join("app/page.tsx");
+    std::fs::write(
+        &entry,
+        r#"
+import { useState } from "react";
+import { computeMetrics, scheduleAndMeasure } from "real-browser-npm";
+
+export default function Page() {
+  const [snap] = useState(() => scheduleAndMeasure("hero-card"));
+  return (
+    <div className="flex flex-col p-4">
+      <div id="hero-card" className="w-64 h-32 p-4 bg-blue-600 text-white">
+        <text>{computeMetrics([3, 7, 10])}</text>
+      </div>
+      <text>{snap()}</text>
+      <Portal kind="dialog">
+        <text>ModalOverlay</text>
+      </Portal>
+    </div>
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    let ir = compile_tsx_file(&entry).expect("real native browser app should compile");
+    let generated_dir = dir.join("generated");
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir");
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "Home".into(),
+            aot_ir: Some(ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &generated_dir,
+        crates_dir,
+    )
+    .expect("emit_full_app_crate should succeed");
+
+    let manifest = std::fs::read_to_string(generated_dir.join("Cargo.toml")).unwrap();
+    let lib_src = std::fs::read_to_string(generated_dir.join("src/lib.rs")).unwrap();
+    assert!(!manifest.contains("pingnative-compiler"));
+    assert!(!lib_src.contains("IrNativeApp"));
+    assert!(!lib_src.contains("eval_compiled_js_fn"));
+    assert!(!lib_src.contains("PING-E1301"));
+
+    // Write a standalone native probe binary using PingEngine + generated PingGeneratedShellApp.
+    let bin_dir = generated_dir.join("src/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let mut updated_toml = manifest;
+    updated_toml.push_str("\n[[bin]]\nname = \"aot_probe\"\npath = \"src/bin/aot_probe.rs\"\n");
+    std::fs::write(generated_dir.join("Cargo.toml"), updated_toml).unwrap();
+    std::fs::write(
+        bin_dir.join("aot_probe.rs"),
+        r#"
+use pingnative_renderer::{c_abi::ErasedEngine, PingEngine};
+
+fn collect_texts(node: &pingnative_runtime::RenderNode, out: &mut Vec<String>) {
+    if let Some(t) = &node.text {
+        if !t.is_empty() {
+            out.push(t.clone());
+        }
+    }
+    for ch in &node.children {
+        collect_texts(ch, out);
+    }
+}
+
+fn has_portal(node: &pingnative_runtime::RenderNode) -> bool {
+    if node.portal.is_some() {
+        return true;
+    }
+    node.children.iter().any(has_portal)
+}
+
+fn main() {
+    let mut engine = PingEngine::new(pingnative_app_aot::PingNativeMobileApp::new(), 1280.0, 800.0);
+    let _ = engine.step_frame(16.67, 16);
+    engine.relayout();
+    let mut texts_1280 = Vec::new();
+    collect_texts(engine.host.tree(), &mut texts_1280);
+    let portal_ok = has_portal(engine.host.tree());
+    let a11y = ErasedEngine::accessibility_json(&engine);
+
+    engine.resize(800.0, 600.0);
+    let (narrow_match, narrow_w) = {
+        let mut b = engine.host.state.browser.lock().unwrap();
+        (
+            b.match_media("(min-width: 1024px)").get_prop("matches").as_bool(),
+            b.viewport.width,
+        )
+    };
+    println!(
+        "{}|portal={}|dialog={}|narrow_mq={}|narrow_w={}",
+        texts_1280.join(" :: "),
+        portal_ok,
+        a11y.contains("\"role\":\"Dialog\""),
+        narrow_match,
+        narrow_w
+    );
+}
+"#,
+    )
+    .unwrap();
+
+    let build = std::process::Command::new("cargo")
+        .arg("build")
+        .arg("--offline")
+        .arg("--bin")
+        .arg("aot_probe")
+        .current_dir(&generated_dir)
+        .output()
+        .expect("invoke cargo build on generated crate");
+    assert!(
+        build.status.success(),
+        "generated native crate failed to compile:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let exe_name = if cfg!(target_os = "windows") {
+        "aot_probe.exe"
+    } else {
+        "aot_probe"
+    };
+    let bin_path = generated_dir.join("target/debug").join(exe_name);
+    let run = std::process::Command::new(&bin_path)
+        .output()
+        .expect("execute compiled native binary");
+    assert!(
+        run.status.success(),
+        "native binary failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let native_out = String::from_utf8_lossy(&run.stdout).trim().to_string();
+
+    // Execute Node.js on the exact same computeMetrics helper to prove binary vs Node differential parity.
+    let mod_url_arg = package_dir
+        .join("index.js")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let node_script = format!(
+        "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({mod_url_arg:?}).href); console.log(m.computeMetrics([3, 7, 10]));"
+    );
+    let node_check = std::process::Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(&node_script)
+        .output()
+        .expect("run node differential comparison");
+    assert!(
+        node_check.status.success(),
+        "node_check stderr: {}",
+        String::from_utf8_lossy(&node_check.stderr)
+    );
+    let node_metric = String::from_utf8_lossy(&node_check.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(node_metric, "40:true");
+    assert!(
+        native_out.contains("40:true"),
+        "native binary output missing Node parity value: {native_out}"
+    );
+    assert!(
+        native_out.contains("true|1|256|true|true|16px|256|1280|true"),
+        "native binary did not execute rAF/cancelAnimationFrame/ResizeObserver/IntersectionObserver/matchMedia/getComputedStyle/getBoundingClientRect/innerWidth/performance.now properly: {native_out}"
+    );
+    assert!(
+        native_out.contains("|portal=true|dialog=true|narrow_mq=false|narrow_w=800"),
+        "native binary portal/resize output mismatch: {native_out}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

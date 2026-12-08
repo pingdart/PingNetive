@@ -1,7 +1,7 @@
 //! Universal `native` device API runtime, honest capability reporting,
 //! async request/callback queue, and Win32/macOS bindings.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::os::{CompileTarget, OsInfo};
@@ -1583,6 +1583,7 @@ impl NativeRuntime {
         Ok(names)
     }
 
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn resolve_secure_dir(&self) -> Result<PathBuf, String> {
         if let Some(dir) = &self.secure_root {
             return Ok(dir.clone());
@@ -1660,8 +1661,7 @@ impl NativeRuntime {
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
-            let _ = self.secure_entry_path(key)?;
-            let _ = value;
+            let _ = (key, value);
             Err("UNSUPPORTED: Direct Rust secure_set uses Android Keystore or Apple Keychain on mobile".into())
         }
     }
@@ -1705,10 +1705,7 @@ impl NativeRuntime {
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
-            let path = self.secure_entry_path(key)?;
-            if !path.exists() {
-                return Ok(None);
-            }
+            let _ = key;
             Err("UNSUPPORTED: Direct Rust secure_get uses Android Keystore or Apple Keychain on mobile".into())
         }
     }
@@ -1728,11 +1725,16 @@ impl NativeRuntime {
             };
             matches!(linux::secret_get(&service, key.trim()), Ok(Some(_)))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
         {
             self.secure_entry_path(key)
                 .map(|p| p.exists())
                 .unwrap_or(false)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = key;
+            false
         }
     }
 
@@ -1747,7 +1749,7 @@ impl NativeRuntime {
             let service = self.linux_vault_service()?;
             linux::secret_remove(&service, key.trim())
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
         {
             let path = self.secure_entry_path(key)?;
             if path.exists() {
@@ -1755,6 +1757,11 @@ impl NativeRuntime {
                     .map_err(|e| format!("HARDWARE_ERROR: Failed removing secure entry: {e}"))?;
             }
             Ok(())
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            let _ = key;
+            Err("UNSUPPORTED: Direct Rust secure_remove uses Android Keystore or Apple Keychain on mobile".into())
         }
     }
 
@@ -1769,7 +1776,7 @@ impl NativeRuntime {
             let service = self.linux_vault_service()?;
             linux::secret_clear_service(&service)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "windows")]
         {
             let dir = self.resolve_secure_dir()?;
             if dir.exists() {
@@ -1777,6 +1784,10 @@ impl NativeRuntime {
                     .map_err(|e| format!("HARDWARE_ERROR: Failed clearing secure storage: {e}"))?;
             }
             Ok(())
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            Err("UNSUPPORTED: Direct Rust secure_clear uses Android Keystore or Apple Keychain on mobile".into())
         }
     }
 }

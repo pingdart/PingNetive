@@ -1738,7 +1738,7 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
             st.dpi_scale = live_scale;
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
-        SetTimer(hwnd, RELOAD_TIMER_ID, 250, null());
+        SetTimer(hwnd, RELOAD_TIMER_ID, 16, null());
         ShowWindow(hwnd, SW_SHOW);
         InvalidateRect(hwnd, null(), 0);
         UpdateWindow(hwnd);

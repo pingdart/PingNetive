@@ -783,6 +783,22 @@ impl<'a> Parser<'a> {
         let saved = self.pos;
         if let Ok(expr) = self.parse_expr() {
             match &expr {
+                ExprIr::Literal(StateValue::Text(tag)) if tag.starts_with("__ping_fn__:") => {
+                    if let Some(fid) = tag
+                        .strip_prefix("__ping_fn__:")
+                        .and_then(|s| s.split([':', '@']).next())
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        return Ok((
+                            StateValue::Null,
+                            Some(ExprIr::JsModuleCall {
+                                fn_id: fid,
+                                args: Vec::new(),
+                            }),
+                        ));
+                    }
+                    return Ok((StateValue::Text(tag.clone()), None));
+                }
                 ExprIr::Literal(lit) => return Ok((lit.clone(), None)),
                 ExprIr::ArrayLit(_) => {
                     let evaluated = pingnative_compiler_eval_literal(&expr);
@@ -1283,37 +1299,38 @@ impl<'a> Parser<'a> {
             if let Some(comp) = self.imported_components.get(&raw_tag).cloned() {
                 return self.expand_imported_component(comp, &raw_tag);
             }
-            let is_external_react = raw_tag
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())
-                && !matches!(
-                    raw_tag.as_str(),
-                    "View"
-                        | "Text"
-                        | "Button"
-                        | "Input"
-                        | "ScrollView"
-                        | "VirtualList"
-                        | "VirtualGrid"
-                        | "SectionList"
-                        | "Image"
-                        | "SafeArea"
-                        | "StatusBar"
-                        | "Navbar"
-                        | "Link"
-                        | "ActivityIndicator"
-                        | "Switch"
-                        | "Slider"
-                        | "Progress"
-                        | "Fragment"
-                        | "Suspense"
-                )
-                && !raw_tag.ends_with(".Provider")
-                && !raw_tag.starts_with("motion.")
-                && (self.js_fn_vars.contains_key(&raw_tag)
-                    || self.js_ns_vars.contains_key(&raw_tag)
-                    || self.js_const_vars.contains_key(&raw_tag));
+            let is_external_react = (raw_tag == "Portal" || raw_tag.ends_with(".Portal"))
+                || (raw_tag
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+                    && !matches!(
+                        raw_tag.as_str(),
+                        "View"
+                            | "Text"
+                            | "Button"
+                            | "Input"
+                            | "ScrollView"
+                            | "VirtualList"
+                            | "VirtualGrid"
+                            | "SectionList"
+                            | "Image"
+                            | "SafeArea"
+                            | "StatusBar"
+                            | "Navbar"
+                            | "Link"
+                            | "ActivityIndicator"
+                            | "Switch"
+                            | "Slider"
+                            | "Progress"
+                            | "Fragment"
+                            | "Suspense"
+                    )
+                    && !raw_tag.ends_with(".Provider")
+                    && !raw_tag.starts_with("motion.")
+                    && (self.js_fn_vars.contains_key(&raw_tag)
+                        || self.js_ns_vars.contains_key(&raw_tag)
+                        || self.js_const_vars.contains_key(&raw_tag)));
             if is_external_react {
                 return self.parse_external_react_component_jsx(&raw_tag);
             }
@@ -1336,6 +1353,7 @@ impl<'a> Parser<'a> {
                     self.next_node_id += 1;
                     return Ok(JsxNodeIr {
                         id,
+                        dom_id: None,
                         key_expr: None,
                         tag: "svg".into(),
                         class_name,
@@ -1353,6 +1371,7 @@ impl<'a> Parser<'a> {
                         condition: None,
                         repeat: None,
                         system_bar: None,
+                        portal: None,
                         virtual_list: None,
                         text_segments: Vec::new(),
                         children: Vec::new(),
@@ -1413,6 +1432,7 @@ impl<'a> Parser<'a> {
                 self.next_node_id += 1;
                 return Ok(JsxNodeIr {
                     id,
+                    dom_id: None,
                     key_expr: None,
                     tag: "svg".into(),
                     class_name,
@@ -1430,6 +1450,7 @@ impl<'a> Parser<'a> {
                     condition: None,
                     repeat: None,
                     system_bar: None,
+                    portal: None,
                     virtual_list: None,
                     text_segments: Vec::new(),
                     children: Vec::new(),
@@ -1462,6 +1483,7 @@ impl<'a> Parser<'a> {
         let mut attr_classes: Vec<String> = Vec::new();
         let mut inline_style_classes: Vec<String> = Vec::new();
         let mut key_expr: Option<ExprIr> = None;
+        let mut dom_id: Option<String> = None;
         let mut on_click: Option<u32> = None;
         let mut on_change: Option<u32> = None;
         let mut form_submit_handler: Option<u32> = None;
@@ -1553,6 +1575,8 @@ impl<'a> Parser<'a> {
                         self.bump();
                         if attr_name == "className" {
                             class_name = s;
+                        } else if attr_name == "id" {
+                            dom_id = Some(s);
                         } else if attr_name == "href" {
                             navigate_to = Some(s);
                         } else if attr_name == "src" && (raw_tag == "img" || raw_tag == "Image") {
@@ -2178,6 +2202,7 @@ impl<'a> Parser<'a> {
             });
             return Ok(JsxNodeIr {
                 id: node_id,
+                dom_id: dom_id.clone(),
                 key_expr,
                 tag,
                 class_name,
@@ -2199,6 +2224,7 @@ impl<'a> Parser<'a> {
                 condition: None,
                 repeat: None,
                 system_bar: sys_bar,
+                portal: None,
                 virtual_list,
                 text_segments,
                 children: Vec::new(),
@@ -2468,6 +2494,7 @@ impl<'a> Parser<'a> {
 
         Ok(JsxNodeIr {
             id: node_id,
+            dom_id,
             key_expr,
             tag,
             class_name,
@@ -2485,6 +2512,7 @@ impl<'a> Parser<'a> {
             condition: None,
             repeat: None,
             system_bar: sys_bar,
+            portal: None,
             virtual_list,
             text_segments,
             children,
@@ -2723,6 +2751,7 @@ impl<'a> Parser<'a> {
             };
             children.push(JsxNodeIr {
                 id: rep_id,
+                dom_id: None,
                 key_expr: None,
                 tag: "__fragment__".into(),
                 class_name: String::new(),
@@ -2744,6 +2773,7 @@ impl<'a> Parser<'a> {
                     index_var,
                 }),
                 system_bar: None,
+                portal: None,
                 virtual_list: None,
                 text_segments: Vec::new(),
                 children: inner_children,
@@ -7573,6 +7603,7 @@ impl<'a> Parser<'a> {
     ) -> Result<JsxNodeIr, CompileError> {
         let mut render_jsx: Option<JsxNodeIr> = None;
         let mut fallback_text: Option<String> = None;
+        let mut portal_on_dismiss: Option<u32> = None;
         let mut prop_entries: Vec<ObjectEntryIr> = Vec::new();
         while self.peek().kind != TokenKind::RAngle
             && !(self.peek().kind == TokenKind::Slash && self.peek_n(1).kind == TokenKind::RAngle)
@@ -7601,6 +7632,16 @@ impl<'a> Parser<'a> {
                 } else if self.peek().kind == TokenKind::LBrace {
                     self.bump();
                     let save_attr = self.pos;
+                    if (raw_tag == "Portal" || raw_tag.ends_with(".Portal"))
+                        && (attr == "onDismiss" || attr == "onEscapeKeyDown")
+                    {
+                        if let Ok(ev_id) = self.parse_event_handler_attr() {
+                            portal_on_dismiss = Some(ev_id);
+                            let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                            continue;
+                        }
+                        self.pos = save_attr;
+                    }
                     if (attr == "render" || attr == "fallback") && self.looks_like_paren_arrow() {
                         self.bump(); // (
                         let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
@@ -7680,7 +7721,7 @@ impl<'a> Parser<'a> {
             if let Some(&fid) = self.js_fn_vars.get(raw_tag) {
                 let call_expr = ExprIr::JsModuleCall {
                     fn_id: fid,
-                    args: vec![ExprIr::ObjectLit(prop_entries)],
+                    args: vec![ExprIr::ObjectLit(prop_entries.clone())],
                 };
                 if let Some(fb) = fallback_text {
                     text_segments.push(TextSegmentIr::Expr(ExprIr::Nullish {
@@ -7695,13 +7736,48 @@ impl<'a> Parser<'a> {
             }
         }
         let is_portal = raw_tag == "Portal" || raw_tag.ends_with(".Portal");
+        let portal_dom_id = prop_entries.iter().find_map(|e| match e {
+            ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Text(v))) if k == "id" => {
+                Some(v.clone())
+            }
+            _ => None,
+        });
+        let portal_kind = prop_entries
+            .iter()
+            .find_map(|e| match e {
+                ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Text(v))) if k == "kind" => {
+                    Some(v.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "portal".into());
+        let portal_trap_focus = !prop_entries.iter().any(|e| {
+            matches!(
+                e,
+                ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Bool(false)))
+                    if k == "trapFocus"
+            )
+        });
+        let portal_meta = if is_portal {
+            Some(crate::ir::PortalMetaIr {
+                kind: portal_kind,
+                layer: 50,
+                trap_focus: portal_trap_focus,
+                close_on_escape: true,
+                close_on_outside_click: true,
+                on_dismiss: portal_on_dismiss,
+            })
+        } else {
+            None
+        };
         let node_id = self.next_node_id;
         self.next_node_id += 1;
         Ok(JsxNodeIr {
             id: node_id,
+            dom_id: portal_dom_id,
             key_expr: None,
             tag: if is_portal {
-                "__portal_preview__".into()
+                "portal".into()
             } else {
                 "__fragment__".into()
             },
@@ -7724,6 +7800,7 @@ impl<'a> Parser<'a> {
             condition: None,
             repeat: None,
             system_bar: None,
+            portal: portal_meta,
             virtual_list: None,
             text_segments,
             children,
@@ -7805,6 +7882,7 @@ impl<'a> Parser<'a> {
 
         Ok(JsxNodeIr {
             id,
+            dom_id: None,
             key_expr: None,
             tag: "svg".into(),
             class_name: final_class,
@@ -7822,6 +7900,7 @@ impl<'a> Parser<'a> {
             condition: None,
             repeat: None,
             system_bar: None,
+            portal: None,
             virtual_list: None,
             text_segments: Vec::new(),
             children: Vec::new(),

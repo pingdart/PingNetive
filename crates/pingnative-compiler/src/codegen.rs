@@ -27,7 +27,8 @@ pub fn emit_rust_module(ir: &ComponentIr) -> String {
 pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, u32>) -> String {
     let mut out = String::new();
     let struct_name = format!("{}NativeApp", sanitize_ident(&ir.name));
-    let init_state_arg = if ir.states.is_empty() && ir.refs.is_empty() {
+    let has_js = !ir.js_bundle.functions.is_empty();
+    let init_state_arg = if ir.states.is_empty() && ir.refs.is_empty() && !has_js {
         "_state"
     } else {
         "state"
@@ -54,6 +55,16 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
         out,
         "    fn init_state(&self, {init_state_arg}: &mut StateStore) {{"
     );
+    if has_js {
+        let _ = writeln!(
+            out,
+            "        if let Ok(mut b) = state.browser.lock() {{ b.set_dispatcher(Some(__ping_js_dispatch_fn)); }}"
+        );
+        let _ = writeln!(
+            out,
+            "        let _js_disp = pingnative_runtime::browser::AotDispatcherScope::enter(__ping_js_dispatch_fn);"
+        );
+    }
     for r in &ir.refs {
         if let Some(expr) = &r.initial_expr {
             let expr_rust = emit_expr_value(expr, ir);
@@ -81,6 +92,12 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
         "    fn render(&self, state: &StateStore) -> RenderNode {{"
     );
     let _ = writeln!(out, "        let _ = state;");
+    if has_js {
+        let _ = writeln!(
+            out,
+            "        let _js_disp = pingnative_runtime::browser::AotDispatcherScope::enter(__ping_js_dispatch_fn);"
+        );
+    }
     emit_node_builder(&mut out, &ir.root, 2, ir, nav_routes, None);
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
@@ -90,6 +107,12 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
         out,
         "    fn dispatch(&mut self, event: EventId, {dispatch_state_arg}: &mut StateStore) {{"
     );
+    if has_js {
+        let _ = writeln!(
+            out,
+            "        let _js_disp = pingnative_runtime::browser::AotDispatcherScope::enter(__ping_js_dispatch_fn);"
+        );
+    }
     let _ = writeln!(out, "        match event.0 {{");
     for ev in &ir.events {
         let _ = writeln!(out, "            {} => {{", ev.id);
@@ -106,6 +129,12 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
             out,
             "    fn sync_effects(&mut self, state: &mut StateStore) {{"
         );
+        if has_js {
+            let _ = writeln!(
+                out,
+                "        let _js_disp = pingnative_runtime::browser::AotDispatcherScope::enter(__ping_js_dispatch_fn);"
+            );
+        }
         for eff in &ir.effects {
             if let Some(deps) = &eff.deps {
                 let dep_vec: Vec<String> = deps.iter().map(|d| emit_expr_value(d, ir)).collect();
@@ -859,18 +888,16 @@ fn emit_node_builder(
         ),
         None => node.id.to_string(),
     };
-    if node.tag == "__portal_preview__" {
-        let message = "PING-E1301: React portal preview placeholder has no native AOT lowering";
-        let _ = writeln!(
-            out,
-            "{pad}{{ compile_error!({message:?}); RenderNode::element({id_expr}, \"div\", {:?}) }}",
-            node.class_name
-        );
-    } else if node.class_segments.is_empty() {
+    if node.class_segments.is_empty() {
+        let eff_tag = if node.portal.is_some() {
+            "portal"
+        } else {
+            node.tag.as_str()
+        };
         let _ = writeln!(
             out,
             "{pad}RenderNode::element({id_expr}, {:?}, {:?})",
-            node.tag, node.class_name
+            eff_tag, node.class_name
         );
     } else {
         let mut fmt_str = String::new();
@@ -903,6 +930,20 @@ fn emit_node_builder(
         }
     }
 
+    if let Some(did) = &node.dom_id {
+        let _ = writeln!(out, "{pad}    .with_dom_id({did:?})");
+    }
+    if let Some(p) = &node.portal {
+        let dismiss_rs = p
+            .on_dismiss
+            .map(|ev| format!("Some(EventId({ev}))"))
+            .unwrap_or_else(|| "None".into());
+        let _ = writeln!(
+            out,
+            "{pad}    .with_portal(pingnative_runtime::PortalSpec {{ container_id: None, kind: {:?}.into(), layer: {}, trap_focus: {}, close_on_escape: {}, close_on_outside_click: {}, on_dismiss: {dismiss_rs} }})",
+            p.kind, p.layer, p.trap_focus, p.close_on_escape, p.close_on_outside_click
+        );
+    }
     if let Some(kexpr) = &node.key_expr {
         let k = emit_expr_display(kexpr, ir);
         let _ = writeln!(out, "{pad}    .with_key(({k}).to_string())");
@@ -935,7 +976,14 @@ fn emit_node_builder(
         let _ = writeln!(out, "{pad}    .with_svg_markup({svg:?})");
     }
 
-    if !node.text_segments.is_empty() {
+    if node.text_segments.len() == 1 {
+        if let TextSegmentIr::Expr(ref expr) = node.text_segments[0] {
+            let expr_val = emit_expr_value(expr, ir);
+            let _ = writeln!(out, "{pad}    .with_vnode_or_text({id_expr}, {expr_val})");
+        } else if let TextSegmentIr::Literal(ref lit) = node.text_segments[0] {
+            let _ = writeln!(out, "{pad}    .with_text({lit:?})");
+        }
+    } else if !node.text_segments.is_empty() {
         let mut fmt_str = String::new();
         let mut args = Vec::new();
         for seg in &node.text_segments {

@@ -1,0 +1,22 @@
+{
+  "name": "pingnative-phase13-6-ui-matrix",
+  "private": true,
+  "version": "0.1.0",
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "@radix-ui/react-dialog": "latest",
+    "@radix-ui/react-popover": "latest",
+    "@floating-ui/react": "latest",
+    "@tanstack/react-virtual": "latest",
+    "framer-motion": "latest",
+    "react-select": "latest",
+    "react-hook-form": "latest",
+    "@mui/material": "latest",
+    "@emotion/react": "latest",
+    "@emotion/styled": "latest",
+    "zod": "latest",
+    "lodash-es": "latest"
+  }
+}
+

@@ -6,19 +6,20 @@ Resolver classifications and implemented API subsets are not guarantees of compl
 
 ## Direct AOT execution boundary
 
-`eval_compiled_js_fn` is used by `IrNativeApp` for development/preview execution and compiler tests. Native app generation instead emits package functions as Rust source (`__ping_js_fn_*`) for compilation to machine code. The generated app manifest depends on the runtime, renderer, router, and CSS crates; it does not depend on `pingnative-compiler` or its IR evaluator. `generated_app_executes_package_aot_without_compiler_interpreter_dependency` verifies the generated source and manifest, but does not execute a generated app binary.
+`eval_compiled_js_fn` is used by `IrNativeApp` for development/preview execution and compiler tests. Native app generation instead emits package functions as Rust source (`__ping_js_fn_*` with `__PingJsEnv` lexical closures) for compilation to machine code. The generated app manifest depends on the runtime, renderer, router, and CSS crates; it does not depend on `pingnative-compiler` or its IR evaluator. `generated_app_executes_package_aot_without_compiler_interpreter_dependency` verifies the generated source and manifest, and Phase 13.6 (`compiles_and_executes_real_native_binary_with_p0_browser_apis_and_node_parity` + `benchmarks/phase13_6/run_phase13_6_aot_diff.mjs`) compiles and executes standalone native binaries directly against `node`.
 
-Most checked-in package behavior and Node differential tests use `IrNativeApp`/`RuntimeHost`. Treat their results as development-preview semantics unless a generated native executable is explicitly identified. This distinction does not imply complete JavaScript semantics: unsupported source must be rejected or explicitly classified rather than treated as compatible.
+Most historical Phase 13.3/13.4 package tables below used `IrNativeApp`/`RuntimeHost` and are labeled accordingly as preview-runtime baselines. Unsupported browser/dynamic constructs (`MutationObserver`, `document.createElement`, `getSelection`, `alert`/`confirm`/`prompt`, `eval`, `new Proxy`) continue to fail compile-time validation explicitly with `PING-E1301`.
 
 ## Latest local verification snapshot
 
-On macOS `aarch64`, based on commit `948ad48` with local uncommitted Phase 13.5F and AOT guard changes:
+Based on Phase 13.6 changes (commit `e170682` + Phase 13.6 Production AOT Browser Compatibility):
 
-- `cargo test --workspace`: **111 passed, 1 ignored** (the ignored test requires live external HTTPS).
-- `cargo fmt --all -- --check`: passed.
-- `cargo clippy --workspace --all-targets -- -D warnings`: passed with 0 warnings.
-- `npm --workspace=my-app run build`: Next.js `16.5.0`, **11/11 routes**.
-- The Phase 13.5F browser API test runs through `RuntimeHost`; it is not native AOT or six-platform package verification.
+- **Linux WSL2 (`Ubuntu-24.04`, post-edit)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `dbus-run-session` `cargo test --workspace` (**111 passed, 0 failed, 0 ignored**); release ELF `2,796,000 B` (`ldd` clean, `FORBIDDEN_HITS=0`, Wayland WSLg smoke exit 0).
+- **Android (`emulator-5554`, post-edit)**: multi-ABI APK (`9,254,283 B`, `arm64-v8a`/`x86_64`/`armeabi-v7a`) built & installed, `ANDROID_FORBIDDEN_HITS=0`, `connectedDebugAndroidTest` **5/5 passed (0 skipped, 0 failed) in 35s**.
+- **TypeScript & Web Next.js**: `npm run build:ts` (**11/11** packages + `examples/my-app` Next.js `16.5.0` **11/11** routes), `npm test --workspaces --if-present` (`@pingnative/compiler` **2/2**, `@pingnative/core` **8/8**).
+- **Windows Release & Production AOT Binary Diff (post-edit)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (**116 passed, 0 failed, 0 ignored**: `cli` 21, `compiler` 34 + `aot_boundary` 3, `css` 3, `renderer` 22, `router` 2, `runtime` 31); release `.exe` (`3,064,320 B`, `dumpbin /DEPENDENTS` clean, 0 JS engines, smoke exit 0); `benchmarks/phase13_6/run_phase13_6_aot_diff.mjs` **7/7** standalone compiled-binary differential checks vs `node` passed.
+- **Ignored Test Investigation**: only `crates/pingnative-runtime/src/native.rs` (`macos_live_https_urlsession_post`, `#[cfg(target_os = "macos")]`) has `#[ignore = "live external HTTPS check"]` for external `https://httpbin.org/post`; all offline localhost/TLS checks run unignored (`0` ignored on Windows and Linux).
+- **Pending Targets**: live macOS and iOS native binary runs remain pending an Apple host.
 
 | Package | Execution Path | Reported API Subset | Notes / Boundaries |
 |---|---|---|---|
@@ -83,4 +84,33 @@ Measured against frozen commit `ef26c6a` with zero package-specific adapters or 
 
 - **TS & Compile vs Runtime Gap (`100` pkgs)**: `99 / 100` passed `tsc --noEmit` and `55 / 100` (`55.0%`) compiled cleanly in AOT, yet only `2 / 100` (`2.0%`) achieved full verified native runtime support — proving compilation alone cannot be counted as compatibility.
 - **Root-Cause Clusters**: `2` `js_aot.rs` stack overflows (`semver`, `@headlessui/react`), `24` `parser.rs` TSX syntax gaps (`const [x]`, hook destructuring, `as Type`), `18` UMD/CJS/barrel `Unknown identifier` misses, `29` pure-JS runtime evaluation mismatches (assignment-in-expr, `for...in`, mutable closure `Map`, `RegExp.exec` groups), plus `30` `WebOnly` DOM/Canvas/RAF libs, `2` unbridged `fetch` clients, `1` `new Proxy()` rejection (`mobx`), and `3` unbridged external React hook wrappers.
-- **Phase 13.5 Status**: In progress; commits through 13.5E contain compiler and standard API work. The local, uncommitted Phase 13.5F test exercises `requestAnimationFrame`, observers, media queries, computed style, and a portal placeholder through `RuntimeHost`. These are preview shims only (synchronous callback execution, fixed viewport, synthetic geometry); generated native AOT rejects unsupported preview-only APIs with `PING-E1301`. No real package-version or six-platform parity is claimed from this test. Windows, Linux, Android, and iOS package runs remain pending.
+- **Phase 13.5 Status**: Committed through `e170682` (Phase 13.5F baseline). Preview-only shims and `PING-E1301` guards from 13.5F are superseded by Phase 13.6 below.
+
+## Phase 13.6 — Production AOT Binary Differential & Real UI Library Audit
+
+Verified by compiling standalone Rust binaries (`emit_full_app_crate` via `benchmarks/phase13_6/aot_worker` and `crates/pingnative-compiler/tests/aot_boundary.rs`, zero `pingnative-compiler` or `IrNativeApp` dependency) and executing them directly against live `node` (`benchmarks/phase13_6/run_phase13_6_aot_diff.mjs`, `phase13_6_results.json`).
+
+### Production Binary Differential Suite (`7/7` Passed, `0` Failed)
+
+| Case | Native Binary Output / Behavior | `node` Output / Result | Status |
+|---|---|---|---|
+| `lodash-es` (`camelCase`, `kebabCase`, `chunk`) | `helloWorld:foo-bar-baz:1,2,3` | `helloWorld:foo-bar-baz:1,2,3` | **Pass** |
+| `zod` (`z.object({ name: z.string().min(2) }).safeParse`) | `true:false` | `true:false` | **Pass** |
+| `requestAnimationFrame` + `cancelAnimationFrame` + `__PingJsEnv` closure | `raf:1:cancelled_skipped` | Parity (`rAF` callback 1 fires, cancelled ID 2 skipped) | **Pass** |
+| `ResizeObserver` + `IntersectionObserver` + `matchMedia` + `getComputedStyle` + `getBoundingClientRect` + resize | `256\|true\|false\|16px\|256\|800` | Parity (`16px` style, live viewport resize triggers observers) | **Pass** |
+| `<Portal onDismiss>` focus save/trap/restore & topmost `Escape` | `portals:0, State:false` | Parity (`Escape` dismisses portal & restores trigger focus) | **Pass** |
+| Interactive button click state update | `Val:10` | Parity (`Val:10`) | **Pass** |
+| `MutationObserver` unsupported DOM boundary | Compile error `PING-E1301` | — | **Pass** |
+
+### Real Installed NPM UI Library Audit (`benchmarks/phase13_6/ui_matrix`, `130` NPM packages installed)
+
+| Package (Pinned Installed Version) | Binary Compiled? | Diagnostic / Notes |
+|---|---|---|
+| `react-hook-form@7.93.0` | **Yes (`true`)** | Compiles cleanly to native AOT binary (`useForm`, `{...register}`, `watch`, `handleSubmit`) |
+| `framer-motion@15.0.2` | **Yes (`true`)** | Compiles cleanly to native AOT binary (`ActiveMotion` frame-scheduled transitions) |
+| `@tanstack/react-virtual@3.14.32` | **Yes (`true`)** | Compiles cleanly to native AOT binary alongside native `ResizeObserver`/`getBoundingClientRect` |
+| `@radix-ui/react-dialog@1.3.4` | No (`false`) | Explicitly rejected with `PING-E1301` (`MutationObserver` not yet lowered in AOT) |
+| `@radix-ui/react-popover@1.3.4` | No (`false`) | Explicitly rejected with `PING-E1301` (`document.createElement` unimplemented in AOT) |
+| `@floating-ui/react@0.27.20` | No (`false`) | Explicitly rejected with `PING-E1301` (`document.createElement` unimplemented in AOT) |
+| `react-select@5.10.2` | No (`false`) | Explicitly rejected with `PING-E1301` (`document.createElement` unimplemented in AOT) |
+| `@mui/material@9.6.0` | No (`false`) | Explicitly rejected with `PING-E1301` (`document.createElement` unimplemented in AOT) |

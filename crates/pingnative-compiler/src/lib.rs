@@ -2588,10 +2588,10 @@ export default function Page() {
             tree.children[0].text.as_deref(),
             Some("true | 640x360 | true:false | rgb(15, 23, 42):1280x800:true")
         );
-        // Verify `<Portal>` lowered into native fixed overlay container with portal child rendered
-        assert_eq!(tree.children[1].tag, "div");
-        assert!(tree.children[1].style.position_fixed);
-        assert_eq!(tree.children[1].style.z_index, 50);
+        // Verify `<Portal>` lowered into dedicated native portal overlay container (`PortalSpec`)
+        assert_eq!(tree.children[1].tag, "portal");
+        assert!(tree.children[1].portal.is_some());
+        assert_eq!(tree.children[1].portal.as_ref().unwrap().layer, 50);
         assert_eq!(
             tree.children[1].children[0].text.as_deref(),
             Some("ModalOverlayContent")

@@ -39,10 +39,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    match run(args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
+    let handle = thread::Builder::new()
+        .name("pingnative-main".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || run(args))
+        .expect("spawn 16 MiB CLI thread");
+    match handle.join() {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(err)) => {
             term_log::log_error(&format!("pingnative error: {err}"));
+            ExitCode::FAILURE
+        }
+        Err(_) => {
+            term_log::log_error("pingnative internal worker panicked");
             ExitCode::FAILURE
         }
     }
