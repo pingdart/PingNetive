@@ -1429,8 +1429,24 @@ pub fn js_typeof(val: &StateValue) -> &'static str {
         StateValue::Null => "object",
         StateValue::Bool(_) => "boolean",
         StateValue::Int(_) | StateValue::Float(_) => "number",
-        StateValue::Text(_) => "string",
-        StateValue::Array(_) | StateValue::Object(_) => "object",
+        StateValue::Text(t) => {
+            if t.starts_with("__pn_fn:")
+                || t.starts_with("__ping_fn__:")
+                || t.starts_with("__pn_builtin:")
+            {
+                "function"
+            } else {
+                "string"
+            }
+        }
+        StateValue::Array(_) => "object",
+        StateValue::Object(m) => {
+            if m.contains_key("__pn_bound_fn") {
+                "function"
+            } else {
+                "object"
+            }
+        }
     }
 }
 
@@ -1495,17 +1511,36 @@ pub fn js_math_call(method: &str, args: &[StateValue]) -> StateValue {
 /// Pure-Rust JS `Object.*` static methods (`keys`, `values`, `entries`, `assign`, `fromEntries`).
 pub fn js_object_call(method: &str, args: &[StateValue]) -> StateValue {
     match method {
-        "keys" => {
+        "keys" | "getOwnPropertyNames" => {
             let Some(StateValue::Object(map)) = args.first() else {
                 return StateValue::Array(Vec::new());
             };
-            StateValue::Array(map.keys().cloned().map(StateValue::Text).collect())
+            StateValue::Array(
+                map.keys()
+                    .filter(|k| {
+                        !k.starts_with("__pn_")
+                            && !k.starts_with("__cls")
+                            && k.as_str() != "__proto"
+                    })
+                    .cloned()
+                    .map(StateValue::Text)
+                    .collect(),
+            )
         }
         "values" => {
             let Some(StateValue::Object(map)) = args.first() else {
                 return StateValue::Array(Vec::new());
             };
-            StateValue::Array(map.values().cloned().collect())
+            StateValue::Array(
+                map.iter()
+                    .filter(|(k, _)| {
+                        !k.starts_with("__pn_")
+                            && !k.starts_with("__cls")
+                            && k.as_str() != "__proto"
+                    })
+                    .map(|(_, v)| v.clone())
+                    .collect(),
+            )
         }
         "entries" => {
             let Some(StateValue::Object(map)) = args.first() else {
@@ -1513,6 +1548,11 @@ pub fn js_object_call(method: &str, args: &[StateValue]) -> StateValue {
             };
             StateValue::Array(
                 map.iter()
+                    .filter(|(k, _)| {
+                        !k.starts_with("__pn_")
+                            && !k.starts_with("__cls")
+                            && k.as_str() != "__proto"
+                    })
                     .map(|(k, v)| StateValue::Array(vec![StateValue::Text(k.clone()), v.clone()]))
                     .collect(),
             )
@@ -1550,6 +1590,36 @@ pub fn js_object_call(method: &str, args: &[StateValue]) -> StateValue {
             };
             StateValue::Bool(m.contains_key(&k.display()))
         }
+        "create" => {
+            let mut out = match args.first() {
+                Some(StateValue::Object(proto)) => {
+                    let mut m = proto.clone();
+                    m.insert("__proto".into(), StateValue::Object(proto.clone()));
+                    m
+                }
+                _ => BTreeMap::new(),
+            };
+            if let Some(StateValue::Object(props)) = args.get(1) {
+                for (k, desc) in props {
+                    if let StateValue::Object(dm) = desc {
+                        if let Some(val) = dm.get("value") {
+                            out.insert(k.clone(), val.clone());
+                        }
+                    }
+                }
+            }
+            StateValue::Object(out)
+        }
+        "getPrototypeOf" => args
+            .first()
+            .and_then(|o| match o {
+                StateValue::Object(m) => m.get("__proto").cloned(),
+                _ => None,
+            })
+            .unwrap_or(StateValue::Null),
+        "freeze" | "seal" | "preventExtensions" => {
+            args.first().cloned().unwrap_or(StateValue::Null)
+        }
         _ => StateValue::Null,
     }
 }
@@ -1579,18 +1649,122 @@ pub fn js_array_from(arg: &StateValue) -> StateValue {
     }
 }
 
-/// Pure-Rust mini-RegExp engine for JS `RegExp.test()`, `String.replace()`, and `String.match()`.
+/// Pure-Rust mini-RegExp engine for JS `RegExp.test()`, `RegExp.exec()`, `String.replace()`, `String.split()`, and `String.match()`.
 pub fn js_regex_test(pattern: &str, flags: &str, input: &str) -> bool {
     let chars: Vec<char> = input.chars().collect();
-    let ast = parse_mini_regex(pattern);
+    let (ast, group_count) = parse_mini_regex_caps(pattern);
     let ci = flags.contains('i');
     let ml = flags.contains('m');
-    find_regex_match(&ast, &chars, 0, ci, ml).is_some()
+    let mut caps = vec![None; group_count];
+    find_regex_match_caps(&ast, &chars, 0, ci, ml, &mut caps).is_some()
+}
+
+pub fn js_regex_find_caps(
+    pattern: &str,
+    flags: &str,
+    input: &str,
+    from: usize,
+) -> Option<(usize, usize, Vec<Option<String>>)> {
+    let chars: Vec<char> = input.chars().collect();
+    let (ast, group_count) = parse_mini_regex_caps(pattern);
+    let ci = flags.contains('i');
+    let ml = flags.contains('m');
+    let mut caps = vec![None; group_count];
+    let (start, end) = find_regex_match_caps(&ast, &chars, from, ci, ml, &mut caps)?;
+    let cap_strs = caps
+        .into_iter()
+        .map(|opt| opt.map(|(cs, ce)| chars[cs..ce].iter().collect()))
+        .collect();
+    Some((start, end, cap_strs))
+}
+
+pub fn js_regex_exec(pattern: &str, flags: &str, input: &str) -> StateValue {
+    let Some((start, end, caps)) = js_regex_find_caps(pattern, flags, input, 0) else {
+        return StateValue::Null;
+    };
+    let full: String = input.chars().skip(start).take(end - start).collect();
+    let mut out = Vec::with_capacity(1 + caps.len());
+    out.push(StateValue::Text(full));
+    for c in caps {
+        out.push(c.map(StateValue::Text).unwrap_or(StateValue::Null));
+    }
+    StateValue::Array(out)
+}
+
+fn expand_regex_replacement(
+    replacement: &str,
+    chars: &[char],
+    start: usize,
+    end: usize,
+    caps: &[Option<(usize, usize)>],
+) -> String {
+    if !replacement.contains('$') {
+        return replacement.to_string();
+    }
+    let rb: Vec<char> = replacement.chars().collect();
+    let mut out = String::with_capacity(replacement.len());
+    let mut i = 0usize;
+    while i < rb.len() {
+        if rb[i] == '$' && i + 1 < rb.len() {
+            match rb[i + 1] {
+                '$' => {
+                    out.push('$');
+                    i += 2;
+                    continue;
+                }
+                '&' => {
+                    for &ch in &chars[start..end] {
+                        out.push(ch);
+                    }
+                    i += 2;
+                    continue;
+                }
+                '`' => {
+                    for &ch in &chars[..start] {
+                        out.push(ch);
+                    }
+                    i += 2;
+                    continue;
+                }
+                '\'' => {
+                    for &ch in &chars[end..] {
+                        out.push(ch);
+                    }
+                    i += 2;
+                    continue;
+                }
+                d if d.is_ascii_digit() => {
+                    let mut n = d.to_digit(10).unwrap() as usize;
+                    let mut consumed = 2usize;
+                    if i + 2 < rb.len() && rb[i + 2].is_ascii_digit() {
+                        let two = n * 10 + rb[i + 2].to_digit(10).unwrap() as usize;
+                        if two >= 1 && two <= caps.len() {
+                            n = two;
+                            consumed = 3;
+                        }
+                    }
+                    if n >= 1 && n <= caps.len() {
+                        if let Some((cs, ce)) = caps[n - 1] {
+                            for &ch in &chars[cs..ce] {
+                                out.push(ch);
+                            }
+                        }
+                        i += consumed;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(rb[i]);
+        i += 1;
+    }
+    out
 }
 
 pub fn js_regex_replace(input: &str, pattern: &str, flags: &str, replacement: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
-    let ast = parse_mini_regex(pattern);
+    let (ast, group_count) = parse_mini_regex_caps(pattern);
     let ci = flags.contains('i');
     let ml = flags.contains('m');
     let global = flags.contains('g');
@@ -1598,11 +1772,18 @@ pub fn js_regex_replace(input: &str, pattern: &str, flags: &str, replacement: &s
     let mut out = String::new();
     let mut pos = 0usize;
     while pos <= chars.len() {
-        if let Some((start, end)) = find_regex_match(&ast, &chars, pos, ci, ml) {
+        let mut caps = vec![None; group_count];
+        if let Some((start, end)) = find_regex_match_caps(&ast, &chars, pos, ci, ml, &mut caps) {
             for &ch in &chars[pos..start] {
                 out.push(ch);
             }
-            out.push_str(replacement);
+            out.push_str(&expand_regex_replacement(
+                replacement,
+                &chars,
+                start,
+                end,
+                &caps,
+            ));
             if !global {
                 for &ch in &chars[end..] {
                     out.push(ch);
@@ -1627,21 +1808,61 @@ pub fn js_regex_replace(input: &str, pattern: &str, flags: &str, replacement: &s
     out
 }
 
+pub fn js_regex_split(input: &str, pattern: &str, flags: &str) -> StateValue {
+    let chars: Vec<char> = input.chars().collect();
+    let (ast, group_count) = parse_mini_regex_caps(pattern);
+    let ci = flags.contains('i');
+    let ml = flags.contains('m');
+    let mut out = Vec::new();
+    let mut last_end = 0usize;
+    let mut pos = 0usize;
+    while pos <= chars.len() {
+        let mut caps = vec![None; group_count];
+        let Some((start, end)) = find_regex_match_caps(&ast, &chars, pos, ci, ml, &mut caps) else {
+            break;
+        };
+        if end == start && start == last_end && start < chars.len() {
+            pos += 1;
+            continue;
+        }
+        out.push(StateValue::Text(chars[last_end..start].iter().collect()));
+        for c in &caps {
+            out.push(
+                c.map(|(cs, ce)| StateValue::Text(chars[cs..ce].iter().collect()))
+                    .unwrap_or(StateValue::Null),
+            );
+        }
+        last_end = end;
+        pos = if end == start { end + 1 } else { end };
+    }
+    if last_end <= chars.len() {
+        out.push(StateValue::Text(chars[last_end..].iter().collect()));
+    }
+    StateValue::Array(out)
+}
+
 pub fn js_regex_match(input: &str, pattern: &str, flags: &str) -> StateValue {
     let chars: Vec<char> = input.chars().collect();
-    let ast = parse_mini_regex(pattern);
+    let (ast, group_count) = parse_mini_regex_caps(pattern);
     let ci = flags.contains('i');
     let ml = flags.contains('m');
     let global = flags.contains('g');
     let mut matches = Vec::new();
     let mut pos = 0usize;
     while pos <= chars.len() {
-        let Some((start, end)) = find_regex_match(&ast, &chars, pos, ci, ml) else {
+        let mut caps = vec![None; group_count];
+        let Some((start, end)) = find_regex_match_caps(&ast, &chars, pos, ci, ml, &mut caps) else {
             break;
         };
         let slice: String = chars[start..end].iter().collect();
         matches.push(StateValue::Text(slice));
         if !global {
+            for c in caps {
+                matches.push(
+                    c.map(|(cs, ce)| StateValue::Text(chars[cs..ce].iter().collect()))
+                        .unwrap_or(StateValue::Null),
+                );
+            }
             return StateValue::Array(matches);
         }
         pos = if end == start { end + 1 } else { end };
@@ -1657,6 +1878,14 @@ pub fn js_regex_match(input: &str, pattern: &str, flags: &str) -> StateValue {
 enum RxNode {
     Concat(Vec<RxNode>),
     Alt(Vec<RxNode>),
+    Group {
+        idx: usize, // 0 = non-capturing, 1+ = capture group index
+        inner: Box<RxNode>,
+    },
+    Lookahead {
+        positive: bool,
+        inner: Box<RxNode>,
+    },
     Repeat {
         inner: Box<RxNode>,
         min: usize,
@@ -1666,27 +1895,31 @@ enum RxNode {
     Any,
     Char(char),
     EscapeClass(char),
+    UnicodeClass(bool, String),
     CharClass {
         negated: bool,
         ranges: Vec<(char, char)>,
         escapes: Vec<char>,
+        unicode_classes: Vec<(bool, String)>,
     },
     AnchorStart,
     AnchorEnd,
     WordBoundary(bool),
 }
 
-fn parse_mini_regex(pattern: &str) -> RxNode {
+fn parse_mini_regex_caps(pattern: &str) -> (RxNode, usize) {
     let chars: Vec<char> = pattern.chars().collect();
     let mut idx = 0usize;
-    parse_rx_alt(&chars, &mut idx)
+    let mut groups = 0usize;
+    let ast = parse_rx_alt(&chars, &mut idx, &mut groups);
+    (ast, groups)
 }
 
-fn parse_rx_alt(chars: &[char], idx: &mut usize) -> RxNode {
-    let mut branches = vec![parse_rx_concat(chars, idx)];
+fn parse_rx_alt(chars: &[char], idx: &mut usize, groups: &mut usize) -> RxNode {
+    let mut branches = vec![parse_rx_concat(chars, idx, groups)];
     while *idx < chars.len() && chars[*idx] == '|' {
         *idx += 1;
-        branches.push(parse_rx_concat(chars, idx));
+        branches.push(parse_rx_concat(chars, idx, groups));
     }
     if branches.len() == 1 {
         branches.pop().unwrap()
@@ -1695,21 +1928,57 @@ fn parse_rx_alt(chars: &[char], idx: &mut usize) -> RxNode {
     }
 }
 
-fn parse_rx_concat(chars: &[char], idx: &mut usize) -> RxNode {
+fn parse_rx_concat(chars: &[char], idx: &mut usize, groups: &mut usize) -> RxNode {
     let mut nodes = Vec::new();
     while *idx < chars.len() {
         match chars[*idx] {
             ')' | '|' => break,
             '(' => {
                 *idx += 1;
-                if *idx + 1 < chars.len() && chars[*idx] == '?' && chars[*idx + 1] == ':' {
-                    *idx += 2;
-                }
-                let inner = parse_rx_alt(chars, idx);
+                let mut lookahead: Option<bool> = None;
+                let group_idx = if *idx + 1 < chars.len() && chars[*idx] == '?' {
+                    match chars[*idx + 1] {
+                        ':' => {
+                            *idx += 2;
+                            0
+                        }
+                        '=' => {
+                            *idx += 2;
+                            lookahead = Some(true);
+                            0
+                        }
+                        '!' => {
+                            *idx += 2;
+                            lookahead = Some(false);
+                            0
+                        }
+                        _ => {
+                            *groups += 1;
+                            *groups
+                        }
+                    }
+                } else {
+                    *groups += 1;
+                    *groups
+                };
+                let inner = parse_rx_alt(chars, idx, groups);
                 if *idx < chars.len() && chars[*idx] == ')' {
                     *idx += 1;
                 }
-                nodes.push(parse_rx_quantifier(chars, idx, inner));
+                let node = if let Some(pos_la) = lookahead {
+                    RxNode::Lookahead {
+                        positive: pos_la,
+                        inner: Box::new(inner),
+                    }
+                } else if group_idx > 0 {
+                    RxNode::Group {
+                        idx: group_idx,
+                        inner: Box::new(inner),
+                    }
+                } else {
+                    inner
+                };
+                nodes.push(parse_rx_quantifier(chars, idx, node));
             }
             '[' => {
                 let atom = parse_rx_char_class(chars, idx);
@@ -1728,22 +1997,7 @@ fn parse_rx_concat(chars: &[char], idx: &mut usize) -> RxNode {
                 nodes.push(parse_rx_quantifier(chars, idx, RxNode::Any));
             }
             '\\' => {
-                *idx += 1;
-                let atom = if *idx < chars.len() {
-                    let c = chars[*idx];
-                    *idx += 1;
-                    match c {
-                        'd' | 'D' | 'w' | 'W' | 's' | 'S' => RxNode::EscapeClass(c),
-                        'b' => RxNode::WordBoundary(true),
-                        'B' => RxNode::WordBoundary(false),
-                        'n' => RxNode::Char('\n'),
-                        'r' => RxNode::Char('\r'),
-                        't' => RxNode::Char('\t'),
-                        other => RxNode::Char(other),
-                    }
-                } else {
-                    RxNode::Char('\\')
-                };
+                let atom = parse_rx_backslash_atom(chars, idx);
                 nodes.push(parse_rx_quantifier(chars, idx, atom));
             }
             c => {
@@ -1753,6 +2007,139 @@ fn parse_rx_concat(chars: &[char], idx: &mut usize) -> RxNode {
         }
     }
     RxNode::Concat(nodes)
+}
+
+fn parse_rx_hex_char(chars: &[char], idx: &mut usize) -> Option<char> {
+    if *idx >= chars.len() {
+        return None;
+    }
+    match chars[*idx] {
+        'n' => {
+            *idx += 1;
+            Some('\n')
+        }
+        'r' => {
+            *idx += 1;
+            Some('\r')
+        }
+        't' => {
+            *idx += 1;
+            Some('\t')
+        }
+        '0' => {
+            *idx += 1;
+            Some('\0')
+        }
+        'x' => {
+            *idx += 1;
+            if *idx + 2 <= chars.len() {
+                let hex: String = chars[*idx..*idx + 2].iter().collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    *idx += 2;
+                    return char::from_u32(code);
+                }
+            }
+            Some('x')
+        }
+        'u' => {
+            *idx += 1;
+            if *idx < chars.len() && chars[*idx] == '{' {
+                *idx += 1;
+                let start = *idx;
+                while *idx < chars.len() && chars[*idx] != '}' && chars[*idx].is_ascii_hexdigit() {
+                    *idx += 1;
+                }
+                let hex: String = chars[start..*idx].iter().collect();
+                if *idx < chars.len() && chars[*idx] == '}' {
+                    *idx += 1;
+                }
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        return Some(ch);
+                    }
+                }
+            } else if *idx + 4 <= chars.len() {
+                let hex: String = chars[*idx..*idx + 4].iter().collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                    *idx += 4;
+                    if let Some(ch) = char::from_u32(code) {
+                        return Some(ch);
+                    }
+                }
+            }
+            Some('u')
+        }
+        other => {
+            *idx += 1;
+            Some(other)
+        }
+    }
+}
+
+fn parse_rx_unicode_prop(chars: &[char], idx: &mut usize) -> Option<(bool, String)> {
+    if *idx >= chars.len() {
+        return None;
+    }
+    let positive = match chars[*idx] {
+        'p' => true,
+        'P' => false,
+        _ => return None,
+    };
+    if *idx + 1 >= chars.len() || chars[*idx + 1] != '{' {
+        return None;
+    }
+    let mut j = *idx + 2;
+    let mut name = String::new();
+    while j < chars.len() && chars[j] != '}' {
+        name.push(chars[j]);
+        j += 1;
+    }
+    if j < chars.len() && chars[j] == '}' {
+        *idx = j + 1;
+        return Some((positive, name));
+    }
+    None
+}
+
+fn parse_rx_backslash_atom(chars: &[char], idx: &mut usize) -> RxNode {
+    *idx += 1; // skip '\'
+    if *idx >= chars.len() {
+        return RxNode::Char('\\');
+    }
+    if let Some((pos, name)) = parse_rx_unicode_prop(chars, idx) {
+        return RxNode::UnicodeClass(pos, name);
+    }
+    let c = chars[*idx];
+    match c {
+        'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+            *idx += 1;
+            RxNode::EscapeClass(c)
+        }
+        'b' => {
+            *idx += 1;
+            RxNode::WordBoundary(true)
+        }
+        'B' => {
+            *idx += 1;
+            RxNode::WordBoundary(false)
+        }
+        _ => RxNode::Char(parse_rx_hex_char(chars, idx).unwrap_or('\\')),
+    }
+}
+
+fn rx_char_matches_unicode(ch: char, positive: bool, name: &str) -> bool {
+    let base = match name {
+        "L" | "Letter" => ch.is_alphabetic(),
+        "Ll" | "Lowercase_Letter" => ch.is_lowercase(),
+        "Lu" | "Uppercase_Letter" => ch.is_uppercase(),
+        "Lt" | "Titlecase_Letter" => ch.is_uppercase(),
+        "N" | "Number" | "Nd" | "Decimal_Number" => ch.is_numeric(),
+        "Z" | "Separator" | "Zs" | "Space_Separator" => ch.is_whitespace(),
+        "P" | "Punctuation" => ch.is_ascii_punctuation(),
+        "S" | "Symbol" => !ch.is_alphanumeric() && !ch.is_whitespace() && !ch.is_control(),
+        _ => false,
+    };
+    base == positive
 }
 
 fn parse_rx_char_class(chars: &[char], idx: &mut usize) -> RxNode {
@@ -1765,24 +2152,37 @@ fn parse_rx_char_class(chars: &[char], idx: &mut usize) -> RxNode {
     };
     let mut ranges = Vec::new();
     let mut escapes = Vec::new();
+    let mut unicode_classes = Vec::new();
     let mut first = true;
     while *idx < chars.len() && (first || chars[*idx] != ']') {
         first = false;
         if chars[*idx] == '\\' && *idx + 1 < chars.len() {
             *idx += 1;
+            if let Some((pos, name)) = parse_rx_unicode_prop(chars, idx) {
+                unicode_classes.push((pos, name));
+                continue;
+            }
             let ec = chars[*idx];
-            *idx += 1;
             if matches!(ec, 'd' | 'D' | 'w' | 'W' | 's' | 'S') {
+                *idx += 1;
                 escapes.push(ec);
                 continue;
             }
-            let c = match ec {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                o => o,
-            };
-            ranges.push((c, c));
+            let c = parse_rx_hex_char(chars, idx).unwrap_or('\\');
+            if *idx + 1 < chars.len() && chars[*idx] == '-' && chars[*idx + 1] != ']' {
+                *idx += 1;
+                let end = if chars[*idx] == '\\' && *idx + 1 < chars.len() {
+                    *idx += 1;
+                    parse_rx_hex_char(chars, idx).unwrap_or('\\')
+                } else {
+                    let ec2 = chars[*idx];
+                    *idx += 1;
+                    ec2
+                };
+                ranges.push((c.min(end), c.max(end)));
+            } else {
+                ranges.push((c, c));
+            }
             continue;
         }
         let start = chars[*idx];
@@ -1791,9 +2191,7 @@ fn parse_rx_char_class(chars: &[char], idx: &mut usize) -> RxNode {
             *idx += 1;
             let end = if chars[*idx] == '\\' && *idx + 1 < chars.len() {
                 *idx += 1;
-                let ec = chars[*idx];
-                *idx += 1;
-                ec
+                parse_rx_hex_char(chars, idx).unwrap_or('\\')
             } else {
                 let ec = chars[*idx];
                 *idx += 1;
@@ -1811,6 +2209,7 @@ fn parse_rx_char_class(chars: &[char], idx: &mut usize) -> RxNode {
         negated,
         ranges,
         escapes,
+        unicode_classes,
     }
 }
 
@@ -1913,18 +2312,21 @@ fn rx_char_eq(a: char, b: char, ci: bool) -> bool {
     }
 }
 
-fn find_regex_match(
+fn find_regex_match_caps(
     node: &RxNode,
     chars: &[char],
     from: usize,
     ci: bool,
     ml: bool,
+    caps: &mut Vec<Option<(usize, usize)>>,
 ) -> Option<(usize, usize)> {
     for start in from..=chars.len() {
         let mut steps = 0usize;
-        if let Some(end) = eval_rx_at(node, chars, start, ci, ml, &mut steps) {
+        let saved = caps.clone();
+        if let Some(end) = eval_rx_at(node, chars, start, ci, ml, &mut steps, caps) {
             return Some((start, end));
         }
+        *caps = saved;
     }
     None
 }
@@ -1936,16 +2338,48 @@ fn eval_rx_at(
     ci: bool,
     ml: bool,
     steps: &mut usize,
+    caps: &mut Vec<Option<(usize, usize)>>,
 ) -> Option<usize> {
     *steps += 1;
     if *steps > 50_000 {
         return None;
     }
     match node {
-        RxNode::Concat(items) => eval_rx_seq(items, chars, pos, ci, ml, steps),
-        RxNode::Alt(branches) => branches
-            .iter()
-            .find_map(|b| eval_rx_at(b, chars, pos, ci, ml, steps)),
+        RxNode::Concat(items) => eval_rx_seq(items, chars, pos, ci, ml, steps, caps),
+        RxNode::Alt(branches) => {
+            for b in branches {
+                let saved = caps.clone();
+                if let Some(end) = eval_rx_at(b, chars, pos, ci, ml, steps, caps) {
+                    return Some(end);
+                }
+                *caps = saved;
+            }
+            None
+        }
+        RxNode::Group { idx, inner } => {
+            let saved = caps.clone();
+            if let Some(end) = eval_rx_at(inner, chars, pos, ci, ml, steps, caps) {
+                if *idx > 0 && *idx <= caps.len() {
+                    caps[*idx - 1] = Some((pos, end));
+                }
+                Some(end)
+            } else {
+                *caps = saved;
+                None
+            }
+        }
+        RxNode::Lookahead { positive, inner } => {
+            let mut probe_caps = caps.clone();
+            let matched = eval_rx_at(inner, chars, pos, ci, ml, steps, &mut probe_caps).is_some();
+            if matched == *positive {
+                if *positive {
+                    *caps = probe_caps;
+                }
+                Some(pos)
+            } else {
+                None
+            }
+        }
         RxNode::AnchorStart => {
             let ok = pos == 0 || (ml && pos > 0 && chars[pos - 1] == '\n');
             ok.then_some(pos)
@@ -1964,16 +2398,23 @@ fn eval_rx_at(
         RxNode::EscapeClass(e) => {
             (pos < chars.len() && rx_char_matches_escape(chars[pos], *e)).then_some(pos + 1)
         }
+        RxNode::UnicodeClass(positive, name) => (pos < chars.len()
+            && rx_char_matches_unicode(chars[pos], *positive, name))
+        .then_some(pos + 1),
         RxNode::CharClass {
             negated,
             ranges,
             escapes,
+            unicode_classes,
         } => {
             if pos >= chars.len() {
                 return None;
             }
             let ch = chars[pos];
-            let mut matched = escapes.iter().any(|&e| rx_char_matches_escape(ch, e));
+            let mut matched = escapes.iter().any(|&e| rx_char_matches_escape(ch, e))
+                || unicode_classes
+                    .iter()
+                    .any(|(p, name)| rx_char_matches_unicode(ch, *p, name));
             if !matched {
                 matched = ranges.iter().any(|&(lo, hi)| {
                     if ci {
@@ -1986,7 +2427,9 @@ fn eval_rx_at(
             }
             (matched != *negated).then_some(pos + 1)
         }
-        RxNode::Repeat { .. } => eval_rx_seq(std::slice::from_ref(node), chars, pos, ci, ml, steps),
+        RxNode::Repeat { .. } => {
+            eval_rx_seq(std::slice::from_ref(node), chars, pos, ci, ml, steps, caps)
+        }
     }
 }
 
@@ -1997,6 +2440,7 @@ fn eval_rx_seq(
     ci: bool,
     ml: bool,
     steps: &mut usize,
+    caps: &mut Vec<Option<(usize, usize)>>,
 ) -> Option<usize> {
     *steps += 1;
     if *steps > 50_000 {
@@ -2012,39 +2456,58 @@ fn eval_rx_seq(
         greedy,
     } = first
     {
-        let mut endpoints = vec![pos];
+        type RxCaps = Vec<Option<(usize, usize)>>;
+        let mut states: Vec<(usize, RxCaps)> = vec![(pos, caps.clone())];
         let limit = max.unwrap_or(chars.len() - pos + 1);
         for _ in 0..limit {
-            let cur = *endpoints.last().unwrap();
-            let Some(next) = eval_rx_at(inner, chars, cur, ci, ml, steps) else {
+            let (cur, cur_caps) = states.last().unwrap().clone();
+            let mut next_caps = cur_caps;
+            let Some(next) = eval_rx_at(inner, chars, cur, ci, ml, steps, &mut next_caps) else {
                 break;
             };
-            endpoints.push(next);
+            states.push((next, next_caps));
             if next == cur {
                 break;
             }
         }
-        if endpoints.len() - 1 < *min {
+        if states.len() - 1 < *min {
             return None;
         }
-        let valid_range = *min..endpoints.len();
+        let valid_range = *min..states.len();
         if *greedy {
             for k in valid_range.rev() {
-                if let Some(end) = eval_rx_seq(rest, chars, endpoints[k], ci, ml, steps) {
+                let mut branch_caps = states[k].1.clone();
+                if let Some(end) =
+                    eval_rx_seq(rest, chars, states[k].0, ci, ml, steps, &mut branch_caps)
+                {
+                    *caps = branch_caps;
                     return Some(end);
                 }
             }
         } else {
             for k in valid_range {
-                if let Some(end) = eval_rx_seq(rest, chars, endpoints[k], ci, ml, steps) {
+                let mut branch_caps = states[k].1.clone();
+                if let Some(end) =
+                    eval_rx_seq(rest, chars, states[k].0, ci, ml, steps, &mut branch_caps)
+                {
+                    *caps = branch_caps;
                     return Some(end);
                 }
             }
         }
         None
     } else {
-        let next = eval_rx_at(first, chars, pos, ci, ml, steps)?;
-        eval_rx_seq(rest, chars, next, ci, ml, steps)
+        let saved = caps.clone();
+        let Some(next) = eval_rx_at(first, chars, pos, ci, ml, steps, caps) else {
+            *caps = saved;
+            return None;
+        };
+        if let Some(end) = eval_rx_seq(rest, chars, next, ci, ml, steps, caps) {
+            Some(end)
+        } else {
+            *caps = saved;
+            None
+        }
     }
 }
 
@@ -2142,5 +2605,37 @@ mod tests {
 
         let rnd = js_crypto_get_random_values(&StateValue::Int(16));
         assert_eq!(rnd.items().len(), 16);
+    }
+
+    #[test]
+    fn regex_captures_lookahead_and_replacement_match_ecmascript() {
+        assert_eq!(
+            js_regex_replace("a+b.c?", "[.*+?^${}()|[\\]\\\\]", "g", "\\$&"),
+            "a\\+b\\.c\\?"
+        );
+        assert_eq!(
+            js_regex_replace("helloWorld", "([a-z])([A-Z])", "g", "$1-$2"),
+            "hello-World"
+        );
+        assert_eq!(
+            js_regex_exec("(\\d+)([a-z]+)", "i", "2d"),
+            StateValue::Array(vec![
+                StateValue::Text("2d".into()),
+                StateValue::Text("2".into()),
+                StateValue::Text("d".into()),
+            ])
+        );
+        assert_eq!(
+            js_regex_split("foo-bar_baz", "[-_]+", ""),
+            StateValue::Array(vec![
+                StateValue::Text("foo".into()),
+                StateValue::Text("bar".into()),
+                StateValue::Text("baz".into()),
+            ])
+        );
+        assert_eq!(
+            js_typeof(&StateValue::Text("__ping_fn__:4".into())),
+            "function"
+        );
     }
 }

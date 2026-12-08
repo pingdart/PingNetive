@@ -5931,10 +5931,12 @@ impl<'a> Parser<'a> {
                                             if let StateValue::Object(obj) = v {
                                                 let mut ns = BTreeMap::new();
                                                 for (k, val) in obj {
-                                                    if let Some(fid) = val
-                                                        .display()
-                                                        .strip_prefix("__pn_fn:")
-                                                        .and_then(|s| s.split(':').next())
+                                                    let s = val.display();
+                                                    let raw_fid = s
+                                                        .strip_prefix("__ping_fn__:")
+                                                        .or_else(|| s.strip_prefix("__pn_fn:"));
+                                                    if let Some(fid) = raw_fid
+                                                        .and_then(|r| r.split([':', '@']).next())
                                                         .and_then(|n| n.parse::<usize>().ok())
                                                     {
                                                         ns.insert(
@@ -5974,10 +5976,12 @@ impl<'a> Parser<'a> {
                                             if let StateValue::Object(obj) = v {
                                                 let mut ns = BTreeMap::new();
                                                 for (k, val) in obj {
-                                                    if let Some(fid) = val
-                                                        .display()
-                                                        .strip_prefix("__pn_fn:")
-                                                        .and_then(|s| s.split(':').next())
+                                                    let s = val.display();
+                                                    let raw_fid = s
+                                                        .strip_prefix("__ping_fn__:")
+                                                        .or_else(|| s.strip_prefix("__pn_fn:"));
+                                                    if let Some(fid) = raw_fid
+                                                        .and_then(|r| r.split([':', '@']).next())
                                                         .and_then(|n| n.parse::<usize>().ok())
                                                     {
                                                         ns.insert(

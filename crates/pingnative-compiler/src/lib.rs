@@ -2056,4 +2056,176 @@ export default function Page() {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn phase_13_5c_js_semantics_closures_aliases_regex_and_destructuring() {
+        use std::fs;
+        let dir = std::env::temp_dir().join("pingnative_phase13_5c_semantics");
+        let _ = fs::remove_dir_all(&dir);
+        let mod_dir = dir.join("node_modules");
+        for p in [
+            "alias-mut",
+            "regex-case",
+            "curried-colors",
+            "deep-eq",
+            "url-destruct",
+        ] {
+            fs::create_dir_all(mod_dir.join(p)).unwrap();
+        }
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"p135c","dependencies":{"alias-mut":"1.0.0","regex-case":"1.0.0","curried-colors":"1.0.0","deep-eq":"1.0.0","url-destruct":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        // 1. Mutable aliases (`t = t[k] = ...`, `Map.get().push()`, expr assignments, `~idx`)
+        fs::write(
+            mod_dir.join("alias-mut/package.json"),
+            r#"{"name":"alias-mut","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("alias-mut/index.mjs"),
+            r#"
+export function setNested(obj, path, val) {
+  var keys = path.split("."), i = 0, l = keys.length, t = obj, k;
+  while (i < l) {
+    k = "" + keys[i++];
+    t = t[k] = (i === l) ? val : (keys[i] * 0 !== 0) ? {} : [];
+  }
+  return obj;
+}
+export function emitCount(events, type, item) {
+  var list = events.get(type);
+  if (!list) events.set(type, [item]);
+  else list.push(item);
+  return events.get(type).length;
+}
+export function testAliasMap() {
+  var events = new Map();
+  emitCount(events, "hit", 10);
+  return emitCount(events, "hit", 20);
+}
+export function checkBitNot(s, sub) {
+  return ~s.indexOf(sub) ? 1 : 0;
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. Unicode regex `\p{Ll}`/`\p{Lu}`/`\p{L}`, lookahead, captures `$1`, `split(rx)`, callback `replace`, `toLocaleLowerCase`
+        fs::write(
+            mod_dir.join("regex-case/package.json"),
+            r#"{"name":"regex-case","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("regex-case/index.mjs"),
+            r#"
+const RE_LU = /([\p{Ll}\d])(\p{Lu})/gu;
+export function toCamel(s) {
+  var out = s.replace(RE_LU, "$1\0$2").replace(/[^\p{L}\d]+/giu, " ").trim();
+  var parts = out.split(/\s+|\0/g);
+  return parts.map(function (w, i) {
+    var lo = w.toLocaleLowerCase("en-US");
+    return i === 0 ? lo : lo.charAt(0).toLocaleUpperCase("en-US") + lo.slice(1);
+  }).join("");
+}
+"#,
+        )
+        .unwrap();
+
+        // 3. Curried closure specialization with hoisted `function wrap` + `module.exports`
+        fs::write(
+            mod_dir.join("curried-colors/package.json"),
+            r#"{"name":"curried-colors","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("curried-colors/index.js"),
+            r#"
+const api = { red: wrap("[r]", "[/r]") };
+function wrap(a, b) {
+  return function (s) { return a + s + b; };
+}
+module.exports = api;
+"#,
+        )
+        .unwrap();
+
+        // 4. `.constructor` + `Object.prototype.hasOwnProperty.call`
+        fs::write(
+            mod_dir.join("deep-eq/package.json"),
+            r#"{"name":"deep-eq","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("deep-eq/index.js"),
+            r#"
+module.exports = function eqObj(a, b) {
+  if (a === b) return true;
+  if (a.constructor === RegExp) return false;
+  var keys = Object.keys(a);
+  for (var i = keys.length; i-- !== 0;) {
+    if (!Object.prototype.hasOwnProperty.call(b, keys[i])) return false;
+    if (a[keys[i]] !== b[keys[i]]) return false;
+  }
+  return keys.length === Object.keys(b).length;
+};
+"#,
+        )
+        .unwrap();
+
+        // 5. Array destructuring with sparse commas & defaults + regex captures + String.at
+        fs::write(
+            mod_dir.join("url-destruct/package.json"),
+            r#"{"name":"url-destruct","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("url-destruct/index.mjs"),
+            r#"
+export function pickUrl(s) {
+  const [, proto = "", host = ""] = s.match(/^([a-z]+:)?\/\/([^/]*)/) || [];
+  return proto + "::" + host + "::" + s.at(-1);
+}
+"#,
+        )
+        .unwrap();
+
+        let app_dir = dir.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let page = app_dir.join("page.tsx");
+        fs::write(
+            &page,
+            r#"
+import { setNested, testAliasMap, checkBitNot } from "alias-mut";
+import { toCamel } from "regex-case";
+import colors from "curried-colors";
+import eqObj from "deep-eq";
+import { pickUrl } from "url-destruct";
+export default function Page() {
+  const o2 = setNested({ a: 1 }, "user.role", "admin");
+  const c2 = testAliasMap();
+  const b = checkBitNot("hello", "ell");
+  const camel = toCamel("hello_worldCamel");
+  const col = colors.red("ok");
+  const e1 = String(eqObj({ a: 1 }, { a: 2 }));
+  const e2 = String(eqObj({ a: 1 }, { a: 1 }));
+  const u = pickUrl("https://ping.dev");
+  return <view><text>{o2.user.role}:{c2}:{b}:{camel}:{typeof colors.red}:{col}:{e1}:{e2}:{u}</text></view>;
+}
+"#,
+        )
+        .unwrap();
+
+        let ir = compile_tsx_file(&page).expect("Phase 13.5C JS semantics test must compile");
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        assert_eq!(
+            host.tree().children[0].text.as_deref(),
+            Some("admin:2:1:helloWorldCamel:function:[r]ok[/r]:false:true:https:::ping.dev::v")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
