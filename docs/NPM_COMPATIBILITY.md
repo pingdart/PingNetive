@@ -2,6 +2,12 @@
 
 Developers use standard `npm install <package>` and original imports. Packages fall into one of four classifications managed by `resolver.rs`, `js_aot.rs`, and `adapters.rs`.
 
+## Direct AOT execution boundary
+
+`eval_compiled_js_fn` is used by `IrNativeApp` for development/preview execution and compiler tests. Native app generation instead emits each supported package function as Rust source (`__ping_js_fn_*`) for compilation to machine code. The generated app manifest depends on the runtime, renderer, router, and CSS crates; it does not depend on `pingnative-compiler` or its IR evaluator. This is covered by `generated_app_executes_package_aot_without_compiler_interpreter_dependency`.
+
+This boundary does not imply complete JavaScript semantics: unsupported source must still be rejected or explicitly classified rather than treated as compatible.
+
 | Package | Execution Path | Implemented Native Scope | Notes / Boundaries |
 |---|---|---|---|
 | `react` / `next` | Core Compiler & Runtime | Component IR, `useState`, `useEffect`, `useMemo`, `useRef`, `useRouter`, `<Link>`, `<img>` | Unsupported dynamic patterns rejected at compile time |
