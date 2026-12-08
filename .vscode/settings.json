@@ -1,0 +1,16 @@
+{
+  "[objective-c]": {
+    "C_Cpp.errorSquiggles": "disabled"
+  },
+  "[c]": {
+    "C_Cpp.errorSquiggles": "disabled"
+  },
+  "C_Cpp.errorSquiggles": "disabledIfIncludesNotFound",
+  "C_Cpp.intelliSenseEngine": "disabled",
+  "files.watcherExclude": {
+    "**/target/**": true,
+    "**/.next/**": true,
+    "**/.pingnative/**": true,
+    "**/node_modules/**": true
+  }
+}

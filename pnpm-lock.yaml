@@ -19,7 +19,7 @@ importers:
         version: link:../../packages/core
       '@pingnative/next':
         specifier: file:../../packages/next
-        version: file:packages/next(next@16.5.0(@types/node@22.20.7)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        version: link:../../packages/next
       next:
         specifier: ^16.5.0
         version: 16.5.0(@types/node@22.20.7)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -130,6 +130,10 @@ importers:
       react-dom:
         specifier: ^19.0.0
         version: 19.3.1(react@19.3.1)
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.0
+        version: 22.20.7
 
   packages/renderer: {}
 
@@ -428,13 +432,6 @@ packages:
   '@pingnative/cli@file:packages/cli':
     resolution: {directory: packages/cli, type: directory}
     hasBin: true
-
-  '@pingnative/next@file:packages/next':
-    resolution: {directory: packages/next, type: directory}
-    peerDependencies:
-      next: ^15.0.0 || ^16.0.0
-      react: ^19.0.0
-      react-dom: ^19.0.0
 
   '@swc/helpers@0.5.24':
     resolution: {integrity: sha512-6tcXo4kA8HgGO7AVmawB57RYi/piBPYVHVcO6dXjX+SZw8GoHmi262sp4v2Ha2kNP9Cx84qei27yT+fjS1lxgg==}
@@ -1067,12 +1064,6 @@ snapshots:
       '@pingnative/renderer': link:packages/renderer
       '@pingnative/router': link:packages/router
       '@pingnative/runtime': link:packages/runtime
-
-  '@pingnative/next@file:packages/next(next@16.5.0(@types/node@22.20.7)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
-    dependencies:
-      next: 16.5.0(@types/node@22.20.7)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      react: 19.3.1
-      react-dom: 19.3.1(react@19.3.1)
 
   '@swc/helpers@0.5.24': {}
 

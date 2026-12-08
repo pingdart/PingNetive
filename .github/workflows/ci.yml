@@ -18,7 +18,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libcairo2 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 \
             libfontconfig1 libx11-6 libwayland-client0 libxkbcommon0 \
-            libsecret-1-0 libssl3 libdbus-1-3 \
+            libsecret-1-0 gnome-keyring libssl3 libdbus-1-3 \
             dbus-x11 xvfb weston gzip rpm
 
       - name: Install Rust toolchain
@@ -33,7 +33,10 @@ jobs:
 
       - name: Run Rust workspace tests on Linux (under Xvfb & dbus-run-session)
         run: |
-          dbus-run-session -- xvfb-run -a cargo test --workspace
+          dbus-run-session -- xvfb-run -a bash -lc '
+            eval "$(printf "\n" | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null || true)"
+            cargo test --workspace
+          '
           cargo run -p pingnative-cli -- doctor
           cargo run -p pingnative-cli -- check --app examples/my-app
           cargo run -p pingnative-cli -- migrate --app examples/my-app --dry-run

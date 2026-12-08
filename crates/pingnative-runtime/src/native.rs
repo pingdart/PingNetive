@@ -1581,7 +1581,7 @@ impl NativeRuntime {
         Err("UNAVAILABLE: Encrypted secure storage directory is not initialized (refusing plaintext fallback)".into())
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     fn secure_entry_path(&self, key: &str) -> Result<PathBuf, String> {
         let dir = self.resolve_secure_dir()?;
         let trimmed = key.trim();

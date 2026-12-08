@@ -1,6 +1,10 @@
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include <dlfcn.h>
 #include <math.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -712,6 +716,10 @@ static void pn_wl_ptr_axis(void *d, void *p, uint32_t t, uint32_t axis, int32_t 
         st->dirty = 1;
     }
 }
+static void pn_wl_ptr_frame(void *d, void *p) { (void)d; (void)p; }
+static void pn_wl_ptr_axis_source(void *d, void *p, uint32_t src) { (void)d; (void)p; (void)src; }
+static void pn_wl_ptr_axis_stop(void *d, void *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
+static void pn_wl_ptr_axis_discrete(void *d, void *p, uint32_t axis, int32_t disc) { (void)d; (void)p; (void)axis; (void)disc; }
 
 static void pn_wl_kbd_keymap(void *d, void *k, uint32_t fmt, int32_t fd, uint32_t sz) {
     (void)k;
@@ -763,29 +771,35 @@ static void pn_wl_kbd_mods(void *d, void *k, uint32_t ser, uint32_t dep, uint32_
         st->xkb_state_update_mask(st->xkb_state, dep, lat, lck, 0, 0, grp);
     }
 }
+static void pn_wl_kbd_repeat_info(void *d, void *k, int32_t rate, int32_t delay) { (void)d; (void)k; (void)rate; (void)delay; }
 
 static void pn_wl_seat_caps(void *d, void *seat, uint32_t caps) {
     PnWaylandState *st = (PnWaylandState *)d;
     if (!st || !st->proxy_marshal_constructor || !st->proxy_add_listener) return;
     if ((caps & 1u) && !st->pointer && st->iface_pointer) {
         st->pointer = st->proxy_marshal_constructor(seat, 0 /* get_pointer */, st->iface_pointer, NULL);
-        static void (*ptr_l[5])(void) = {
+        static void (*ptr_l[9])(void) = {
             (void (*)(void))pn_wl_ptr_enter,
             (void (*)(void))pn_wl_ptr_leave,
             (void (*)(void))pn_wl_ptr_motion,
             (void (*)(void))pn_wl_ptr_button,
             (void (*)(void))pn_wl_ptr_axis,
+            (void (*)(void))pn_wl_ptr_frame,
+            (void (*)(void))pn_wl_ptr_axis_source,
+            (void (*)(void))pn_wl_ptr_axis_stop,
+            (void (*)(void))pn_wl_ptr_axis_discrete,
         };
         if (st->pointer) st->proxy_add_listener(st->pointer, ptr_l, st);
     }
     if ((caps & 2u) && !st->keyboard && st->iface_keyboard) {
         st->keyboard = st->proxy_marshal_constructor(seat, 1 /* get_keyboard */, st->iface_keyboard, NULL);
-        static void (*kbd_l[5])(void) = {
+        static void (*kbd_l[6])(void) = {
             (void (*)(void))pn_wl_kbd_keymap,
             (void (*)(void))pn_wl_kbd_enter,
             (void (*)(void))pn_wl_kbd_leave,
             (void (*)(void))pn_wl_kbd_key,
             (void (*)(void))pn_wl_kbd_mods,
+            (void (*)(void))pn_wl_kbd_repeat_info,
         };
         if (st->keyboard) st->proxy_add_listener(st->keyboard, kbd_l, st);
     }
@@ -984,7 +998,7 @@ static void pn_linux_atspi_register(const char *app_name) {
         void *conn = bus_get(0 /* DBUS_BUS_SESSION */, &derr);
         if (conn) {
             char svc[128];
-            snprintf(svc, sizeof(svc), "org.pingnative.a11y.%d", (int)getpid());
+            snprintf(svc, sizeof(svc), "org.pingnative.a11y.p%d", (int)getpid());
             (void)app_name;
             bus_req(conn, svc, 0, &derr);
         }

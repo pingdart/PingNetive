@@ -39,6 +39,7 @@ pub struct DesktopShellApp {
 }
 
 impl DesktopShellApp {
+    #[allow(dead_code)]
     pub fn from_app_dir(app_dir: PathBuf, manifest: &RouteManifest) -> Result<Self, String> {
         Self::build(Some(app_dir), manifest, CompileTarget::current_host())
     }

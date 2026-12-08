@@ -8,7 +8,7 @@ use crate::{DrawCommand, PingEngine};
 use pingnative_runtime::NativeApp;
 
 #[cfg(target_os = "linux")]
-use crate::svg::{parse_svg, SvgPrimitive};
+use crate::svg::{parse_svg_primitives, SvgPrimitive};
 #[cfg(target_os = "linux")]
 use pingnative_css::Color;
 #[cfg(target_os = "linux")]
@@ -262,50 +262,42 @@ extern "C" {
 
 #[cfg(target_os = "linux")]
 fn draw_svg_cairo(cr: *mut c_void, x: f32, y: f32, w: f32, h: f32, markup: &str) {
-    let parsed = parse_svg(markup);
-    let scale_x = w / parsed.view_width.max(1.0);
-    let scale_y = h / parsed.view_height.max(1.0);
-    let scale = scale_x.min(scale_y);
-    let map_x = |px: f32| x + px * scale_x;
-    let map_y = |py: f32| y + py * scale_y;
-    for prim in &parsed.primitives {
+    let prims = parse_svg_primitives(
+        markup,
+        crate::LayoutRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        },
+    );
+    for prim in &prims {
         match prim {
             SvgPrimitive::Rect {
                 x: rx,
                 y: ry,
                 w: rw,
                 h: rh,
-                radius,
+                rx: rad,
                 fill,
                 stroke,
                 stroke_width,
             } => {
                 if let Some(c) = fill {
                     unsafe {
-                        pn_linux_cairo_fill_rect(
-                            cr,
-                            map_x(*rx),
-                            map_y(*ry),
-                            *rw * scale_x,
-                            *rh * scale_y,
-                            *radius * scale,
-                            c.r,
-                            c.g,
-                            c.b,
-                            c.a,
-                        );
+                        pn_linux_cairo_fill_rect(cr, *rx, *ry, *rw, *rh, *rad, c.r, c.g, c.b, c.a);
                     }
                 }
                 if let Some(c) = stroke {
                     unsafe {
                         pn_linux_cairo_stroke_rect(
                             cr,
-                            map_x(*rx),
-                            map_y(*ry),
-                            *rw * scale_x,
-                            *rh * scale_y,
-                            (*stroke_width * scale).max(1.0),
-                            *radius * scale,
+                            *rx,
+                            *ry,
+                            *rw,
+                            *rh,
+                            (*stroke_width).max(1.0),
+                            *rad,
                             c.r,
                             c.g,
                             c.b,
@@ -324,26 +316,17 @@ fn draw_svg_cairo(cr: *mut c_void, x: f32, y: f32, w: f32, h: f32, markup: &str)
             } => {
                 if let Some(c) = fill {
                     unsafe {
-                        pn_linux_cairo_fill_circle(
-                            cr,
-                            map_x(*cx),
-                            map_y(*cy),
-                            *r * scale,
-                            c.r,
-                            c.g,
-                            c.b,
-                            c.a,
-                        );
+                        pn_linux_cairo_fill_circle(cr, *cx, *cy, *r, c.r, c.g, c.b, c.a);
                     }
                 }
                 if let Some(c) = stroke {
                     unsafe {
                         pn_linux_cairo_stroke_circle(
                             cr,
-                            map_x(*cx),
-                            map_y(*cy),
-                            *r * scale,
-                            (*stroke_width * scale).max(1.0),
+                            *cx,
+                            *cy,
+                            *r,
+                            (*stroke_width).max(1.0),
                             c.r,
                             c.g,
                             c.b,
@@ -362,11 +345,11 @@ fn draw_svg_cairo(cr: *mut c_void, x: f32, y: f32, w: f32, h: f32, markup: &str)
             } => unsafe {
                 pn_linux_cairo_draw_line(
                     cr,
-                    map_x(*x1),
-                    map_y(*y1),
-                    map_x(*x2),
-                    map_y(*y2),
-                    (*stroke_width * scale).max(1.0),
+                    *x1,
+                    *y1,
+                    *x2,
+                    *y2,
+                    (*stroke_width).max(1.0),
                     stroke.r,
                     stroke.g,
                     stroke.b,
@@ -383,8 +366,8 @@ fn draw_svg_cairo(cr: *mut c_void, x: f32, y: f32, w: f32, h: f32, markup: &str)
                 if points.len() < 2 {
                     continue;
                 }
-                let xs: Vec<f32> = points.iter().map(|(px, _)| map_x(*px)).collect();
-                let ys: Vec<f32> = points.iter().map(|(_, py)| map_y(*py)).collect();
+                let xs: Vec<f32> = points.iter().map(|(px, _)| *px).collect();
+                let ys: Vec<f32> = points.iter().map(|(_, py)| *py).collect();
                 let fc = fill.unwrap_or(Color::TRANSPARENT);
                 let sc = stroke.unwrap_or(Color::TRANSPARENT);
                 unsafe {
@@ -400,7 +383,7 @@ fn draw_svg_cairo(cr: *mut c_void, x: f32, y: f32, w: f32, h: f32, markup: &str)
                         fc.b,
                         fc.a,
                         u8::from(stroke.is_some()),
-                        (*stroke_width * scale).max(1.0),
+                        (*stroke_width).max(1.0),
                         sc.r,
                         sc.g,
                         sc.b,

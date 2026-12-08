@@ -101,10 +101,16 @@ fn maybe_gzip(data: &[u8]) -> (Vec<u8>, &'static str) {
     else {
         return (data.to_vec(), "");
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(data);
-    }
-    if let Ok(out) = child.wait_with_output() {
+    let mut stdin = child.stdin.take();
+    let out = std::thread::scope(|s| {
+        if let Some(mut writer) = stdin.take() {
+            s.spawn(move || {
+                let _ = writer.write_all(data);
+            });
+        }
+        child.wait_with_output()
+    });
+    if let Ok(out) = out {
         if out.status.success() && !out.stdout.is_empty() {
             return (out.stdout, ".gz");
         }
@@ -354,13 +360,16 @@ pub fn build_rpm_with_rpmbuild(
     for sub in ["BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS"] {
         fs::create_dir_all(rpm_staging.join(sub)).map_err(|e| e.to_string())?;
     }
-    let spec_path = rpm_staging.join("SPECS").join(format!("{slug}.spec"));
-    let src_bin = binary_path.to_string_lossy().replace('\'', "");
-    let src_pub = assets_root.join("public");
-    let src_fonts = assets_root.join("fonts");
+    let abs_staging = fs::canonicalize(rpm_staging).unwrap_or_else(|_| rpm_staging.to_path_buf());
+    let abs_bin = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+    let abs_assets = fs::canonicalize(assets_root).unwrap_or_else(|_| assets_root.to_path_buf());
+    let spec_path = abs_staging.join("SPECS").join(format!("{slug}.spec"));
+    let src_bin = abs_bin.to_string_lossy().replace('\'', "");
+    let src_pub = abs_assets.join("public");
+    let src_fonts = abs_assets.join("fonts");
     let desktop = linux_desktop_entry(cfg, slug, slug);
     fs::write(
-        rpm_staging.join("SOURCES").join(format!("{slug}.desktop")),
+        abs_staging.join("SOURCES").join(format!("{slug}.desktop")),
         desktop,
     )
     .map_err(|e| e.to_string())?;
@@ -407,7 +416,7 @@ PingNative AOT native Linux desktop application.
     let status = Command::new("rpmbuild")
         .arg("-bb")
         .arg("--define")
-        .arg(format!("_topdir {}", rpm_staging.display()))
+        .arg(format!("_topdir {}", abs_staging.display()))
         .arg("--target")
         .arg(rpm_arch)
         .arg(&spec_path)
@@ -417,7 +426,7 @@ PingNative AOT native Linux desktop application.
         return Err(format!("rpmbuild failed with status {status}"));
     }
 
-    if let Some(found) = crate::find_file_named_with_ext(&rpm_staging.join("RPMS"), "rpm") {
+    if let Some(found) = crate::find_file_named_with_ext(&abs_staging.join("RPMS"), "rpm") {
         fs::copy(found, out_rpm).map_err(|e| e.to_string())?;
         Ok(())
     } else {
