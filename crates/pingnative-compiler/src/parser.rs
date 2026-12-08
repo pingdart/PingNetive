@@ -3326,6 +3326,15 @@ impl<'a> Parser<'a> {
         let saved = self.pos;
         if let TokenKind::Ident(var_name) = self.peek().kind.clone() {
             self.bump();
+            if self.peek().kind == TokenKind::Colon {
+                self.bump();
+                while !matches!(
+                    self.peek().kind,
+                    TokenKind::Equal | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof
+                ) {
+                    self.bump();
+                }
+            }
             if self.peek().kind == TokenKind::Equal {
                 self.bump();
                 match self.parse_expr() {
@@ -4803,9 +4812,50 @@ impl<'a> Parser<'a> {
             ));
         }
         self.parse_depth += 1;
-        let res = self.parse_ternary();
+        let res = self.parse_ternary().inspect(|_expr| {
+            if self.is_ident("as") {
+                self.bump();
+                self.try_skip_ts_type();
+            }
+        });
         self.parse_depth -= 1;
         res
+    }
+
+    fn try_skip_ts_type(&mut self) {
+        if self.peek().kind == TokenKind::LBrace {
+            let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            return;
+        }
+        if matches!(self.peek().kind, TokenKind::Ident(_)) {
+            self.bump();
+            while self.peek().kind == TokenKind::Dot {
+                self.bump();
+                if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                    self.bump();
+                }
+            }
+            if self.peek().kind == TokenKind::LAngle {
+                let mut depth = 0usize;
+                while self.peek().kind != TokenKind::Eof {
+                    if self.peek().kind == TokenKind::LAngle {
+                        depth += 1;
+                        self.bump();
+                    } else if self.peek().kind == TokenKind::RAngle {
+                        depth = depth.saturating_sub(1);
+                        self.bump();
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        self.bump();
+                    }
+                }
+            }
+            while self.peek().kind == TokenKind::LBracket {
+                let _ = self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
+            }
+        }
     }
 
     fn parse_ternary(&mut self) -> Result<ExprIr, CompileError> {
@@ -5878,6 +5928,30 @@ impl<'a> Parser<'a> {
                                             }
                                         }
                                         JsExportTarget::Const(v) => {
+                                            if let StateValue::Object(obj) = v {
+                                                let mut ns = BTreeMap::new();
+                                                for (k, val) in obj {
+                                                    if let Some(fid) = val
+                                                        .display()
+                                                        .strip_prefix("__pn_fn:")
+                                                        .and_then(|s| s.split(':').next())
+                                                        .and_then(|n| n.parse::<usize>().ok())
+                                                    {
+                                                        ns.insert(
+                                                            k.clone(),
+                                                            JsExportTarget::Function(fid),
+                                                        );
+                                                    } else {
+                                                        ns.insert(
+                                                            k.clone(),
+                                                            JsExportTarget::Const(val.clone()),
+                                                        );
+                                                    }
+                                                }
+                                                if !ns.is_empty() {
+                                                    self.js_ns_vars.insert(d.clone(), ns);
+                                                }
+                                            }
                                             self.js_const_vars.insert(d, v.clone());
                                         }
                                         _ => {}
@@ -5897,6 +5971,30 @@ impl<'a> Parser<'a> {
                                             }
                                         }
                                         JsExportTarget::Const(v) => {
+                                            if let StateValue::Object(obj) = v {
+                                                let mut ns = BTreeMap::new();
+                                                for (k, val) in obj {
+                                                    if let Some(fid) = val
+                                                        .display()
+                                                        .strip_prefix("__pn_fn:")
+                                                        .and_then(|s| s.split(':').next())
+                                                        .and_then(|n| n.parse::<usize>().ok())
+                                                    {
+                                                        ns.insert(
+                                                            k.clone(),
+                                                            JsExportTarget::Function(fid),
+                                                        );
+                                                    } else {
+                                                        ns.insert(
+                                                            k.clone(),
+                                                            JsExportTarget::Const(val.clone()),
+                                                        );
+                                                    }
+                                                }
+                                                if !ns.is_empty() {
+                                                    self.js_ns_vars.insert(alias.clone(), ns);
+                                                }
+                                            }
                                             self.js_const_vars.insert(alias, v.clone());
                                         }
                                         _ => {}
@@ -6760,6 +6858,21 @@ impl<'a> Parser<'a> {
                                 )))));
                             }
                             JsExportTarget::Const(val) => {
+                                if self.peek().kind == TokenKind::LParen {
+                                    self.bump();
+                                    while self.peek().kind != TokenKind::RParen
+                                        && self.peek().kind != TokenKind::Eof
+                                    {
+                                        let _ = self.parse_expr()?;
+                                        if self.peek().kind == TokenKind::Comma {
+                                            self.bump();
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    self.expect_kind(&TokenKind::RParen)?;
+                                    return Ok(Some(ExprIr::Literal(StateValue::Null)));
+                                }
                                 return Ok(Some(ExprIr::Literal(val.clone())));
                             }
                             _ => {}

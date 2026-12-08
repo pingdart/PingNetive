@@ -247,6 +247,7 @@ fn select_conditional_export(val: &StateValue) -> Option<String> {
                 "module",
                 "default",
                 "require",
+                "node",
             ] {
                 if let Some(sub) = map.get(cond) {
                     if let Some(hit) = select_conditional_export(sub) {
@@ -311,7 +312,24 @@ fn resolve_pkg_entrypoint(
     }
 
     if let Some(rel) = chosen_rel {
-        let cand = pkg_dir.join(rel.trim_start_matches("./"));
+        // Apply `package.json` `"browser"` object path remapping if present
+        let remapped = if let Some(StateValue::Object(bmap)) = manifest.get("browser") {
+            let norm = if rel.starts_with("./") {
+                rel.clone()
+            } else {
+                format!("./{rel}")
+            };
+            bmap.get(&norm)
+                .or_else(|| bmap.get(rel.trim_start_matches("./")))
+                .and_then(|v| match v {
+                    StateValue::Text(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or(rel)
+        } else {
+            rel
+        };
+        let cand = pkg_dir.join(remapped.trim_start_matches("./"));
         if let Some(hit) = probe_source_file(&cand) {
             return (Some(hit.clone()), infer_format(&hit, manifest));
         }

@@ -1912,4 +1912,148 @@ export { step, bounce };
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn phase_13_5b_universal_module_interop_umd_hoisted_cjs_static_methods_and_barrels() {
+        use std::fs;
+        let dir = std::env::temp_dir().join("pingnative_phase13_5b_interop");
+        let _ = fs::remove_dir_all(&dir);
+        let mod_dir = dir.join("node_modules");
+        for p in [
+            "umd-pkg",
+            "hoist-pkg",
+            "static-cls-pkg",
+            "barrel-pkg",
+            "rec-fn-pkg",
+        ] {
+            fs::create_dir_all(mod_dir.join(p)).unwrap();
+        }
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"p135b","dependencies":{"umd-pkg":"1.0.0","hoist-pkg":"1.0.0","static-cls-pkg":"1.0.0","barrel-pkg":"1.0.0","rec-fn-pkg":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        // 1. UMD factory pattern (`!function(t,e){module.exports=e()}(this, function(){ ... return X })`)
+        fs::write(
+            mod_dir.join("umd-pkg/package.json"),
+            r#"{"name":"umd-pkg","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("umd-pkg/index.js"),
+            r#"!function(t,e){"object"==typeof exports&&"undefined"!=typeof module?module.exports=e():t.umd=e()}(this,(function(){"use strict";function addOne(n){return n+1}return{addOne:addOne}}));"#,
+        )
+        .unwrap();
+
+        // 2. Hoisted CJS exports before function decl + `void 0` + `for..in`
+        fs::write(
+            mod_dir.join("hoist-pkg/package.json"),
+            r#"{"name":"hoist-pkg","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("hoist-pkg/index.js"),
+            r#"
+exports.countKeys = countKeys;
+function countKeys(obj, fallback) {
+  if (fallback === void 0) fallback = 0;
+  var n = fallback;
+  for (var k in obj) { n++; }
+  return n;
+}
+"#,
+        )
+        .unwrap();
+
+        // 3. ES6 class with `static` method + `node` fallback condition in exports
+        fs::write(
+            mod_dir.join("static-cls-pkg/package.json"),
+            r#"{"name":"static-cls-pkg","exports":{".":{"node":"./index.mjs"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("static-cls-pkg/index.mjs"),
+            r#"
+export class Calc {
+  constructor(v) { this.v = v; }
+  static triple(n) { return n * 3; }
+}
+"#,
+        )
+        .unwrap();
+
+        // 4. Barrel re-exports pruning unused sub-module that contains unsupported hazard
+        fs::write(
+            mod_dir.join("barrel-pkg/package.json"),
+            r#"{"name":"barrel-pkg","type":"module","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("barrel-pkg/good.js"),
+            "export function clampVal(v, lo, hi) { return Math.min(Math.max(v, lo), hi); }\n",
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("barrel-pkg/bad_unused.js"),
+            "export function runUnsafe() { return eval('1+1'); }\n",
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("barrel-pkg/index.js"),
+            r#"
+import { clampVal } from "./good.js";
+import { runUnsafe } from "./bad_unused.js";
+export { clampVal, runUnsafe };
+"#,
+        )
+        .unwrap();
+
+        // 5. Recursive named function expression + postfix `i--` inside condition
+        fs::write(
+            mod_dir.join("rec-fn-pkg/package.json"),
+            r#"{"name":"rec-fn-pkg","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("rec-fn-pkg/index.js"),
+            r#"
+module.exports = function sumDown(n) {
+  if (n <= 0) return 0;
+  var acc = n, k = n - 1;
+  while (k-- > 0) acc += k + 1;
+  return acc;
+};
+"#,
+        )
+        .unwrap();
+
+        let app_dir = dir.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let page = app_dir.join("page.tsx");
+        fs::write(
+            &page,
+            r#"
+import umd from "umd-pkg";
+import { countKeys } from "hoist-pkg";
+import { Calc } from "static-cls-pkg";
+import { clampVal } from "barrel-pkg";
+import sumDown from "rec-fn-pkg";
+export default function Page() {
+  const c: any = (Calc.triple(4) as any);
+  return <view><text>{umd.addOne(6)}:{countKeys({ a: 1, b: 2 })}:{c}:{clampVal(15, 0, 10)}:{sumDown(4)}</text></view>;
+}
+"#,
+        )
+        .unwrap();
+
+        let ir = compile_tsx_file(&page).expect("Phase 13.5B module interop test must compile");
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        assert_eq!(
+            host.tree().children[0].text.as_deref(),
+            Some("7:2:12:10:10")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

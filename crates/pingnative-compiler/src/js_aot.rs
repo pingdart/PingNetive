@@ -102,6 +102,11 @@ pub enum JsStmt {
         iterable: JsExpr,
         body: Vec<JsStmt>,
     },
+    ForIn {
+        binding: JsPattern,
+        obj: JsExpr,
+        body: Vec<JsStmt>,
+    },
     Switch {
         discriminant: JsExpr,
         cases: Vec<(Option<JsExpr>, Vec<JsStmt>)>,
@@ -148,6 +153,10 @@ pub enum JsAssignOp {
     Sub,
     Mul,
     Div,
+    Mod,
+    BitOr,
+    BitAnd,
+    BitXor,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -222,6 +231,10 @@ pub enum JsExpr {
     NewExpr {
         callee: Box<JsExpr>,
         args: Vec<JsExpr>,
+    },
+    PostfixUpdate {
+        var: String,
+        inc: bool,
     },
     Seq(Vec<JsExpr>),
 }
@@ -305,6 +318,75 @@ pub struct JsClassDef {
     pub methods: BTreeMap<String, usize>,
 }
 
+struct ModuleScanState<'a> {
+    path: &'a Path,
+    file_dir: PathBuf,
+    wanted: Option<&'a HashSet<String>>,
+    env_consts: BTreeMap<String, StateValue>,
+    local_fns: BTreeMap<String, usize>,
+    local_classes: HashMap<String, String>,
+    exports: BTreeMap<String, JsExportTarget>,
+    pending_exports: Vec<(String, String)>,
+    default_return: Option<JsExpr>,
+}
+
+fn find_balanced_span(
+    tokens: &[JsTok],
+    open_idx: usize,
+    open: JsTokKind,
+    close: JsTokKind,
+) -> Option<usize> {
+    if tokens.get(open_idx)?.kind != open {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok.kind == open {
+            depth += 1;
+        } else if tok.kind == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn any_ident_used_in_code(tokens: &[JsTok], aliases: &[String]) -> bool {
+    if aliases.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if matches!(&tokens[i].kind, JsTokKind::Ident(kw) if kw == "export")
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.kind == JsTokKind::LBrace)
+        {
+            if let Some(end_b) =
+                find_balanced_span(tokens, i + 1, JsTokKind::LBrace, JsTokKind::RBrace)
+            {
+                // Only treat `export { ... };` (without `from` or non-trivial code) as passive forwarding
+                i = end_b + 1;
+                if tokens
+                    .get(i)
+                    .is_some_and(|t| t.kind == JsTokKind::Semicolon)
+                {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if let JsTokKind::Ident(id) = &tokens[i].kind {
+            if aliases.iter().any(|a| a == id) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
 impl JsCompilerSession {
     pub fn new(entry_file: Option<&Path>) -> Self {
         let app_dir = entry_file
@@ -488,19 +570,137 @@ impl JsCompilerSession {
         let tokens = tokenize_js(&src, path)?;
         let file_str = path.display().to_string();
         let start_fn_idx = self.bundle.functions.len();
-        let file_dir = path.parent().unwrap_or(&self.app_dir).to_path_buf();
-
-        let mut env_consts: BTreeMap<String, StateValue> = BTreeMap::new();
-        let mut local_fns: BTreeMap<String, usize> = BTreeMap::new();
-        let mut local_classes: HashMap<String, String> = HashMap::new();
-        let mut exports: BTreeMap<String, JsExportTarget> = BTreeMap::new();
+        let mut state = ModuleScanState {
+            path,
+            file_dir: path.parent().unwrap_or(&self.app_dir).to_path_buf(),
+            wanted,
+            env_consts: BTreeMap::new(),
+            local_fns: BTreeMap::new(),
+            local_classes: HashMap::new(),
+            exports: BTreeMap::new(),
+            pending_exports: Vec::new(),
+            default_return: None,
+        };
 
         let mut p = JsParser::new(&tokens, &file_str);
+        self.scan_module_tokens(&mut p, false, &mut state, stack, depth)?;
 
-        // First collect imports, re-exports, consts, functions, classes, and CommonJS exports.
+        // Resolve deferred / hoisted CommonJS exports (e.g. `exports.Buffer = Buffer;` before `function Buffer()`)
+        for (exp_name, ident) in std::mem::take(&mut state.pending_exports) {
+            if state.exports.contains_key(&exp_name) {
+                continue;
+            }
+            if let Some(&id) = state.local_fns.get(&ident) {
+                state.exports.insert(exp_name, JsExportTarget::Function(id));
+            } else if state.local_classes.contains_key(&ident) {
+                if let Some(cid) = self.bundle.classes.get(&ident).and_then(|c| c.ctor_fn) {
+                    state
+                        .exports
+                        .insert(exp_name, JsExportTarget::ClassCtor(cid));
+                }
+            } else if let Some(val) = state.env_consts.get(&ident).cloned() {
+                state.exports.insert(exp_name, JsExportTarget::Const(val));
+            } else {
+                let prefix = format!("{ident}.");
+                for (k, id) in &state.local_fns {
+                    if let Some(sub) = k.strip_prefix(&prefix) {
+                        if exp_name == "default" {
+                            state
+                                .exports
+                                .insert(sub.to_string(), JsExportTarget::Function(*id));
+                        } else {
+                            state
+                                .exports
+                                .insert(format!("{exp_name}.{sub}"), JsExportTarget::Function(*id));
+                        }
+                    }
+                }
+                for (k, v) in &state.env_consts {
+                    if let Some(sub) = k.strip_prefix(&prefix) {
+                        if exp_name == "default" {
+                            state
+                                .exports
+                                .insert(sub.to_string(), JsExportTarget::Const(v.clone()));
+                        } else {
+                            state.exports.insert(
+                                format!("{exp_name}.{sub}"),
+                                JsExportTarget::Const(v.clone()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bind UMD/IIFE factory `return ...` as default export if `module.exports` wasn't explicitly bound (or was only stubbed as Null from `module.exports = e()`)
+        if state.default_return.is_some()
+            && matches!(
+                state.exports.get("default"),
+                None | Some(JsExportTarget::Const(StateValue::Null))
+            )
+        {
+            if matches!(
+                state.exports.get("default"),
+                Some(JsExportTarget::Const(StateValue::Null))
+            ) {
+                state.exports.remove("default");
+            }
+            if let Some(ret_expr) = state.default_return.take() {
+                let target_expr = match ret_expr {
+                    JsExpr::Seq(mut items) => items.pop().unwrap_or(JsExpr::Lit(StateValue::Null)),
+                    other => other,
+                };
+                Self::bind_js_expr_export(
+                    "default",
+                    &target_expr,
+                    &self.bundle,
+                    &state.local_fns,
+                    &state.local_classes,
+                    &state.env_consts,
+                    &mut state.exports,
+                );
+            }
+        }
+
+        // Backfill captured top-level module constants for hoisted/nested JS functions.
+        if !state.env_consts.is_empty() {
+            for f in self.bundle.functions.iter_mut().skip(start_fn_idx) {
+                let fresh = collect_captured_consts(&f.body, &f.params, &state.env_consts);
+                for (k, v) in fresh {
+                    if !f.captures.iter().any(|(ck, _)| ck == &k) {
+                        f.captures.push((k, v));
+                    }
+                }
+            }
+        }
+
+        let loaded = LoadedJsModule {
+            file_path: path.to_path_buf(),
+            exports: state.exports,
+            fn_props: self.fn_props.clone(),
+        };
+        stack.remove(path);
+        if let Some(wk) = wanted_key {
+            self.filtered_modules
+                .insert((path.to_path_buf(), wk), loaded.clone());
+        } else {
+            self.modules_by_path
+                .insert(path.to_path_buf(), loaded.clone());
+        }
+        Ok(loaded)
+    }
+
+    fn scan_module_tokens(
+        &mut self,
+        p: &mut JsParser<'_>,
+        is_wrapper_body: bool,
+        state: &mut ModuleScanState<'_>,
+        stack: &mut HashSet<PathBuf>,
+        depth: usize,
+    ) -> Result<(), CompileError> {
         while p.peek().kind != JsTokKind::Eof {
             if let Some(err) = p.fatal_error.take() {
-                stack.remove(path);
+                stack.remove(state.path);
                 return Err(err);
             }
             let loop_pos = p.pos;
@@ -510,12 +710,12 @@ impl JsCompilerSession {
                     p.bump();
                     p.skip_semi();
                     let _ = self.resolve_and_bind_import(
-                        &file_dir,
+                        &state.file_dir,
                         &spec,
                         None,
                         &[],
-                        &mut env_consts,
-                        &mut local_fns,
+                        &mut state.env_consts,
+                        &mut state.local_fns,
                         stack,
                         depth + 1,
                     );
@@ -564,16 +764,31 @@ impl JsCompilerSession {
                 if p.eat_kw("from") {
                     if let JsTokKind::Str(spec) = p.peek().kind.clone() {
                         p.bump();
-                        let _ = self.resolve_and_bind_import(
-                            &file_dir,
-                            &spec,
-                            def_name.as_deref(),
-                            &named,
-                            &mut env_consts,
-                            &mut local_fns,
-                            stack,
-                            depth + 1,
-                        );
+                        let mut should_resolve = true;
+                        if let Some(w) = state.wanted {
+                            if def_name.is_none() && !named.is_empty() {
+                                let aliases: Vec<String> =
+                                    named.iter().map(|(_, a)| a.clone()).collect();
+                                let any_wanted = aliases.iter().any(|a| w.contains(a));
+                                if !any_wanted
+                                    && !any_ident_used_in_code(&p.tokens[p.pos..], &aliases)
+                                {
+                                    should_resolve = false;
+                                }
+                            }
+                        }
+                        if should_resolve {
+                            let _ = self.resolve_and_bind_import(
+                                &state.file_dir,
+                                &spec,
+                                def_name.as_deref(),
+                                &named,
+                                &mut state.env_consts,
+                                &mut state.local_fns,
+                                stack,
+                                depth + 1,
+                            );
+                        }
                     }
                 }
                 p.skip_semi();
@@ -607,12 +822,13 @@ impl JsCompilerSession {
                                 .file_stem()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or_default();
-                            let should_follow = match wanted {
+                            let should_follow = match state.wanted {
                                 None => true,
                                 Some(w) => {
-                                    w.contains(spec_stem)
+                                    ns_opt.as_ref().is_some_and(|n| w.contains(n))
+                                        || w.contains(spec_stem)
                                         || resolve_module_specifier(
-                                            &file_dir,
+                                            &state.file_dir,
                                             &self.app_dir,
                                             &spec,
                                             &self.ts_paths,
@@ -625,10 +841,10 @@ impl JsCompilerSession {
                             };
                             if should_follow {
                                 if let Ok(Some(dep)) = self.resolve_sub_module_filtered(
-                                    &file_dir,
+                                    &state.file_dir,
                                     &spec,
                                     stack,
-                                    wanted,
+                                    if ns_opt.is_some() { None } else { state.wanted },
                                     depth + 1,
                                 ) {
                                     if let Some(ns) = ns_opt {
@@ -645,13 +861,13 @@ impl JsCompilerSession {
                                                 _ => {}
                                             }
                                         }
-                                        exports.insert(
+                                        state.exports.insert(
                                             ns,
                                             JsExportTarget::Const(StateValue::Object(ns_map)),
                                         );
                                     } else {
                                         for (k, tgt) in dep.exports {
-                                            exports.insert(k, tgt);
+                                            state.exports.insert(k, tgt);
                                         }
                                     }
                                 }
@@ -687,17 +903,18 @@ impl JsCompilerSession {
                     if p.eat_kw("from") {
                         if let JsTokKind::Str(spec) = p.peek().kind.clone() {
                             p.bump();
-                            let matches_wanted = wanted
+                            let matches_wanted = state
+                                .wanted
                                 .is_none_or(|w| list.iter().any(|(_, alias)| w.contains(alias)));
                             if matches_wanted {
-                                let sub_wanted: Option<HashSet<String>> = wanted.map(|w| {
+                                let sub_wanted: Option<HashSet<String>> = state.wanted.map(|w| {
                                     list.iter()
                                         .filter(|(_, alias)| w.contains(alias))
                                         .map(|(orig, _)| orig.clone())
                                         .collect()
                                 });
                                 if let Ok(Some(dep)) = self.resolve_sub_module_filtered(
-                                    &file_dir,
+                                    &state.file_dir,
                                     &spec,
                                     stack,
                                     sub_wanted.as_ref(),
@@ -705,7 +922,7 @@ impl JsCompilerSession {
                                 ) {
                                     for (orig, alias) in list {
                                         if let Some(tgt) = dep.exports.get(&orig) {
-                                            exports.insert(alias, tgt.clone());
+                                            state.exports.insert(alias, tgt.clone());
                                         }
                                     }
                                 }
@@ -713,16 +930,20 @@ impl JsCompilerSession {
                         }
                     } else {
                         for (orig, alias) in list {
-                            if let Some(&id) = local_fns.get(&orig) {
-                                exports.insert(alias, JsExportTarget::Function(id));
-                            } else if local_classes.contains_key(&orig) {
+                            if let Some(&id) = state.local_fns.get(&orig) {
+                                state.exports.insert(alias, JsExportTarget::Function(id));
+                            } else if state.local_classes.contains_key(&orig) {
                                 if let Some(cdef) = self.bundle.classes.get(&orig) {
                                     if let Some(cid) = cdef.ctor_fn {
-                                        exports.insert(alias, JsExportTarget::ClassCtor(cid));
+                                        state.exports.insert(alias, JsExportTarget::ClassCtor(cid));
                                     }
                                 }
-                            } else if let Some(v) = env_consts.get(&orig) {
-                                exports.insert(alias, JsExportTarget::Const(v.clone()));
+                            } else if let Some(v) = state.env_consts.get(&orig) {
+                                state
+                                    .exports
+                                    .insert(alias, JsExportTarget::Const(v.clone()));
+                            } else {
+                                state.pending_exports.push((alias, orig));
                             }
                         }
                     }
@@ -734,31 +955,49 @@ impl JsCompilerSession {
                 if p.eat_kw("function") {
                     if let Some((fn_name, fn_id)) = p.parse_named_function(
                         &mut self.bundle,
-                        &local_fns,
-                        &env_consts,
-                        &local_classes,
+                        &state.local_fns,
+                        &state.env_consts,
+                        &state.local_classes,
                     ) {
                         if !fn_name.is_empty() {
-                            local_fns.insert(fn_name.clone(), fn_id);
-                            exports.insert(fn_name, JsExportTarget::Function(fn_id));
+                            state.local_fns.insert(fn_name.clone(), fn_id);
+                            state
+                                .exports
+                                .insert(fn_name, JsExportTarget::Function(fn_id));
                         }
                         if is_default {
-                            exports.insert("default".into(), JsExportTarget::Function(fn_id));
+                            state
+                                .exports
+                                .insert("default".into(), JsExportTarget::Function(fn_id));
                         }
                     }
                     continue;
                 }
                 if p.eat_kw("class") {
-                    if let Some((cname, cdef)) =
-                        p.parse_class_def(&mut self.bundle, &local_fns, &env_consts, &local_classes)
-                    {
+                    if let Some((cname, cdef, statics)) = p.parse_class_def(
+                        &mut self.bundle,
+                        &state.local_fns,
+                        &state.env_consts,
+                        &state.local_classes,
+                    ) {
                         self.classes.insert(cname.clone(), cdef.clone());
                         self.bundle.classes.insert(cname.clone(), cdef.clone());
-                        local_classes.insert(cname.clone(), cname.clone());
+                        state.local_classes.insert(cname.clone(), cname.clone());
                         if let Some(ctor_id) = cdef.ctor_fn {
-                            exports.insert(cname, JsExportTarget::ClassCtor(ctor_id));
+                            state.local_fns.insert(cname.clone(), ctor_id);
+                            for (sname, sid) in statics {
+                                self.fn_props
+                                    .entry(ctor_id)
+                                    .or_default()
+                                    .insert(sname.clone(), JsExportTarget::Function(sid));
+                                state.local_fns.insert(format!("{cname}.{sname}"), sid);
+                            }
+                            state
+                                .exports
+                                .insert(cname, JsExportTarget::ClassCtor(ctor_id));
                             if is_default {
-                                exports
+                                state
+                                    .exports
                                     .insert("default".into(), JsExportTarget::ClassCtor(ctor_id));
                             }
                         }
@@ -767,44 +1006,35 @@ impl JsCompilerSession {
                 }
                 if p.eat_kw("const") || p.eat_kw("let") || p.eat_kw("var") {
                     self.parse_top_var_decl(
-                        &mut p,
+                        p,
                         true,
-                        &mut local_fns,
-                        &mut env_consts,
-                        &local_classes,
-                        &mut exports,
+                        &mut state.local_fns,
+                        &mut state.env_consts,
+                        &state.local_classes,
+                        &mut state.exports,
+                        &mut state.pending_exports,
                         stack,
                         depth,
                     );
                     continue;
                 }
                 if is_default {
-                    if let Ok(expr) =
-                        p.parse_expr(&mut self.bundle, &local_fns, &env_consts, &local_classes)
-                    {
+                    if let Ok(expr) = p.parse_expr(
+                        &mut self.bundle,
+                        &state.local_fns,
+                        &state.env_consts,
+                        &state.local_classes,
+                    ) {
                         p.skip_semi();
-                        match expr {
-                            JsExpr::FnRef(id) => {
-                                exports.insert("default".into(), JsExportTarget::Function(id));
-                            }
-                            JsExpr::Var(name) => {
-                                if let Some(&id) = local_fns.get(&name) {
-                                    exports.insert("default".into(), JsExportTarget::Function(id));
-                                } else if let Some(val) = env_consts.get(&name) {
-                                    exports.insert(
-                                        "default".into(),
-                                        JsExportTarget::Const(val.clone()),
-                                    );
-                                }
-                            }
-                            other => {
-                                if let Some(val) =
-                                    eval_pure_top_expr(&other, &self.bundle, &env_consts)
-                                {
-                                    exports.insert("default".into(), JsExportTarget::Const(val));
-                                }
-                            }
-                        }
+                        Self::bind_js_expr_export(
+                            "default",
+                            &expr,
+                            &self.bundle,
+                            &state.local_fns,
+                            &state.local_classes,
+                            &state.env_consts,
+                            &mut state.exports,
+                        );
                         continue;
                     }
                 }
@@ -812,38 +1042,179 @@ impl JsCompilerSession {
                 continue;
             }
 
+            // UMD / IIFE Wrapper: `(function(...) { ... }(args))` or `!function(...) { ... }(args)`
+            let is_iife = (p.peek().kind == JsTokKind::LParen
+                && matches!(&p.peek_n(1).kind, JsTokKind::Ident(kw) if kw == "function"))
+                || (matches!(p.peek().kind, JsTokKind::Bang | JsTokKind::Plus)
+                    && matches!(&p.peek_n(1).kind, JsTokKind::Ident(kw) if kw == "function"))
+                || (p.is_kw("void")
+                    && matches!(&p.peek_n(1).kind, JsTokKind::Ident(kw) if kw == "function"));
+            if is_iife && depth < MAX_MODULE_DEPTH {
+                let outer_end = if p.peek().kind == JsTokKind::LParen {
+                    find_balanced_span(p.tokens, p.pos, JsTokKind::LParen, JsTokKind::RParen)
+                } else {
+                    None
+                };
+                if !matches!(p.peek().kind, JsTokKind::Ident(ref k) if k != "void") {
+                    p.bump();
+                }
+                if p.eat_kw("function") {
+                    let _ = p.try_ident();
+                    if p.peek().kind == JsTokKind::LParen {
+                        if let Some(p_end) = find_balanced_span(
+                            p.tokens,
+                            p.pos,
+                            JsTokKind::LParen,
+                            JsTokKind::RParen,
+                        ) {
+                            p.pos = p_end + 1;
+                        }
+                    }
+                    if p.peek().kind == JsTokKind::LBrace {
+                        if let Some(b_end) = find_balanced_span(
+                            p.tokens,
+                            p.pos,
+                            JsTokKind::LBrace,
+                            JsTokKind::RBrace,
+                        ) {
+                            let body_slice = &p.tokens[p.pos + 1..b_end];
+                            let mut sub_p = JsParser::new(body_slice, p.file_name);
+                            let _ =
+                                self.scan_module_tokens(&mut sub_p, true, state, stack, depth + 1);
+                            p.pos = b_end + 1;
+                            // Inspect any UMD factory functions in trailing `(this, function(){ ... })` args
+                            let call_end = if p.peek().kind == JsTokKind::LParen {
+                                find_balanced_span(
+                                    p.tokens,
+                                    p.pos,
+                                    JsTokKind::LParen,
+                                    JsTokKind::RParen,
+                                )
+                            } else {
+                                outer_end
+                            };
+                            if let Some(c_end) = call_end {
+                                let mut scan_i = p.pos;
+                                while scan_i < c_end {
+                                    if matches!(&p.tokens[scan_i].kind, JsTokKind::Ident(k) if k == "function")
+                                    {
+                                        let mut j = scan_i + 1;
+                                        if p.tokens
+                                            .get(j)
+                                            .is_some_and(|t| matches!(t.kind, JsTokKind::Ident(_)))
+                                        {
+                                            j += 1;
+                                        }
+                                        if let Some(fp_end) = find_balanced_span(
+                                            p.tokens,
+                                            j,
+                                            JsTokKind::LParen,
+                                            JsTokKind::RParen,
+                                        ) {
+                                            if let Some(fb_end) = find_balanced_span(
+                                                p.tokens,
+                                                fp_end + 1,
+                                                JsTokKind::LBrace,
+                                                JsTokKind::RBrace,
+                                            ) {
+                                                let factory_slice = &p.tokens[fp_end + 2..fb_end];
+                                                let mut fp =
+                                                    JsParser::new(factory_slice, p.file_name);
+                                                let _ = self.scan_module_tokens(
+                                                    &mut fp,
+                                                    true,
+                                                    state,
+                                                    stack,
+                                                    depth + 1,
+                                                );
+                                                scan_i = fb_end + 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    scan_i += 1;
+                                }
+                                p.pos = outer_end.map(|oe| oe + 1).unwrap_or(c_end + 1);
+                            }
+                            p.skip_semi();
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if is_wrapper_body && p.eat_kw("return") {
+                if let Ok(first) = p.parse_expr(
+                    &mut self.bundle,
+                    &state.local_fns,
+                    &state.env_consts,
+                    &state.local_classes,
+                ) {
+                    let mut final_expr = first;
+                    while p.eat_kind(&JsTokKind::Comma) {
+                        if let Ok(next_e) = p.parse_expr(
+                            &mut self.bundle,
+                            &state.local_fns,
+                            &state.env_consts,
+                            &state.local_classes,
+                        ) {
+                            final_expr = next_e;
+                        } else {
+                            break;
+                        }
+                    }
+                    state.default_return = Some(final_expr);
+                }
+                p.skip_semi();
+                continue;
+            }
+
             // Non-exported top-level declarations & CommonJS `module.exports` / `exports.foo`
             if p.eat_kw("function") {
                 if let Some((fn_name, fn_id)) = p.parse_named_function(
                     &mut self.bundle,
-                    &local_fns,
-                    &env_consts,
-                    &local_classes,
+                    &state.local_fns,
+                    &state.env_consts,
+                    &state.local_classes,
                 ) {
                     if !fn_name.is_empty() {
-                        local_fns.insert(fn_name, fn_id);
+                        state.local_fns.insert(fn_name, fn_id);
                     }
                 }
                 continue;
             }
             if p.eat_kw("class") {
-                if let Some((cname, cdef)) =
-                    p.parse_class_def(&mut self.bundle, &local_fns, &env_consts, &local_classes)
-                {
+                if let Some((cname, cdef, statics)) = p.parse_class_def(
+                    &mut self.bundle,
+                    &state.local_fns,
+                    &state.env_consts,
+                    &state.local_classes,
+                ) {
                     self.classes.insert(cname.clone(), cdef.clone());
-                    self.bundle.classes.insert(cname.clone(), cdef);
-                    local_classes.insert(cname.clone(), cname);
+                    self.bundle.classes.insert(cname.clone(), cdef.clone());
+                    state.local_classes.insert(cname.clone(), cname.clone());
+                    if let Some(ctor_id) = cdef.ctor_fn {
+                        state.local_fns.insert(cname.clone(), ctor_id);
+                        for (sname, sid) in statics {
+                            self.fn_props
+                                .entry(ctor_id)
+                                .or_default()
+                                .insert(sname.clone(), JsExportTarget::Function(sid));
+                            state.local_fns.insert(format!("{cname}.{sname}"), sid);
+                        }
+                    }
                 }
                 continue;
             }
             if p.eat_kw("const") || p.eat_kw("let") || p.eat_kw("var") {
                 self.parse_top_var_decl(
-                    &mut p,
+                    p,
                     false,
-                    &mut local_fns,
-                    &mut env_consts,
-                    &local_classes,
-                    &mut exports,
+                    &mut state.local_fns,
+                    &mut state.env_consts,
+                    &state.local_classes,
+                    &mut state.exports,
+                    &mut state.pending_exports,
                     stack,
                     depth,
                 );
@@ -862,43 +1233,38 @@ impl JsCompilerSession {
                     p.bump();
                     if let Some(exp_name) = p.try_ident() {
                         if p.eat_kind(&JsTokKind::Equal) {
-                            self.bind_commonjs_rhs(
-                                &exp_name,
-                                &mut p,
-                                &local_fns,
-                                &env_consts,
-                                &local_classes,
-                                &mut exports,
-                            );
+                            self.bind_commonjs_rhs(&exp_name, p, state, stack, depth);
                         }
                     }
                 } else if p.eat_kind(&JsTokKind::Equal) {
                     if p.peek().kind == JsTokKind::LBrace {
-                        if let Ok(JsExpr::Object(items)) =
-                            p.parse_expr(&mut self.bundle, &local_fns, &env_consts, &local_classes)
-                        {
+                        if let Ok(JsExpr::Object(items)) = p.parse_expr(
+                            &mut self.bundle,
+                            &state.local_fns,
+                            &state.env_consts,
+                            &state.local_classes,
+                        ) {
                             for item in items {
                                 if let JsObjItem::Prop { key, val } = item {
                                     Self::bind_js_expr_export(
                                         &key,
                                         &val,
                                         &self.bundle,
-                                        &local_fns,
-                                        &env_consts,
-                                        &mut exports,
+                                        &state.local_fns,
+                                        &state.local_classes,
+                                        &state.env_consts,
+                                        &mut state.exports,
                                     );
+                                    if let JsExpr::Var(ref vname) = val {
+                                        if !state.exports.contains_key(&key) {
+                                            state.pending_exports.push((key, vname.clone()));
+                                        }
+                                    }
                                 }
                             }
                         }
                     } else {
-                        self.bind_commonjs_rhs(
-                            "default",
-                            &mut p,
-                            &local_fns,
-                            &env_consts,
-                            &local_classes,
-                            &mut exports,
-                        );
+                        self.bind_commonjs_rhs("default", p, state, stack, depth);
                     }
                 }
                 p.skip_semi();
@@ -909,14 +1275,7 @@ impl JsCompilerSession {
                 p.bump();
                 if let Some(exp_name) = p.try_ident() {
                     if p.eat_kind(&JsTokKind::Equal) {
-                        self.bind_commonjs_rhs(
-                            &exp_name,
-                            &mut p,
-                            &local_fns,
-                            &env_consts,
-                            &local_classes,
-                            &mut exports,
-                        );
+                        self.bind_commonjs_rhs(&exp_name, p, state, stack, depth);
                     }
                 }
                 p.skip_semi();
@@ -931,19 +1290,19 @@ impl JsCompilerSession {
                 {
                     if let JsTokKind::Ident(mname) = p.peek_n(4).kind.clone() {
                         if p.peek_n(5).kind == JsTokKind::Equal {
-                            p.bump(); // lhs
-                            p.bump(); // .
-                            p.bump(); // prototype
-                            p.bump(); // .
-                            p.bump(); // mname
-                            p.bump(); // =
+                            p.bump();
+                            p.bump();
+                            p.bump();
+                            p.bump();
+                            p.bump();
+                            p.bump();
                             if let Ok(JsExpr::FnRef(fid)) = p.parse_expr(
                                 &mut self.bundle,
-                                &local_fns,
-                                &env_consts,
-                                &local_classes,
+                                &state.local_fns,
+                                &state.env_consts,
+                                &state.local_classes,
                             ) {
-                                let ctor_id = local_fns.get(&lhs).copied();
+                                let ctor_id = state.local_fns.get(&lhs).copied();
                                 let entry =
                                     self.bundle.classes.entry(lhs.clone()).or_insert_with(|| {
                                         JsClassDef {
@@ -955,7 +1314,7 @@ impl JsCompilerSession {
                                     entry.ctor_fn = ctor_id;
                                 }
                                 entry.methods.insert(mname, fid);
-                                local_classes.insert(lhs.clone(), lhs.clone());
+                                state.local_classes.insert(lhs.clone(), lhs.clone());
                             }
                             p.skip_semi();
                             continue;
@@ -965,22 +1324,26 @@ impl JsCompilerSession {
                 if p.peek_n(1).kind == JsTokKind::Dot
                     && matches!(&p.peek_n(2).kind, JsTokKind::Ident(_))
                     && p.peek_n(3).kind == JsTokKind::Equal
-                    && (local_fns.contains_key(&lhs) || env_consts.contains_key(&lhs))
+                    && (state.local_fns.contains_key(&lhs) || state.env_consts.contains_key(&lhs))
                 {
-                    p.bump(); // lhs
-                    p.bump(); // .
+                    p.bump();
+                    p.bump();
                     let prop = p.try_ident().unwrap_or_default();
-                    p.bump(); // =
-                    if let Ok(rhs_expr) =
-                        p.parse_expr(&mut self.bundle, &local_fns, &env_consts, &local_classes)
-                    {
-                        if let Some(&owner_fid) = local_fns.get(&lhs) {
+                    p.bump();
+                    if let Ok(rhs_expr) = p.parse_expr(
+                        &mut self.bundle,
+                        &state.local_fns,
+                        &state.env_consts,
+                        &state.local_classes,
+                    ) {
+                        if let Some(&owner_fid) = state.local_fns.get(&lhs) {
                             let prop_tgt = match &rhs_expr {
                                 JsExpr::FnRef(fid) => Some(JsExportTarget::Function(*fid)),
-                                JsExpr::Var(v) => {
-                                    local_fns.get(v).map(|id| JsExportTarget::Function(*id))
-                                }
-                                _ => eval_pure_top_expr(&rhs_expr, &self.bundle, &env_consts)
+                                JsExpr::Var(v) => state
+                                    .local_fns
+                                    .get(v)
+                                    .map(|id| JsExportTarget::Function(*id)),
+                                _ => eval_pure_top_expr(&rhs_expr, &self.bundle, &state.env_consts)
                                     .map(JsExportTarget::Const),
                             };
                             if let Some(tgt) = prop_tgt {
@@ -992,12 +1355,13 @@ impl JsCompilerSession {
                         }
                         match rhs_expr {
                             JsExpr::FnRef(fid) => {
-                                exports
+                                state
+                                    .exports
                                     .insert(format!("{lhs}.{prop}"), JsExportTarget::Function(fid));
                             }
                             JsExpr::Var(ref v) => {
-                                if let Some(&fid) = local_fns.get(v) {
-                                    exports.insert(
+                                if let Some(&fid) = state.local_fns.get(v) {
+                                    state.exports.insert(
                                         format!("{lhs}.{prop}"),
                                         JsExportTarget::Function(fid),
                                     );
@@ -1016,36 +1380,10 @@ impl JsCompilerSession {
             }
         }
         if let Some(err) = p.fatal_error.take() {
-            stack.remove(path);
+            stack.remove(state.path);
             return Err(err);
         }
-
-        // Backfill captured top-level module constants for hoisted/nested JS functions.
-        if !env_consts.is_empty() {
-            for f in self.bundle.functions.iter_mut().skip(start_fn_idx) {
-                let fresh = collect_captured_consts(&f.body, &f.params, &env_consts);
-                for (k, v) in fresh {
-                    if !f.captures.iter().any(|(ck, _)| ck == &k) {
-                        f.captures.push((k, v));
-                    }
-                }
-            }
-        }
-
-        let loaded = LoadedJsModule {
-            file_path: path.to_path_buf(),
-            exports,
-            fn_props: self.fn_props.clone(),
-        };
-        stack.remove(path);
-        if let Some(wk) = wanted_key {
-            self.filtered_modules
-                .insert((path.to_path_buf(), wk), loaded.clone());
-        } else {
-            self.modules_by_path
-                .insert(path.to_path_buf(), loaded.clone());
-        }
-        Ok(loaded)
+        Ok(())
     }
 
     fn resolve_sub_module(
@@ -1124,8 +1462,31 @@ impl JsCompilerSession {
                 match tgt {
                     JsExportTarget::Function(id) | JsExportTarget::ClassCtor(id) => {
                         local_fns.insert(alias.clone(), *id);
+                        if let Some(props) = dep.fn_props.get(id) {
+                            for (pk, ptgt) in props {
+                                if let JsExportTarget::Function(pid) = ptgt {
+                                    local_fns.insert(format!("{alias}.{pk}"), *pid);
+                                } else if let JsExportTarget::Const(pv) = ptgt {
+                                    env_consts.insert(format!("{alias}.{pk}"), pv.clone());
+                                }
+                            }
+                        }
                     }
                     JsExportTarget::Const(v) => {
+                        if let StateValue::Object(map) = v {
+                            for (mk, mv) in map {
+                                if let Some(fid) = mv
+                                    .display()
+                                    .strip_prefix(FN_TAG_PREFIX)
+                                    .and_then(|s| s.split(':').next())
+                                    .and_then(|n| n.parse::<usize>().ok())
+                                {
+                                    local_fns.insert(format!("{alias}.{mk}"), fid);
+                                } else {
+                                    env_consts.insert(format!("{alias}.{mk}"), mv.clone());
+                                }
+                            }
+                        }
                         env_consts.insert(alias.clone(), v.clone());
                     }
                     _ => {}
@@ -1144,6 +1505,7 @@ impl JsCompilerSession {
         env_consts: &mut BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
         exports: &mut BTreeMap<String, JsExportTarget>,
+        pending_exports: &mut Vec<(String, String)>,
         stack: &mut HashSet<PathBuf>,
         depth: usize,
     ) {
@@ -1244,6 +1606,8 @@ impl JsCompilerSession {
                             for (k, tgt) in &dep.exports {
                                 if let JsExportTarget::Function(id) = tgt {
                                     local_fns.insert(format!("{name}.{k}"), *id);
+                                } else if let JsExportTarget::ClassCtor(id) = tgt {
+                                    local_fns.insert(format!("{name}.{k}"), *id);
                                 } else if let JsExportTarget::Const(v) = tgt {
                                     env_consts.insert(format!("{name}.{k}"), v.clone());
                                 }
@@ -1277,6 +1641,8 @@ impl JsCompilerSession {
                             if is_export {
                                 exports.insert(name, JsExportTarget::Const(val));
                             }
+                        } else if is_export {
+                            pending_exports.push((name.clone(), ref_name.clone()));
                         }
                     }
                     JsExpr::Prop { target, prop } => {
@@ -1316,28 +1682,69 @@ impl JsCompilerSession {
         &mut self,
         export_name: &str,
         p: &mut JsParser<'_>,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-        exports: &mut BTreeMap<String, JsExportTarget>,
+        state: &mut ModuleScanState<'_>,
+        stack: &mut HashSet<PathBuf>,
+        depth: usize,
     ) {
-        if let Ok(expr) = p.parse_expr(&mut self.bundle, local_fns, env_consts, local_classes) {
+        if p.is_kw("require") && p.peek_n(1).kind == JsTokKind::LParen {
+            p.bump();
+            p.bump();
+            if let JsTokKind::Str(spec) = p.peek().kind.clone() {
+                p.bump();
+                let _ = p.eat_kind(&JsTokKind::RParen);
+                let has_factory_call = p.peek().kind == JsTokKind::LParen;
+                if has_factory_call {
+                    if let Some(end_c) =
+                        find_balanced_span(p.tokens, p.pos, JsTokKind::LParen, JsTokKind::RParen)
+                    {
+                        p.pos = end_c + 1;
+                    }
+                }
+                if let Ok(Some(dep)) =
+                    self.resolve_sub_module(&state.file_dir, &spec, stack, depth + 1)
+                {
+                    if export_name == "default" {
+                        for (k, tgt) in dep.exports {
+                            state.exports.entry(k).or_insert(tgt);
+                        }
+                    } else if let Some(def) = dep.exports.get("default").cloned() {
+                        state.exports.insert(export_name.to_string(), def);
+                    }
+                }
+                return;
+            }
+        }
+        if let Ok(expr) = p.parse_expr(
+            &mut self.bundle,
+            &state.local_fns,
+            &state.env_consts,
+            &state.local_classes,
+        ) {
             Self::bind_js_expr_export(
                 export_name,
                 &expr,
                 &self.bundle,
-                local_fns,
-                env_consts,
-                exports,
+                &state.local_fns,
+                &state.local_classes,
+                &state.env_consts,
+                &mut state.exports,
             );
+            if let JsExpr::Var(ref ident) = expr {
+                if !state.exports.contains_key(export_name) {
+                    state
+                        .pending_exports
+                        .push((export_name.to_string(), ident.clone()));
+                }
+            }
         }
     }
 
     fn bind_js_expr_export(
         export_name: &str,
         expr: &JsExpr,
-        _bundle: &JsAotBundle,
+        bundle: &JsAotBundle,
         local_fns: &BTreeMap<String, usize>,
+        local_classes: &HashMap<String, String>,
         env_consts: &BTreeMap<String, StateValue>,
         exports: &mut BTreeMap<String, JsExportTarget>,
     ) {
@@ -1345,15 +1752,72 @@ impl JsCompilerSession {
             JsExpr::FnRef(id) => {
                 exports.insert(export_name.to_string(), JsExportTarget::Function(*id));
             }
+            JsExpr::Object(items) if export_name == "default" => {
+                for item in items {
+                    if let JsObjItem::Prop { key, val } = item {
+                        Self::bind_js_expr_export(
+                            key,
+                            val,
+                            bundle,
+                            local_fns,
+                            local_classes,
+                            env_consts,
+                            exports,
+                        );
+                    }
+                }
+            }
             JsExpr::Var(name) => {
                 if let Some(&id) = local_fns.get(name) {
                     exports.insert(export_name.to_string(), JsExportTarget::Function(id));
+                } else if local_classes.contains_key(name) {
+                    if let Some(cid) = bundle.classes.get(name).and_then(|c| c.ctor_fn) {
+                        exports.insert(export_name.to_string(), JsExportTarget::ClassCtor(cid));
+                    }
                 } else if let Some(v) = env_consts.get(name) {
                     exports.insert(export_name.to_string(), JsExportTarget::Const(v.clone()));
+                } else {
+                    let prefix = format!("{name}.");
+                    for (k, id) in local_fns {
+                        if let Some(sub) = k.strip_prefix(&prefix) {
+                            let target_key = if export_name == "default" {
+                                sub.to_string()
+                            } else {
+                                format!("{export_name}.{sub}")
+                            };
+                            exports.insert(target_key, JsExportTarget::Function(*id));
+                        }
+                    }
+                    for (k, v) in env_consts {
+                        if let Some(sub) = k.strip_prefix(&prefix) {
+                            let target_key = if export_name == "default" {
+                                sub.to_string()
+                            } else {
+                                format!("{export_name}.{sub}")
+                            };
+                            exports.insert(target_key, JsExportTarget::Const(v.clone()));
+                        }
+                    }
+                }
+            }
+            JsExpr::Prop { target, prop } => {
+                if let JsExpr::Var(obj) = target.as_ref() {
+                    let dotted = format!("{obj}.{prop}");
+                    if let Some(&id) = local_fns.get(&dotted) {
+                        exports.insert(export_name.to_string(), JsExportTarget::Function(id));
+                        return;
+                    }
+                    if let Some(v) = env_consts.get(&dotted) {
+                        exports.insert(export_name.to_string(), JsExportTarget::Const(v.clone()));
+                        return;
+                    }
+                }
+                if let Some(v) = eval_pure_top_expr(expr, bundle, env_consts) {
+                    exports.insert(export_name.to_string(), JsExportTarget::Const(v));
                 }
             }
             other => {
-                if let Some(v) = eval_pure_top_expr(other, _bundle, env_consts) {
+                if let Some(v) = eval_pure_top_expr(other, bundle, env_consts) {
                     exports.insert(export_name.to_string(), JsExportTarget::Const(v));
                 }
             }
@@ -1779,6 +2243,10 @@ enum JsTokKind {
     MinusEqual,
     StarEqual,
     SlashEqual,
+    PercentEqual,
+    PipeEqual,
+    AmpEqual,
+    CaretEqual,
     PlusPlus,
     MinusMinus,
     EqEq,
@@ -2128,6 +2596,10 @@ fn tokenize_js(src: &str, path: &Path) -> Result<Vec<JsTok>, CompileError> {
             ("-=", JsTokKind::MinusEqual),
             ("*=", JsTokKind::StarEqual),
             ("/=", JsTokKind::SlashEqual),
+            ("%=", JsTokKind::PercentEqual),
+            ("|=", JsTokKind::PipeEqual),
+            ("&=", JsTokKind::AmpEqual),
+            ("^=", JsTokKind::CaretEqual),
             ("++", JsTokKind::PlusPlus),
             ("--", JsTokKind::MinusMinus),
             ("**", JsTokKind::StarStar),
@@ -2229,20 +2701,26 @@ impl<'a> JsParser<'a> {
     }
 
     fn peek(&self) -> &JsTok {
-        self.tokens
-            .get(self.pos)
-            .unwrap_or_else(|| self.tokens.last().unwrap())
+        static EOF_TOK: JsTok = JsTok {
+            kind: JsTokKind::Eof,
+            line: 0,
+            col: 0,
+        };
+        self.tokens.get(self.pos).unwrap_or(&EOF_TOK)
     }
 
     fn peek_n(&self, n: usize) -> &JsTok {
-        self.tokens
-            .get(self.pos + n)
-            .unwrap_or_else(|| self.tokens.last().unwrap())
+        static EOF_TOK: JsTok = JsTok {
+            kind: JsTokKind::Eof,
+            line: 0,
+            col: 0,
+        };
+        self.tokens.get(self.pos + n).unwrap_or(&EOF_TOK)
     }
 
     fn bump(&mut self) -> JsTok {
         let t = self.peek().clone();
-        if self.pos + 1 < self.tokens.len() {
+        if self.pos < self.tokens.len() {
             self.pos += 1;
         }
         t
@@ -2521,13 +2999,14 @@ impl<'a> JsParser<'a> {
         Some((name, fn_id))
     }
 
+    #[allow(clippy::type_complexity)]
     fn parse_class_def(
         &mut self,
         bundle: &mut JsAotBundle,
         local_fns: &BTreeMap<String, usize>,
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
-    ) -> Option<(String, JsClassDef)> {
+    ) -> Option<(String, JsClassDef, Vec<(String, usize)>)> {
         let name = self.try_ident()?;
         self.skip_ts_generics();
         if self.eat_kw("extends") {
@@ -2535,9 +3014,17 @@ impl<'a> JsParser<'a> {
         }
         self.expect_kind(&JsTokKind::LBrace).ok()?;
         let mut cdef = JsClassDef::default();
+        let mut static_methods: Vec<(String, usize)> = Vec::new();
         while self.peek().kind != JsTokKind::RBrace && self.peek().kind != JsTokKind::Eof {
             let before = self.pos;
-            let _ = self.eat_kw("static") || self.eat_kw("public") || self.eat_kw("private");
+            let mut is_static = false;
+            while self.is_kw("static") || self.is_kw("public") || self.is_kw("private") {
+                if self.eat_kw("static") {
+                    is_static = true;
+                } else {
+                    self.bump();
+                }
+            }
             let Some(mname) = self.try_ident() else {
                 self.bump();
                 continue;
@@ -2565,6 +3052,8 @@ impl<'a> JsParser<'a> {
                         });
                         if mname == "constructor" {
                             cdef.ctor_fn = Some(id);
+                        } else if is_static {
+                            static_methods.push((mname, id));
                         } else {
                             cdef.methods.insert(mname, id);
                         }
@@ -2578,7 +3067,7 @@ impl<'a> JsParser<'a> {
             }
         }
         let _ = self.eat_kind(&JsTokKind::RBrace);
-        Some((name, cdef))
+        Some((name, cdef, static_methods))
     }
 
     fn parse_block(
@@ -2763,10 +3252,10 @@ impl<'a> JsParser<'a> {
         }
         if self.eat_kw("for") {
             self.expect_kind(&JsTokKind::LParen)?;
-            // Check `for (const/let/var x of iterable)`
+            // Check `for (const/let/var x of iterable)` or `for ([const/let/var] k in obj)`
             let save = self.pos;
-            if self.eat_kw("const") || self.eat_kw("let") || self.eat_kw("var") {
-                let pat = self.parse_pattern(bundle, local_fns, env_consts, local_classes)?;
+            let _had_decl = self.eat_kw("const") || self.eat_kw("let") || self.eat_kw("var");
+            if let Ok(pat) = self.parse_pattern(bundle, local_fns, env_consts, local_classes) {
                 if self.eat_kw("of") {
                     let iterable = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
                     self.expect_kind(&JsTokKind::RParen)?;
@@ -2782,6 +3271,24 @@ impl<'a> JsParser<'a> {
                     return Ok(Some(JsStmt::ForOf {
                         binding: pat,
                         iterable,
+                        body,
+                    }));
+                }
+                if self.eat_kw("in") {
+                    let obj = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+                    self.expect_kind(&JsTokKind::RParen)?;
+                    let body = if self.peek().kind == JsTokKind::LBrace {
+                        self.parse_block(bundle, local_fns, env_consts, local_classes)?
+                    } else if let Some(s) =
+                        self.parse_stmt(bundle, local_fns, env_consts, local_classes)?
+                    {
+                        vec![s]
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(Some(JsStmt::ForIn {
+                        binding: pat,
+                        obj,
                         body,
                     }));
                 }
@@ -2974,6 +3481,10 @@ impl<'a> JsParser<'a> {
                     JsTokKind::MinusEqual => Some(JsAssignOp::Sub),
                     JsTokKind::StarEqual => Some(JsAssignOp::Mul),
                     JsTokKind::SlashEqual => Some(JsAssignOp::Div),
+                    JsTokKind::PercentEqual => Some(JsAssignOp::Mod),
+                    JsTokKind::PipeEqual => Some(JsAssignOp::BitOr),
+                    JsTokKind::AmpEqual => Some(JsAssignOp::BitAnd),
+                    JsTokKind::CaretEqual => Some(JsAssignOp::BitXor),
                     _ => None,
                 };
                 if let Some(op) = op_opt {
@@ -3118,6 +3629,8 @@ impl<'a> JsParser<'a> {
                 ops.push(2);
             } else if self.eat_kw("typeof") {
                 ops.push(3);
+            } else if self.eat_kw("void") {
+                ops.push(4);
             } else {
                 break;
             }
@@ -3128,7 +3641,8 @@ impl<'a> JsParser<'a> {
                 0 => JsExpr::UnaryNot(Box::new(expr)),
                 1 => JsExpr::UnaryNeg(Box::new(expr)),
                 2 => JsExpr::UnaryPlus(Box::new(expr)),
-                _ => JsExpr::UnaryTypeof(Box::new(expr)),
+                3 => JsExpr::UnaryTypeof(Box::new(expr)),
+                _ => JsExpr::Seq(vec![expr, JsExpr::Lit(StateValue::Null)]),
             };
         }
         Ok(expr)
@@ -3169,6 +3683,13 @@ impl<'a> JsParser<'a> {
                     callee: Box::new(expr),
                     args,
                 };
+            } else if matches!(expr, JsExpr::Var(_))
+                && (self.eat_kind(&JsTokKind::PlusPlus) || self.eat_kind(&JsTokKind::MinusMinus))
+            {
+                let inc = self.tokens[self.pos - 1].kind == JsTokKind::PlusPlus;
+                if let JsExpr::Var(var) = expr {
+                    expr = JsExpr::PostfixUpdate { var, inc };
+                }
             } else {
                 break;
             }
@@ -3262,21 +3783,32 @@ impl<'a> JsParser<'a> {
                 self.skip_ts_generics();
                 let (params, rest) =
                     self.parse_params(bundle, local_fns, env_consts, local_classes)?;
-                let body = self.parse_block(bundle, local_fns, env_consts, local_classes)?;
-                let captures = collect_captured_consts(&body, &params, env_consts);
+                let fname = if opt_name.is_empty() {
+                    "<anon>".to_string()
+                } else {
+                    opt_name.clone()
+                };
                 let fid = bundle.push_fn(JsFuncIr {
                     id: 0,
-                    name: if opt_name.is_empty() {
-                        "<anon>".into()
-                    } else {
-                        opt_name
-                    },
+                    name: fname,
                     source_file: self.file_name.to_string(),
-                    params,
-                    rest_param: rest,
-                    body,
-                    captures,
+                    params: Vec::new(),
+                    rest_param: None,
+                    body: Vec::new(),
+                    captures: Vec::new(),
                 });
+                let mut fn_local = local_fns.clone();
+                if !opt_name.is_empty() {
+                    fn_local.insert(opt_name, fid);
+                }
+                let body = self.parse_block(bundle, &fn_local, env_consts, local_classes)?;
+                let captures = collect_captured_consts(&body, &params, env_consts);
+                if let Some(slot) = bundle.functions.get_mut(fid) {
+                    slot.params = params;
+                    slot.rest_param = rest;
+                    slot.body = body;
+                    slot.captures = captures;
+                }
                 Ok(JsExpr::FnRef(fid))
             }
             JsTokKind::Ident(id) if id == "new" => {
@@ -3586,7 +4118,7 @@ impl<'a> JsParser<'a> {
 fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
     match expr {
         JsExpr::Lit(_) | JsExpr::Regex { .. } | JsExpr::FnRef(_) => {}
-        JsExpr::Var(name) => {
+        JsExpr::Var(name) | JsExpr::PostfixUpdate { var: name, .. } => {
             out.insert(name.clone());
         }
         JsExpr::UnaryNot(e)
@@ -3725,6 +4257,12 @@ fn collect_stmt_vars(stmt: &JsStmt, out: &mut HashSet<String>) {
         }
         JsStmt::ForOf { iterable, body, .. } => {
             collect_expr_vars(iterable, out);
+            for s in body {
+                collect_stmt_vars(s, out);
+            }
+        }
+        JsStmt::ForIn { obj, body, .. } => {
+            collect_expr_vars(obj, out);
             for s in body {
                 collect_stmt_vars(s, out);
             }
@@ -4337,7 +4875,38 @@ fn exec_block(
             } => {
                 let items = eval_js_expr_in(iterable, bundle, frame)?.items().to_vec();
                 for item in items {
+                    if frame.loop_fuel == 0 {
+                        return Err(StateValue::Text("AOT for-of loop limit reached".into()));
+                    }
+                    frame.loop_fuel -= 1;
                     bind_pattern(binding, &item, bundle, frame);
+                    match exec_block(body, bundle, frame)? {
+                        ControlFlow::Break => break,
+                        ControlFlow::Continue => continue,
+                        ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                        ControlFlow::None => {}
+                    }
+                }
+            }
+            JsStmt::ForIn { binding, obj, body } => {
+                let target_val = eval_js_expr_in(obj, bundle, frame)?;
+                let keys: Vec<StateValue> = match target_val {
+                    StateValue::Object(map) => map
+                        .keys()
+                        .filter(|k| !k.starts_with("__"))
+                        .map(|k| StateValue::Text(k.clone()))
+                        .collect(),
+                    StateValue::Array(arr) => (0..arr.len())
+                        .map(|i| StateValue::Text(i.to_string()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for k in keys {
+                    if frame.loop_fuel == 0 {
+                        return Err(StateValue::Text("AOT for-in loop limit reached".into()));
+                    }
+                    frame.loop_fuel -= 1;
+                    bind_pattern(binding, &k, bundle, frame);
                     match exec_block(body, bundle, frame)? {
                         ControlFlow::Break => break,
                         ControlFlow::Continue => continue,
@@ -4429,6 +4998,10 @@ fn apply_assign_op(cur: &StateValue, op: JsAssignOp, rhs: &StateValue) -> StateV
         JsAssignOp::Sub => apply_js_binop(JsBinOp::Sub, cur, rhs),
         JsAssignOp::Mul => apply_js_binop(JsBinOp::Mul, cur, rhs),
         JsAssignOp::Div => apply_js_binop(JsBinOp::Div, cur, rhs),
+        JsAssignOp::Mod => apply_js_binop(JsBinOp::Mod, cur, rhs),
+        JsAssignOp::BitOr => apply_js_binop(JsBinOp::BitOr, cur, rhs),
+        JsAssignOp::BitAnd => apply_js_binop(JsBinOp::BitAnd, cur, rhs),
+        JsAssignOp::BitXor => apply_js_binop(JsBinOp::BitXor, cur, rhs),
     }
 }
 
@@ -4463,6 +5036,12 @@ fn eval_js_expr_inner(
         }
         JsExpr::Var(name) => Ok(frame.get_var(name).unwrap_or(StateValue::Null)),
         JsExpr::FnRef(id) => Ok(encode_fn_val_in(*id, frame.scope_id)),
+        JsExpr::PostfixUpdate { var, inc } => {
+            let cur = frame.get_var(var).unwrap_or(StateValue::Null).as_i64();
+            let next = if *inc { cur + 1 } else { cur - 1 };
+            frame.set_var(var, StateValue::Int(next));
+            Ok(StateValue::Int(cur))
+        }
         JsExpr::UnaryNot(inner) => Ok(StateValue::Bool(
             !eval_js_expr_in(inner, bundle, frame)?.as_bool(),
         )),
@@ -5997,6 +6576,10 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
                 JsAssignOp::Sub => "-",
                 JsAssignOp::Mul => "*",
                 JsAssignOp::Div => "/",
+                JsAssignOp::Mod => "%",
+                JsAssignOp::BitOr => "|",
+                JsAssignOp::BitAnd => "&",
+                JsAssignOp::BitXor => "^",
             };
             match target {
                 JsAssignTarget::Var(name) => {
@@ -6116,6 +6699,22 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
             s.push_str(&format!("{pad}}}\n"));
             s
         }
+        JsStmt::ForIn {
+            binding,
+            obj,
+            body,
+        } => {
+            let mut s = format!(
+                "{pad}{{\n{pad}    let __obj_keys: Vec<StateValue> = match {} {{ StateValue::Object(m) => m.keys().filter(|k| !k.starts_with(\"__\")).map(|k| StateValue::Text(k.clone())).collect(), StateValue::Array(a) => (0..a.len()).map(|i| StateValue::Text(i.to_string())).collect(), _ => Vec::new() }};\n{pad}    for __item in __obj_keys {{\n",
+                emit_js_expr_rust(obj)
+            );
+            s.push_str(&emit_bind_pattern_rust(binding, "__item"));
+            for st in body {
+                s.push_str(&emit_js_stmt_rust(st, indent + 2, true));
+            }
+            s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
+            s
+        }
         JsStmt::Switch {
             discriminant,
             cases,
@@ -6229,6 +6828,12 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
         ),
         JsExpr::Var(name) => format!("__vars.get({name:?}).cloned().unwrap_or(StateValue::Null)"),
         JsExpr::FnRef(id) => format!("StateValue::Text(format!(\"{FN_TAG_PREFIX}{id}\"))"),
+        JsExpr::PostfixUpdate { var, inc } => {
+            let delta = if *inc { "1" } else { "-1" };
+            format!(
+                "{{ let __old = __vars.get({var:?}).cloned().unwrap_or(StateValue::Null).as_i64(); __vars.insert({var:?}.to_string(), StateValue::Int(__old + ({delta}))); StateValue::Int(__old) }}"
+            )
+        }
         JsExpr::UnaryNot(inner) => format!("StateValue::Bool(!({}).as_bool())", emit_js_expr_rust(inner)),
         JsExpr::UnaryNeg(inner) => format!(
             "{{ let __u = {}; if let Some(__ms) = pingnative_runtime::web_apis::is_js_date_object(&__u) {{ StateValue::Int(-__ms) }} else {{ StateValue::Int(-__u.as_i64()) }} }}",
