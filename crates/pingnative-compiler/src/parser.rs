@@ -10,10 +10,14 @@ use pingnative_runtime::{
     IconStyle, StateValue, SystemBarStyle, VirtualKind,
 };
 
+use crate::adapters::{
+    normalize_package_name, react_icon_svg_markup, NpmAdapterContext, ZustandActionUpdate,
+    ZustandStoreDef,
+};
 use crate::ir::{
     offset_expr_slots, ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, EffectIr, EventHandlerIr,
-    ExprIr, HandlerActionIr, JsxNodeIr, JsxRepeatIr, JsxVirtualIr, ObjectEntryIr, RefHookIr,
-    RouterPropKind, StateHookIr, StringMethodKind, TextSegmentIr,
+    ExprIr, HandlerActionIr, JsxNodeIr, JsxRepeatIr, JsxVirtualIr, LodashOpKind, ObjectEntryIr,
+    RefHookIr, RouterPropKind, StateHookIr, StringMethodKind, TextSegmentIr,
 };
 use crate::lexer::{tokenize, CompileError, Token, TokenKind};
 
@@ -127,6 +131,7 @@ fn compile_tsx_impl(
         active_catch_stack: Vec::new(),
         imported_components: imports.components,
         imported_hooks: imports.hooks,
+        npm_ctx: NpmAdapterContext::default(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),
@@ -174,6 +179,7 @@ struct Parser<'a> {
     active_catch_stack: Vec<(u32, Option<String>, Option<usize>)>,
     imported_components: HashMap<String, LoadedComponent>,
     imported_hooks: HashMap<String, LoadedHook>,
+    npm_ctx: NpmAdapterContext,
     active_form_submit: Option<u32>,
     event_param: Option<String>,
     states: Vec<StateHookIr>,
@@ -233,6 +239,10 @@ impl<'a> Parser<'a> {
                 "PING-E1007",
                 format!("Unsupported syntax: `{kw}` in Native AOT"),
             )),
+            "eval" if self.peek_n(1).kind == TokenKind::LParen => Err(self.err_code(
+                "PING-E1301",
+                "Unsupported dynamic JavaScript: `eval()` cannot execute in zero-JS Native AOT",
+            )),
             _ => Ok(()),
         }
     }
@@ -277,7 +287,7 @@ impl<'a> Parser<'a> {
         // Skip leading imports/types/metadata, capture array constants, and locate entry component function.
         while !matches!(self.peek().kind, TokenKind::Eof) {
             if self.eat_ident("import") {
-                self.skip_statement();
+                self.parse_and_register_import()?;
                 continue;
             }
             if self.eat_ident("type") || self.eat_ident("interface") {
@@ -293,7 +303,7 @@ impl<'a> Parser<'a> {
                 }
                 self.bump(); // export
                 if self.eat_ident("const") {
-                    if !self.try_parse_create_context() {
+                    if !self.try_parse_create_context() && !self.try_parse_npm_module_decl() {
                         self.try_parse_array_const();
                     }
                 } else {
@@ -302,7 +312,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.eat_ident("const") {
-                if !self.try_parse_create_context() {
+                if !self.try_parse_create_context() && !self.try_parse_npm_module_decl() {
                     self.try_parse_array_const();
                 }
                 continue;
@@ -352,10 +362,12 @@ impl<'a> Parser<'a> {
                     self.try_parse_os_or_hook_destructure();
                 } else if self.try_parse_component_hook_const() {
                     // Handled useRef, useContext, useMemo, useCallback, useRouter, useParams, useSearchParams, usePathname
+                } else if self.try_parse_npm_module_decl() {
+                    // Handled axios.create, z.object, zustand stores inside component
                 } else if self.is_arrow_handler_decl() {
                     self.try_parse_local_handler()?;
                 } else {
-                    self.try_parse_local_const_expr();
+                    self.try_parse_local_const_expr()?;
                 }
             } else if self.eat_ident("useEffect") {
                 self.parse_use_effect()?;
@@ -776,6 +788,7 @@ impl<'a> Parser<'a> {
             active_catch_stack: self.active_catch_stack.clone(),
             imported_components: self.imported_components.clone(),
             imported_hooks: self.imported_hooks.clone(),
+            npm_ctx: self.npm_ctx.clone(),
             active_form_submit: self.active_form_submit,
             event_param: self.event_param.clone(),
             states: self.states.clone(),
@@ -1004,6 +1017,7 @@ impl<'a> Parser<'a> {
             active_catch_stack: Vec::new(),
             imported_components: self.imported_components.clone(),
             imported_hooks: self.imported_hooks.clone(),
+            npm_ctx: self.npm_ctx.clone(),
             active_form_submit: self.active_form_submit,
             event_param: None,
             states: std::mem::take(&mut self.states),
@@ -1027,7 +1041,7 @@ impl<'a> Parser<'a> {
                 } else if sub.is_arrow_handler_decl() {
                     sub.try_parse_local_handler()?;
                 } else {
-                    sub.try_parse_local_const_expr();
+                    sub.try_parse_local_const_expr()?;
                 }
             } else if sub.eat_ident("useEffect") {
                 sub.parse_use_effect()?;
@@ -1084,6 +1098,9 @@ impl<'a> Parser<'a> {
         };
 
         if !is_fragment {
+            if self.npm_ctx.react_icon_vars.contains(&raw_tag) {
+                return self.parse_react_icon_jsx(&raw_tag);
+            }
             if let Some(comp) = self.imported_components.get(&raw_tag).cloned() {
                 return self.expand_imported_component(comp, &raw_tag);
             }
@@ -1217,6 +1234,8 @@ impl<'a> Parser<'a> {
             String::from("div")
         } else if raw_tag == "Image" {
             String::from("img")
+        } else if let Some(motion_inner) = raw_tag.strip_prefix("motion.") {
+            motion_inner.to_string()
         } else {
             raw_tag.clone()
         };
@@ -2543,6 +2562,20 @@ impl<'a> Parser<'a> {
                     .insert(var_name, ExprIr::RouterProp(RouterPropKind::Pathname));
                 true
             }
+            _ if self.npm_ctx.zustand_stores.contains_key(&callee) => {
+                self.bump(); // store hook name
+                let mut selected_prop: Option<String> = None;
+                if self.peek().kind == TokenKind::LParen {
+                    self.bump();
+                    selected_prop = self.parse_zustand_selector_prop();
+                    let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                }
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                self.bind_zustand_single(&callee, &var_name, selected_prop.as_deref());
+                true
+            }
             _ => {
                 self.pos = saved;
                 false
@@ -3007,30 +3040,35 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn try_parse_local_const_expr(&mut self) {
+    fn try_parse_local_const_expr(&mut self) -> Result<(), CompileError> {
         let saved = self.pos;
         if let TokenKind::Ident(var_name) = self.peek().kind.clone() {
             self.bump();
             if self.peek().kind == TokenKind::Equal {
                 self.bump();
-                if let Ok(expr) = self.parse_expr() {
-                    if matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof)
-                        || self.is_ident("return")
-                        || self.is_ident("const")
-                        || self.is_ident("let")
-                        || self.peek().kind == TokenKind::RBrace
-                    {
-                        if self.peek().kind == TokenKind::Semicolon {
-                            self.bump();
+                match self.parse_expr() {
+                    Ok(expr) => {
+                        if matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof)
+                            || self.is_ident("return")
+                            || self.is_ident("const")
+                            || self.is_ident("let")
+                            || self.peek().kind == TokenKind::RBrace
+                        {
+                            if self.peek().kind == TokenKind::Semicolon {
+                                self.bump();
+                            }
+                            self.derived_exprs.insert(var_name, expr);
+                            return Ok(());
                         }
-                        self.derived_exprs.insert(var_name, expr);
-                        return;
                     }
+                    Err(e) if e.code.starts_with("PING-E13") => return Err(e),
+                    Err(_) => {}
                 }
             }
         }
         self.pos = saved;
         self.skip_statement();
+        Ok(())
     }
 
     fn try_parse_os_or_hook_destructure(&mut self) {
@@ -3092,6 +3130,18 @@ impl<'a> Parser<'a> {
                             self.bump();
                         }
                         self.instantiate_hook(hook, &names);
+                        return;
+                    }
+                    if self.npm_ctx.zustand_stores.contains_key(&hook_name) {
+                        self.bump(); // hook_name
+                        if self.peek().kind == TokenKind::LParen {
+                            self.bump();
+                            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                        }
+                        if self.peek().kind == TokenKind::Semicolon {
+                            self.bump();
+                        }
+                        self.bind_zustand_destructure(&hook_name, &names);
                         return;
                     }
                 }
@@ -3351,6 +3401,32 @@ impl<'a> Parser<'a> {
                     if self.peek().kind == TokenKind::Equal {
                         self.bump();
                         let had_await = self.eat_ident("await");
+                        if let Some(req_arg) = self.try_parse_axios_async_call() {
+                            if self.peek().kind == TokenKind::Semicolon {
+                                self.bump();
+                            }
+                            if had_await && !self.is_direct_setter_only(&var_name) {
+                                let tmp_slot = self.alloc_hidden_slot(&var_name);
+                                self.derived_exprs
+                                    .insert(var_name, ExprIr::StateRef(tmp_slot));
+                                let cont_actions = self.parse_handler_stmts_until_rbrace()?;
+                                let cont_id = self.push_synthetic_event(cont_actions);
+                                actions.push(HandlerActionIr::NativeAsyncToSlot {
+                                    module: "fetch".into(),
+                                    method: "axios".into(),
+                                    arg: req_arg,
+                                    target_slot: tmp_slot,
+                                    resolve_event: Some(cont_id),
+                                    reject_event: None,
+                                });
+                                break;
+                            }
+                            async_bindings.insert(
+                                var_name,
+                                ("fetch".to_string(), "axios".to_string(), req_arg),
+                            );
+                            continue;
+                        }
                         if self.is_ident("fetch") && self.peek_n(1).kind == TokenKind::LParen {
                             let req_arg = self.parse_fetch_call_arg();
                             if self.peek().kind == TokenKind::Semicolon {
@@ -3454,6 +3530,21 @@ impl<'a> Parser<'a> {
             }
 
             if self.eat_ident("await") {
+                if let Some(req_arg) = self.try_parse_axios_async_call() {
+                    let sink = self.alloc_hidden_slot("__await_axios");
+                    actions.push(HandlerActionIr::NativeAsyncToSlot {
+                        module: "fetch".into(),
+                        method: "axios".into(),
+                        arg: req_arg,
+                        target_slot: sink,
+                        resolve_event: None,
+                        reject_event: None,
+                    });
+                    if self.peek().kind == TokenKind::Semicolon {
+                        self.bump();
+                    }
+                    continue;
+                }
                 if self.is_ident("fetch") && self.peek_n(1).kind == TokenKind::LParen {
                     let req_arg = self.parse_fetch_call_arg();
                     let sink = self.alloc_hidden_slot("__await_fetch");
@@ -4560,6 +4651,70 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(id) if id == "await" => self.parse_primary_atom(),
             TokenKind::Ident(id) => {
+                if id == "eval" && self.peek().kind == TokenKind::LParen {
+                    return Err(self.err_code(
+                        "PING-E1301",
+                        "Unsupported dynamic JavaScript: `eval()` cannot execute in zero-JS Native AOT",
+                    ));
+                }
+                if id == "new" {
+                    if let TokenKind::Ident(ctor) = self.peek().kind.clone() {
+                        if ctor == "Function" {
+                            return Err(self.err_code(
+                                "PING-E1301",
+                                "Unsupported dynamic JavaScript: `new Function()` cannot execute in zero-JS Native AOT",
+                            ));
+                        }
+                        if ctor == "Proxy" {
+                            return Err(self.err_code(
+                                "PING-E1302",
+                                "Unsupported dynamic JavaScript: `Proxy` runtime reflection is unsupported in Native AOT",
+                            ));
+                        }
+                        if ctor == "URL" && self.peek_n(1).kind == TokenKind::LParen {
+                            self.bump(); // URL
+                            self.bump(); // (
+                            let url_expr = Box::new(self.parse_expr()?);
+                            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                            if self.peek().kind == TokenKind::Dot {
+                                self.bump();
+                                let prop = self.expect_ident()?;
+                                if prop == "searchParams"
+                                    && self.peek().kind == TokenKind::Dot
+                                    && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if m == "get")
+                                {
+                                    self.bump(); // .
+                                    self.bump(); // get
+                                    self.expect_kind(&TokenKind::LParen)?;
+                                    let qk = match self.bump().kind {
+                                        TokenKind::StringLit(s) => Some(s),
+                                        _ => None,
+                                    };
+                                    let _ =
+                                        self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                                    return Ok(ExprIr::UrlProp {
+                                        url: url_expr,
+                                        prop,
+                                        query_key: qk,
+                                    });
+                                }
+                                return Ok(ExprIr::UrlProp {
+                                    url: url_expr,
+                                    prop,
+                                    query_key: None,
+                                });
+                            }
+                            return Ok(ExprIr::UrlProp {
+                                url: url_expr,
+                                prop: "href".into(),
+                                query_key: None,
+                            });
+                        }
+                    }
+                }
+                if let Some(npm_expr) = self.try_parse_npm_expr(&id)? {
+                    return Ok(npm_expr);
+                }
                 if self.peek().kind == TokenKind::Dot {
                     if let Some(param) = &self.event_param {
                         if id == *param
@@ -4958,6 +5113,830 @@ impl<'a> Parser<'a> {
         }
         false
     }
+
+    fn parse_and_register_import(&mut self) -> Result<(), CompileError> {
+        if self.is_ident("type")
+            && !matches!(&self.peek_n(1).kind, TokenKind::Ident(f) if f == "from")
+        {
+            self.skip_statement();
+            return Ok(());
+        }
+        if let TokenKind::StringLit(spec) = self.peek().kind.clone() {
+            self.bump();
+            if self.peek().kind == TokenKind::Semicolon {
+                self.bump();
+            }
+            self.check_server_only_import(&spec)?;
+            return Ok(());
+        }
+
+        let mut default_name: Option<String> = None;
+        let mut named: Vec<(String, String)> = Vec::new();
+        while self.peek().kind != TokenKind::Eof && !self.is_ident("from") {
+            if self.peek().kind == TokenKind::Star {
+                self.bump();
+                let _ = self.eat_ident("as");
+                if let TokenKind::Ident(ns) = self.peek().kind.clone() {
+                    self.bump();
+                    default_name = Some(ns);
+                }
+            } else if self.peek().kind == TokenKind::LBrace {
+                self.bump();
+                while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+                    if self.eat_ident("type") {
+                        let _ = self.expect_ident();
+                        if self.eat_ident("as") {
+                            let _ = self.expect_ident();
+                        }
+                    } else if let TokenKind::Ident(orig) = self.peek().kind.clone() {
+                        self.bump();
+                        let alias = if self.eat_ident("as") {
+                            self.expect_ident().unwrap_or_else(|_| orig.clone())
+                        } else {
+                            orig.clone()
+                        };
+                        named.push((orig, alias));
+                    } else {
+                        self.bump();
+                    }
+                    if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                    }
+                }
+                if self.peek().kind == TokenKind::RBrace {
+                    self.bump();
+                }
+            } else if let TokenKind::Ident(def) = self.peek().kind.clone() {
+                self.bump();
+                default_name = Some(def);
+            } else {
+                self.bump();
+            }
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+            }
+        }
+
+        let mut spec = String::new();
+        if self.eat_ident("from") {
+            if let TokenKind::StringLit(s) = self.peek().kind.clone() {
+                self.bump();
+                spec = s;
+            }
+        }
+        if self.peek().kind == TokenKind::Semicolon {
+            self.bump();
+        }
+        if spec.is_empty() {
+            return Ok(());
+        }
+
+        self.check_server_only_import(&spec)?;
+        let top = normalize_package_name(&spec);
+        match top {
+            "axios" => {
+                if let Some(d) = default_name {
+                    self.npm_ctx.axios_vars.insert(d, None);
+                }
+            }
+            "zod" => {
+                if let Some(d) = default_name {
+                    self.npm_ctx.zod_vars.insert(d);
+                }
+                for (orig, alias) in named {
+                    if orig == "z" {
+                        self.npm_ctx.zod_vars.insert(alias);
+                    }
+                }
+            }
+            "lodash" | "lodash-es" => {
+                if let Some(d) = default_name {
+                    self.npm_ctx.lodash_ns_vars.insert(d);
+                }
+                for (orig, alias) in named {
+                    self.npm_ctx.lodash_fn_vars.insert(alias, orig);
+                }
+            }
+            "zustand" => {
+                if let Some(d) = default_name {
+                    self.npm_ctx.zustand_create_vars.insert(d);
+                }
+                for (orig, alias) in named {
+                    if orig == "create" {
+                        self.npm_ctx.zustand_create_vars.insert(alias);
+                    }
+                }
+            }
+            "react-icons" | "lucide-react" => {
+                for (_, alias) in named {
+                    self.npm_ctx.react_icon_vars.insert(alias);
+                }
+            }
+            "react-hook-form" => {
+                for (orig, alias) in named {
+                    if orig == "useForm" {
+                        self.npm_ctx.rhf_use_form_vars.insert(alias);
+                    }
+                }
+            }
+            "framer-motion" => {
+                for (orig, alias) in named {
+                    if orig == "motion" {
+                        self.npm_ctx.framer_motion_vars.insert(alias);
+                    }
+                }
+            }
+            "socket.io-client" => {
+                if let Some(d) = default_name {
+                    self.npm_ctx.socket_io_vars.insert(d);
+                }
+                for (orig, alias) in named {
+                    if orig == "io" {
+                        self.npm_ctx.socket_io_vars.insert(alias);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_server_only_import(&self, spec: &str) -> Result<(), CompileError> {
+        let top = normalize_package_name(spec);
+        if matches!(
+            top,
+            "prisma"
+                | "@prisma/client"
+                | "pg"
+                | "mysql2"
+                | "mongodb"
+                | "mongoose"
+                | "redis"
+                | "nodemailer"
+                | "fs"
+                | "child_process"
+        ) {
+            return Err(self.err_code(
+                "PING-E1303",
+                format!(
+                    "Server-only package `{spec}` cannot be compiled into Native UI; keep database/server logic in Next.js `/api/*` routes and call it via `axios` or `fetch`."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn try_parse_npm_module_decl(&mut self) -> bool {
+        let saved = self.pos;
+        let Ok(var_name) = self.expect_ident() else {
+            self.pos = saved;
+            return false;
+        };
+        if self.peek().kind == TokenKind::Colon {
+            self.bump();
+            while !matches!(
+                self.peek().kind,
+                TokenKind::Equal | TokenKind::Semicolon | TokenKind::Eof
+            ) {
+                self.bump();
+            }
+        }
+        if self.peek().kind != TokenKind::Equal {
+            self.pos = saved;
+            return false;
+        }
+        self.bump(); // =
+
+        let TokenKind::Ident(callee) = self.peek().kind.clone() else {
+            self.pos = saved;
+            return false;
+        };
+
+        // `const api = axios.create({ baseURL: "https://..." })`
+        if self.npm_ctx.axios_vars.contains_key(&callee)
+            && self.peek_n(1).kind == TokenKind::Dot
+            && matches!(&self.peek_n(2).kind, TokenKind::Ident(m) if m == "create")
+            && self.peek_n(3).kind == TokenKind::LParen
+        {
+            self.bump(); // axios
+            self.bump(); // .
+            self.bump(); // create
+            self.bump(); // (
+            let mut base_url = None;
+            if let Ok(ExprIr::ObjectLit(entries)) = self.parse_expr() {
+                for ent in entries {
+                    if let ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Text(v))) = ent {
+                        if k == "baseURL" {
+                            base_url = Some(v);
+                        }
+                    }
+                }
+            }
+            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            if self.peek().kind == TokenKind::Semicolon {
+                self.bump();
+            }
+            self.npm_ctx.axios_vars.insert(var_name, base_url);
+            return true;
+        }
+
+        // `const schema = z.object({ ... })` / `z.string()...`
+        if self.npm_ctx.zod_vars.contains(&callee) && self.peek_n(1).kind == TokenKind::Dot {
+            if let Some(schema_json) = self.try_parse_zod_chain_json() {
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                self.npm_ctx.zod_schemas.insert(var_name, schema_json);
+                return true;
+            }
+        }
+
+        // `const useStore = create((set) => ({ ... }))`
+        if self.npm_ctx.zustand_create_vars.contains(&callee)
+            && (self.peek_n(1).kind == TokenKind::LParen
+                || self.peek_n(1).kind == TokenKind::LAngle)
+        {
+            if let Some(store_def) = self.try_parse_zustand_store() {
+                self.npm_ctx.zustand_stores.insert(var_name, store_def);
+                return true;
+            }
+        }
+
+        self.pos = saved;
+        false
+    }
+
+    fn try_parse_zustand_store(&mut self) -> Option<ZustandStoreDef> {
+        self.bump(); // create
+        let mut _hint = false;
+        self.skip_generic_angle_brackets(&mut _hint);
+        self.expect_kind(&TokenKind::LParen).ok()?;
+        // Curried `create<State>()((set) => ...)`
+        if self.peek().kind == TokenKind::RParen {
+            self.bump();
+            self.expect_kind(&TokenKind::LParen).ok()?;
+        }
+        let _ = self.parse_lambda_params().ok()?;
+        self.expect_kind(&TokenKind::Arrow).ok()?;
+        let had_paren = self.peek().kind == TokenKind::LParen;
+        if had_paren {
+            self.bump();
+        }
+        self.expect_kind(&TokenKind::LBrace).ok()?;
+
+        let mut def = ZustandStoreDef::default();
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+                continue;
+            }
+            let key = match self.bump().kind {
+                TokenKind::Ident(k) | TokenKind::StringLit(k) => k,
+                _ => break,
+            };
+            self.expect_kind(&TokenKind::Colon).ok()?;
+            // Action method: `inc: () => set(...)`
+            if self.peek().kind == TokenKind::LParen {
+                let _ = self.parse_lambda_params();
+                if self.peek().kind == TokenKind::Arrow {
+                    self.bump();
+                    let updates = self.parse_zustand_set_updates();
+                    def.actions.insert(key, updates);
+                    continue;
+                }
+            }
+            // Initial state literal property
+            if let Ok(expr) = self.parse_expr() {
+                let val = eval_const_value(&expr, self.target.unwrap_or(CompileTarget::Web))
+                    .unwrap_or(StateValue::Null);
+                def.fields.push((key, val));
+            }
+        }
+        let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+        if had_paren && self.peek().kind == TokenKind::RParen {
+            self.bump();
+        }
+        let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+        if self.peek().kind == TokenKind::Semicolon {
+            self.bump();
+        }
+        Some(def)
+    }
+
+    fn parse_zustand_set_updates(&mut self) -> Vec<ZustandActionUpdate> {
+        let mut out = Vec::new();
+        let in_block = self.peek().kind == TokenKind::LBrace;
+        if in_block {
+            self.bump();
+        }
+        if self.eat_ident("set") && self.peek().kind == TokenKind::LParen {
+            self.bump(); // (
+            if self.peek().kind == TokenKind::LBrace {
+                if let Ok(ExprIr::ObjectLit(entries)) = self.parse_expr() {
+                    for ent in entries {
+                        if let ObjectEntryIr::Prop(k, ExprIr::Literal(v)) = ent {
+                            out.push(ZustandActionUpdate {
+                                field: k,
+                                value: v,
+                                is_delta: false,
+                            });
+                        }
+                    }
+                }
+            } else if let Ok((params, _)) = self.parse_lambda_params() {
+                let state_param = params.first().cloned().unwrap_or_else(|| "state".into());
+                if self.peek().kind == TokenKind::Arrow {
+                    self.bump();
+                    let hp = self.peek().kind == TokenKind::LParen;
+                    if hp {
+                        self.bump();
+                    }
+                    let saved_local = self.local_vars.contains(&state_param);
+                    self.local_vars.insert(state_param.clone());
+                    if let Ok(ExprIr::ObjectLit(entries)) = self.parse_expr() {
+                        for ent in entries {
+                            if let ObjectEntryIr::Prop(field, rhs) = ent {
+                                match rhs {
+                                    ExprIr::Literal(v) => out.push(ZustandActionUpdate {
+                                        field,
+                                        value: v,
+                                        is_delta: false,
+                                    }),
+                                    ExprIr::Binary {
+                                        op: BinOp::Add | BinOp::Sub,
+                                        left,
+                                        right,
+                                    } => {
+                                        let delta = match (*left, *right) {
+                                            (
+                                                ExprIr::PropAccess { target, prop },
+                                                ExprIr::Literal(StateValue::Int(n)),
+                                            ) if matches!(&*target, ExprIr::LocalVar(v) if v == &state_param)
+                                                && prop == field =>
+                                            {
+                                                Some(n)
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(n) = delta {
+                                            out.push(ZustandActionUpdate {
+                                                field,
+                                                value: StateValue::Int(n),
+                                                is_delta: true,
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if !saved_local {
+                        self.local_vars.remove(&state_param);
+                    }
+                    if hp && self.peek().kind == TokenKind::RParen {
+                        self.bump();
+                    }
+                }
+            }
+            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+        }
+        if in_block {
+            if self.peek().kind == TokenKind::Semicolon {
+                self.bump();
+            }
+            let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+        }
+        out
+    }
+
+    fn parse_zustand_selector_prop(&mut self) -> Option<String> {
+        let (params, _) = self.parse_lambda_params().ok()?;
+        let p = params.first()?;
+        if self.peek().kind != TokenKind::Arrow {
+            return None;
+        }
+        self.bump();
+        if matches!(&self.peek().kind, TokenKind::Ident(id) if id == p)
+            && self.peek_n(1).kind == TokenKind::Dot
+        {
+            self.bump();
+            self.bump();
+            return self.expect_ident().ok();
+        }
+        None
+    }
+
+    fn ensure_zustand_field_slot(
+        &mut self,
+        store_name: &str,
+        field: &str,
+        initial: &StateValue,
+    ) -> usize {
+        let key = format!("{store_name}::{field}");
+        if let Some(&slot) = self.npm_ctx.zustand_bound_slots.get(&key) {
+            return slot;
+        }
+        let slot = self.states.len();
+        self.states.push(StateHookIr {
+            slot,
+            var_name: format!("__zustand_{store_name}_{field}"),
+            setter_name: format!("__zustand_set_{store_name}_{field}"),
+            initial: initial.clone(),
+            initial_expr: None,
+        });
+        self.npm_ctx.zustand_bound_slots.insert(key, slot);
+        slot
+    }
+
+    fn bind_zustand_single(&mut self, store_name: &str, var_name: &str, prop_opt: Option<&str>) {
+        let Some(def) = self.npm_ctx.zustand_stores.get(store_name).cloned() else {
+            return;
+        };
+        let prop = prop_opt.unwrap_or(var_name);
+        if let Some((_, init)) = def.fields.iter().find(|(f, _)| f == prop) {
+            let slot = self.ensure_zustand_field_slot(store_name, prop, init);
+            self.derived_exprs
+                .insert(var_name.to_string(), ExprIr::StateRef(slot));
+        } else if let Some(updates) = def.actions.get(prop) {
+            let mut actions = Vec::new();
+            for u in updates {
+                let init = def
+                    .fields
+                    .iter()
+                    .find(|(f, _)| f == &u.field)
+                    .map(|(_, v)| v)
+                    .unwrap_or(&StateValue::Int(0));
+                let slot = self.ensure_zustand_field_slot(store_name, &u.field, init);
+                let val_expr = if u.is_delta {
+                    ExprIr::Binary {
+                        op: BinOp::Add,
+                        left: Box::new(ExprIr::StateRef(slot)),
+                        right: Box::new(ExprIr::Literal(u.value.clone())),
+                    }
+                } else {
+                    ExprIr::Literal(u.value.clone())
+                };
+                actions.push(HandlerActionIr::SetState {
+                    slot,
+                    value: val_expr,
+                });
+            }
+            self.local_handlers.insert(var_name.to_string(), actions);
+        }
+    }
+
+    fn bind_zustand_destructure(&mut self, store_name: &str, names: &[(String, String)]) {
+        for (alias, prop) in names {
+            self.bind_zustand_single(store_name, alias, Some(prop));
+        }
+    }
+
+    fn try_parse_axios_async_call(&mut self) -> Option<ExprIr> {
+        let TokenKind::Ident(axios_var) = self.peek().kind.clone() else {
+            return None;
+        };
+        let base_opt = self.npm_ctx.axios_vars.get(&axios_var)?.clone();
+        if self.peek_n(1).kind != TokenKind::Dot {
+            return None;
+        }
+        let TokenKind::Ident(method_raw) = self.peek_n(2).kind.clone() else {
+            return None;
+        };
+        if !matches!(
+            method_raw.as_str(),
+            "get" | "post" | "put" | "patch" | "delete"
+        ) || self.peek_n(3).kind != TokenKind::LParen
+        {
+            return None;
+        }
+        self.bump(); // axios_var
+        self.bump(); // .
+        self.bump(); // method
+        self.bump(); // (
+
+        let raw_url_expr = self
+            .parse_expr()
+            .unwrap_or_else(|_| ExprIr::Literal(StateValue::Text(String::new())));
+        let url_expr = match (base_opt, &raw_url_expr) {
+            (Some(base), ExprIr::Literal(StateValue::Text(path))) if path.starts_with('/') => {
+                ExprIr::Literal(StateValue::Text(format!(
+                    "{}{path}",
+                    base.trim_end_matches('/')
+                )))
+            }
+            (Some(base), other) => ExprIr::Template(vec![
+                TextSegmentIr::Literal(base.trim_end_matches('/').to_string()),
+                TextSegmentIr::Expr(other.clone()),
+            ]),
+            (None, _) => raw_url_expr,
+        };
+
+        let mut entries = vec![
+            ObjectEntryIr::Prop("url".into(), url_expr),
+            ObjectEntryIr::Prop(
+                "method".into(),
+                ExprIr::Literal(StateValue::Text(method_raw.to_ascii_uppercase())),
+            ),
+        ];
+        if self.peek().kind == TokenKind::Comma {
+            self.bump();
+            if let Ok(arg2) = self.parse_expr() {
+                if matches!(method_raw.as_str(), "post" | "put" | "patch") {
+                    entries.push(ObjectEntryIr::Prop(
+                        "body".into(),
+                        ExprIr::JsonStringify(Box::new(arg2)),
+                    ));
+                } else if let ExprIr::ObjectLit(cfg_entries) = arg2 {
+                    for ent in cfg_entries {
+                        if let ObjectEntryIr::Prop(k, v) = ent {
+                            if k == "headers" {
+                                entries.push(ObjectEntryIr::Prop("headers".into(), v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+        Some(ExprIr::JsonStringify(Box::new(ExprIr::ObjectLit(entries))))
+    }
+
+    fn try_parse_zod_chain_json(&mut self) -> Option<String> {
+        self.bump(); // z
+        self.expect_kind(&TokenKind::Dot).ok()?;
+        let kind_name = self.expect_ident().ok()?;
+        self.expect_kind(&TokenKind::LParen).ok()?;
+        let mut map = BTreeMap::new();
+        match kind_name.as_str() {
+            "string" => {
+                map.insert("kind".into(), StateValue::Text("string".into()));
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            }
+            "number" => {
+                map.insert("kind".into(), StateValue::Text("number".into()));
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            }
+            "boolean" => {
+                map.insert("kind".into(), StateValue::Text("boolean".into()));
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            }
+            "object" => {
+                map.insert("kind".into(), StateValue::Text("object".into()));
+                let mut fields = BTreeMap::new();
+                if self.peek().kind == TokenKind::LBrace {
+                    self.bump();
+                    while self.peek().kind != TokenKind::RBrace
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        if self.peek().kind == TokenKind::Comma {
+                            self.bump();
+                            continue;
+                        }
+                        let fk = match self.bump().kind {
+                            TokenKind::Ident(k) | TokenKind::StringLit(k) => k,
+                            _ => break,
+                        };
+                        if self.peek().kind == TokenKind::Colon {
+                            self.bump();
+                        }
+                        if matches!(&self.peek().kind, TokenKind::Ident(zv) if self.npm_ctx.zod_vars.contains(zv))
+                        {
+                            if let Some(sub_json) = self.try_parse_zod_chain_json() {
+                                if let Ok(sv) = pingnative_runtime::json::parse_json(&sub_json) {
+                                    fields.insert(fk, sv);
+                                }
+                            }
+                        } else {
+                            let _ = self.parse_expr();
+                        }
+                    }
+                    if self.peek().kind == TokenKind::RBrace {
+                        self.bump();
+                    }
+                }
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                map.insert("fields".into(), StateValue::Object(fields));
+            }
+            _ => {
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                return None;
+            }
+        }
+        while self.peek().kind == TokenKind::Dot {
+            if matches!(
+                &self.peek_n(1).kind,
+                TokenKind::Ident(m) if matches!(m.as_str(), "min" | "max" | "email" | "optional")
+            ) && self.peek_n(2).kind == TokenKind::LParen
+            {
+                self.bump(); // .
+                let mod_name = self.expect_ident().ok()?;
+                self.bump(); // (
+                match mod_name.as_str() {
+                    "min" | "max" => {
+                        if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                            map.insert(mod_name, v);
+                        }
+                    }
+                    "email" => {
+                        map.insert("email".into(), StateValue::Bool(true));
+                    }
+                    "optional" => {
+                        map.insert("optional".into(), StateValue::Bool(true));
+                    }
+                    _ => {}
+                }
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            } else {
+                break;
+            }
+        }
+        Some(pingnative_runtime::json::stringify_json(
+            &StateValue::Object(map),
+        ))
+    }
+
+    fn try_parse_npm_expr(&mut self, id: &str) -> Result<Option<ExprIr>, CompileError> {
+        // `crypto.randomUUID()`
+        if id == "crypto"
+            && self.peek().kind == TokenKind::Dot
+            && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if m == "randomUUID")
+            && self.peek_n(2).kind == TokenKind::LParen
+        {
+            self.bump();
+            self.bump();
+            self.bump();
+            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            return Ok(Some(ExprIr::RandomUuid));
+        }
+
+        // Zod inline `z.object(...).safeParse(val)` or schemaVar `.safeParse(val)` / `.parse(val)`
+        if self.npm_ctx.zod_vars.contains(id) && self.peek().kind == TokenKind::Dot {
+            self.pos -= 1;
+            if let Some(schema_json) = self.try_parse_zod_chain_json() {
+                if self.peek().kind == TokenKind::Dot
+                    && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if m == "safeParse" || m == "parse")
+                    && self.peek_n(2).kind == TokenKind::LParen
+                {
+                    self.bump();
+                    let m = self.expect_ident()?;
+                    self.bump();
+                    let value = Box::new(self.parse_expr()?);
+                    self.expect_kind(&TokenKind::RParen)?;
+                    return Ok(Some(ExprIr::ZodSafeParse {
+                        schema_json,
+                        value,
+                        unwrap_data: m == "parse",
+                    }));
+                }
+                return Ok(Some(ExprIr::Literal(StateValue::Text(schema_json))));
+            }
+            self.bump();
+        }
+        if let Some(schema_json) = self.npm_ctx.zod_schemas.get(id).cloned() {
+            if self.peek().kind == TokenKind::Dot
+                && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if m == "safeParse" || m == "parse")
+                && self.peek_n(2).kind == TokenKind::LParen
+            {
+                self.bump();
+                let m = self.expect_ident()?;
+                self.bump();
+                let value = Box::new(self.parse_expr()?);
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Some(ExprIr::ZodSafeParse {
+                    schema_json,
+                    value,
+                    unwrap_data: m == "parse",
+                }));
+            }
+        }
+
+        // Lodash namespace `_ .uniq(...)` or named `uniq(...)`
+        let lodash_method: Option<String> = if self.npm_ctx.lodash_ns_vars.contains(id)
+            && self.peek().kind == TokenKind::Dot
+            && matches!(&self.peek_n(1).kind, TokenKind::Ident(_))
+            && self.peek_n(2).kind == TokenKind::LParen
+        {
+            self.bump();
+            let m = self.expect_ident()?;
+            Some(m)
+        } else if self.peek().kind == TokenKind::LParen {
+            self.npm_ctx.lodash_fn_vars.get(id).cloned()
+        } else {
+            None
+        };
+        if let Some(m) = lodash_method {
+            let op = match m.as_str() {
+                "uniq" => LodashOpKind::Uniq,
+                "compact" => LodashOpKind::Compact,
+                "flatten" => LodashOpKind::Flatten,
+                "chunk" => LodashOpKind::Chunk,
+                "capitalize" => LodashOpKind::Capitalize,
+                "clamp" => LodashOpKind::Clamp,
+                _ => {
+                    return Err(self.err_code(
+                        "PING-E1304",
+                        format!("Lodash method `{m}()` is not yet supported in Native AOT (supported: uniq, compact, flatten, chunk, capitalize, clamp)"),
+                    ))
+                }
+            };
+            self.bump(); // (
+            let arg = Box::new(self.parse_expr()?);
+            let mut extra = Vec::new();
+            while self.peek().kind == TokenKind::Comma {
+                self.bump();
+                extra.push(self.parse_expr()?);
+            }
+            self.expect_kind(&TokenKind::RParen)?;
+            return Ok(Some(ExprIr::LodashOp { op, arg, extra }));
+        }
+
+        Ok(None)
+    }
+
+    fn parse_react_icon_jsx(&mut self, icon_name: &str) -> Result<JsxNodeIr, CompileError> {
+        let mut size_px = String::from("20");
+        let mut color = String::from("#0F172A");
+        let mut class_name = String::new();
+
+        while self.peek().kind != TokenKind::RAngle
+            && !(self.peek().kind == TokenKind::Slash && self.peek_n(1).kind == TokenKind::RAngle)
+        {
+            if self.peek().kind == TokenKind::Eof {
+                return Err(self.err("Unexpected EOF inside react-icons JSX tag"));
+            }
+            let attr = self.parse_jsx_attr_name()?;
+            if self.peek().kind == TokenKind::Equal {
+                self.bump();
+                match self.peek().kind.clone() {
+                    TokenKind::StringLit(s) => {
+                        self.bump();
+                        match attr.as_str() {
+                            "color" => color = s,
+                            "className" => class_name = s,
+                            "size" => size_px = s,
+                            _ => {}
+                        }
+                    }
+                    TokenKind::LBrace => {
+                        self.bump();
+                        if attr == "size" {
+                            if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                                size_px = v.as_i64().max(8).to_string();
+                            }
+                        } else if attr == "color" {
+                            if let Ok(ExprIr::Literal(StateValue::Text(c))) = self.parse_expr() {
+                                color = c;
+                            }
+                        }
+                        self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                    }
+                    _ => {
+                        self.bump();
+                    }
+                }
+            }
+        }
+        if self.peek().kind == TokenKind::Slash {
+            self.bump();
+            self.expect_kind(&TokenKind::RAngle)?;
+        } else {
+            self.expect_kind(&TokenKind::RAngle)?;
+            let _ = self.skip_balanced(TokenKind::LAngle, TokenKind::RAngle);
+        }
+
+        let size_cls = format!("w-[{size_px}px] h-[{size_px}px]");
+        let final_class = if class_name.trim().is_empty() {
+            size_cls
+        } else {
+            format!("{size_cls} {class_name}")
+        };
+        let id = self.next_node_id;
+        self.next_node_id += 1;
+        Ok(JsxNodeIr {
+            id,
+            key_expr: None,
+            tag: "svg".into(),
+            class_name: final_class,
+            class_segments: Vec::new(),
+            on_click: None,
+            input_slot: None,
+            on_change: None,
+            on_submit: None,
+            is_password: false,
+            placeholder: None,
+            navigate_to: None,
+            navigate_href: Vec::new(),
+            image_src: Vec::new(),
+            svg_markup: Some(react_icon_svg_markup(icon_name, &color)),
+            condition: None,
+            repeat: None,
+            system_bar: None,
+            virtual_list: None,
+            text_segments: Vec::new(),
+            children: Vec::new(),
+        })
+    }
 }
 
 fn substitute_local_var(expr: &mut ExprIr, name: &str, replacement: &ExprIr) {
@@ -4972,6 +5951,7 @@ fn substitute_local_var(expr: &mut ExprIr, name: &str, replacement: &ExprIr) {
         | ExprIr::OsProp(_)
         | ExprIr::NativeAvailable { .. }
         | ExprIr::RouterProp(_)
+        | ExprIr::RandomUuid
         | ExprIr::EventValue => {}
         ExprIr::UnaryNot(e)
         | ExprIr::UnaryNeg(e)
@@ -4979,7 +5959,15 @@ fn substitute_local_var(expr: &mut ExprIr, name: &str, replacement: &ExprIr) {
         | ExprIr::JsonParse(e)
         | ExprIr::JsonStringify(e)
         | ExprIr::PropAccess { target: e, .. }
+        | ExprIr::ZodSafeParse { value: e, .. }
+        | ExprIr::UrlProp { url: e, .. }
         | ExprIr::NativeCall { arg: e, .. } => substitute_local_var(e, name, replacement),
+        ExprIr::LodashOp { arg, extra, .. } => {
+            substitute_local_var(arg, name, replacement);
+            for a in extra {
+                substitute_local_var(a, name, replacement);
+            }
+        }
         ExprIr::Binary { left, right, .. } => {
             substitute_local_var(left, name, replacement);
             substitute_local_var(right, name, replacement);
@@ -5176,6 +6164,7 @@ fn extract_module_exports(src: &str, tokens: &[Token], out: &mut LoadedImports) 
         active_catch_stack: Vec::new(),
         imported_components: HashMap::new(),
         imported_hooks: HashMap::new(),
+        npm_ctx: NpmAdapterContext::default(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),
@@ -5332,6 +6321,7 @@ fn parse_loaded_hook(
         active_catch_stack: Vec::new(),
         imported_components: HashMap::new(),
         imported_hooks: HashMap::new(),
+        npm_ctx: NpmAdapterContext::default(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),

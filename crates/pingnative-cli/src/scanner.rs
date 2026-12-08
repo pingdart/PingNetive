@@ -379,13 +379,41 @@ pub fn scan_nextjs_app_compatibility(app_dir: &Path) -> CompatibilityReport {
                             | "@pingnative/router"
                     ) && third_party.insert(top_pkg.clone())
                     {
-                        findings.push(CompatFinding {
-                            category: CompatCategory::RequiresAdapter,
-                            area: "third-party-npm".into(),
-                            item: top_pkg,
-                            file: rel.clone(),
-                            message: "External NPM packages are not bundled as JS into native binaries; provide a native adapter or guard for Web.".into(),
-                        });
+                        if let Some(spec) =
+                            pingnative_compiler::adapters::lookup_native_adapter(&top_pkg)
+                        {
+                            let cat = match spec.compat_class {
+                                pingnative_compiler::adapters::DepCompatClass::AotCompatible
+                                | pingnative_compiler::adapters::DepCompatClass::NativeAdapter => {
+                                    CompatCategory::Supported
+                                }
+                                pingnative_compiler::adapters::DepCompatClass::WebOnly
+                                | pingnative_compiler::adapters::DepCompatClass::ServerOnly => {
+                                    CompatCategory::WebOnly
+                                }
+                                pingnative_compiler::adapters::DepCompatClass::PartiallyCompatible => {
+                                    CompatCategory::RequiresAdapter
+                                }
+                                pingnative_compiler::adapters::DepCompatClass::Unsupported => {
+                                    CompatCategory::Unsupported
+                                }
+                            };
+                            findings.push(CompatFinding {
+                                category: cat,
+                                area: "npm-compatibility-engine".into(),
+                                item: top_pkg,
+                                file: rel.clone(),
+                                message: format!("{} ({})", spec.notes, spec.engine),
+                            });
+                        } else {
+                            findings.push(CompatFinding {
+                                category: CompatCategory::RequiresAdapter,
+                                area: "third-party-npm".into(),
+                                item: top_pkg,
+                                file: rel.clone(),
+                                message: "No built-in PingNative adapter registered yet; run `pingnative deps inspect <pkg>` or guard for Web.".into(),
+                            });
+                        }
                     }
                 }
             }

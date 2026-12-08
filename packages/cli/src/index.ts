@@ -411,6 +411,11 @@ if (command === "bench") {
   runNativeOrFallback(args);
 }
 
+if (command === "deps") {
+  const forward = allArgs.filter((a, i) => !(i > 0 && allArgs[i - 1] === "--app") && a !== "--app");
+  runNativeOrFallback(["deps", ...forward, "--app", appDir]);
+}
+
 if (command === "dev") {
   const appName = readAppName(appDir);
   if (target === "web") {

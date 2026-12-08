@@ -411,11 +411,21 @@ impl NativeRuntime {
     ) -> Option<(Option<usize>, Option<u32>, StateValue)> {
         let entry = self.in_flight.remove(&request_id)?;
         if ok {
-            let disp = value.display();
+            let final_value = if entry.module == "fetch" && entry.method == "axios" {
+                let already_wrapped = matches!(&value, StateValue::Object(m) if m.contains_key("data") && m.contains_key("status") && m.contains_key("ok"));
+                if already_wrapped {
+                    value
+                } else {
+                    crate::web_apis::axios_response_object(200, &value.display())
+                }
+            } else {
+                value
+            };
+            let disp = final_value.display();
             if entry.module == "clipboard" && entry.method == "read" {
                 self.clipboard_text = disp.clone();
             } else if entry.module == "flashlight" {
-                self.flashlight_on = value.as_bool();
+                self.flashlight_on = final_value.as_bool();
             }
             self.last_result = disp;
             self.last_status = format!("{}.{}:ok", entry.module, entry.method);
@@ -423,7 +433,7 @@ impl NativeRuntime {
             if let Some(res_ev) = entry.on_resolve_event {
                 self.pending_dispatch_events.push(res_ev);
             }
-            Some((entry.target_slot, None, value))
+            Some((entry.target_slot, None, final_value))
         } else {
             let err_msg = crate::security::redact_sensitive_for_log(
                 &error.unwrap_or_else(|| format!("ERROR in {}.{}", entry.module, entry.method)),

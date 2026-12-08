@@ -36,6 +36,16 @@ pub enum StringMethodKind {
     Split,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LodashOpKind {
+    Uniq,
+    Compact,
+    Flatten,
+    Chunk,
+    Capitalize,
+    Clamp,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterPropKind {
     Pathname,
@@ -110,6 +120,22 @@ pub enum ExprIr {
     Template(Vec<TextSegmentIr>),
     JsonParse(Box<ExprIr>),
     JsonStringify(Box<ExprIr>),
+    LodashOp {
+        op: LodashOpKind,
+        arg: Box<ExprIr>,
+        extra: Vec<ExprIr>,
+    },
+    ZodSafeParse {
+        schema_json: String,
+        value: Box<ExprIr>,
+        unwrap_data: bool,
+    },
+    UrlProp {
+        url: Box<ExprIr>,
+        prop: String,
+        query_key: Option<String>,
+    },
+    RandomUuid,
     RouterProp(RouterPropKind),
     EventValue,
 }
@@ -495,13 +521,22 @@ pub fn offset_expr_slots(expr: &mut ExprIr, offset: usize) {
         | ExprIr::OsProp(_)
         | ExprIr::NativeAvailable { .. }
         | ExprIr::RouterProp(_)
+        | ExprIr::RandomUuid
         | ExprIr::EventValue => {}
         ExprIr::StateRef(slot) | ExprIr::RefGet(slot) => *slot += offset,
         ExprIr::UnaryNot(inner)
         | ExprIr::UnaryNeg(inner)
         | ExprIr::StrLen(inner)
         | ExprIr::JsonParse(inner)
-        | ExprIr::JsonStringify(inner) => offset_expr_slots(inner, offset),
+        | ExprIr::JsonStringify(inner)
+        | ExprIr::ZodSafeParse { value: inner, .. }
+        | ExprIr::UrlProp { url: inner, .. } => offset_expr_slots(inner, offset),
+        ExprIr::LodashOp { arg, extra, .. } => {
+            offset_expr_slots(arg, offset);
+            for e in extra {
+                offset_expr_slots(e, offset);
+            }
+        }
         ExprIr::Binary { left, right, .. } | ExprIr::Nullish { left, right } => {
             offset_expr_slots(left, offset);
             offset_expr_slots(right, offset);

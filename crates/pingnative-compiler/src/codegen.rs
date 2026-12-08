@@ -9,7 +9,7 @@ use pingnative_runtime::{StateValue, SystemBarStyle};
 
 use crate::ir::{
     ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, ExprIr, HandlerActionIr, JsxNodeIr,
-    ObjectEntryIr, RouterPropKind, StringMethodKind, TextSegmentIr,
+    LodashOpKind, ObjectEntryIr, RouterPropKind, StringMethodKind, TextSegmentIr,
 };
 
 #[derive(Debug, Clone)]
@@ -1356,7 +1356,11 @@ fn emit_expr_display(expr: &ExprIr, ir: &ComponentIr) -> String {
         | ExprIr::StringMethod { .. }
         | ExprIr::Template(_)
         | ExprIr::JsonParse(_)
-        | ExprIr::JsonStringify(_) => format!("{}.display()", emit_expr_value(expr, ir)),
+        | ExprIr::JsonStringify(_)
+        | ExprIr::LodashOp { .. }
+        | ExprIr::ZodSafeParse { .. }
+        | ExprIr::UrlProp { .. }
+        | ExprIr::RandomUuid => format!("{}.display()", emit_expr_value(expr, ir)),
         ExprIr::EventValue => "state.event_text".into(),
         ExprIr::UnaryNot(_)
         | ExprIr::Binary {
@@ -1606,6 +1610,92 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
         ExprIr::JsonStringify(inner) => {
             format!("StateValue::Text(({}).to_json())", emit_expr_value(inner, ir))
         }
+        ExprIr::LodashOp { op, arg, extra } => match op {
+            LodashOpKind::Uniq => format!(
+                "pingnative_runtime::web_apis::lodash_uniq(&({}))",
+                emit_expr_value(arg, ir)
+            ),
+            LodashOpKind::Compact => format!(
+                "pingnative_runtime::web_apis::lodash_compact(&({}))",
+                emit_expr_value(arg, ir)
+            ),
+            LodashOpKind::Flatten => format!(
+                "pingnative_runtime::web_apis::lodash_flatten(&({}))",
+                emit_expr_value(arg, ir)
+            ),
+            LodashOpKind::Chunk => {
+                let sz = extra
+                    .first()
+                    .map(|e| emit_int_or_bool_expr_top(e, ir))
+                    .unwrap_or_else(|| "1".into());
+                format!(
+                    "pingnative_runtime::web_apis::lodash_chunk(&({}), {sz})",
+                    emit_expr_value(arg, ir)
+                )
+            }
+            LodashOpKind::Capitalize => format!(
+                "StateValue::Text(pingnative_runtime::web_apis::lodash_capitalize(&({}).to_string()))",
+                emit_expr_display(arg, ir)
+            ),
+            LodashOpKind::Clamp => {
+                let lo = extra
+                    .first()
+                    .map(|e| emit_int_or_bool_expr_top(e, ir))
+                    .unwrap_or_else(|| "0".into());
+                let hi = extra
+                    .get(1)
+                    .map(|e| emit_int_or_bool_expr_top(e, ir))
+                    .unwrap_or_else(|| "0".into());
+                format!(
+                    "StateValue::Int(({}).as_i64().clamp({lo}, {hi}))",
+                    emit_expr_value(arg, ir)
+                )
+            }
+        },
+        ExprIr::ZodSafeParse {
+            schema_json,
+            value,
+            unwrap_data,
+        } => {
+            let call = format!(
+                "pingnative_runtime::web_apis::zod_safe_parse_json_spec({schema_json:?}, &({}))",
+                emit_expr_value(value, ir)
+            );
+            if *unwrap_data {
+                format!("{call}.get_prop(\"data\")")
+            } else {
+                call
+            }
+        }
+        ExprIr::UrlProp {
+            url,
+            prop,
+            query_key,
+        } => {
+            let u = emit_expr_display(url, ir);
+            if prop == "searchParams" {
+                let qk = query_key.as_deref().unwrap_or("");
+                format!(
+                    "pingnative_runtime::web_apis::WebUrl::parse(&({u}).to_string()).ok().and_then(|u| u.search_params().get({qk:?}).map(|v| StateValue::Text(v.to_string()))).unwrap_or(StateValue::Null)"
+                )
+            } else {
+                let field = match prop.as_str() {
+                    "hostname" => "hostname",
+                    "protocol" => "protocol",
+                    "port" => "port",
+                    "host" => "host",
+                    "origin" => "origin",
+                    "pathname" => "pathname",
+                    "search" => "search",
+                    "hash" => "hash",
+                    _ => "href",
+                };
+                format!(
+                    "pingnative_runtime::web_apis::WebUrl::parse(&({u}).to_string()).map(|u| StateValue::Text(u.{field})).unwrap_or(StateValue::Null)"
+                )
+            }
+        }
+        ExprIr::RandomUuid => "StateValue::Text(pingnative_runtime::web_apis::random_uuid_v4())".into(),
         ExprIr::EventValue => "state.event_value()".into(),
         _ => format!("StateValue::Int({})", emit_int_or_bool_expr_top(expr, ir)),
     }
@@ -1681,6 +1771,10 @@ fn emit_bool_expr_inner(expr: &ExprIr, ir: &ComponentIr, top_level: bool) -> Str
         | ExprIr::IndexAccess { .. }
         | ExprIr::ArrayMethod { .. }
         | ExprIr::StringMethod { .. }
+        | ExprIr::LodashOp { .. }
+        | ExprIr::ZodSafeParse { .. }
+        | ExprIr::UrlProp { .. }
+        | ExprIr::RandomUuid
         | ExprIr::JsonParse(_) => format!("({}).as_bool()", emit_expr_value(expr, ir)),
         ExprIr::RouterProp(RouterPropKind::CanGoBack) => "(state.nav_history.len() > 1)".into(),
         ExprIr::RouterProp(_) => format!("!({}).is_empty()", emit_expr_display(expr, ir)),

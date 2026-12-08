@@ -1,10 +1,12 @@
 //! PingCompiler: TypeScript/TSX -> ComponentIr -> Native Rust/LLVM AOT compiler.
 
+pub mod adapters;
 pub mod codegen;
 pub mod interpreter;
 pub mod ir;
 pub mod lexer;
 pub mod parser;
+pub mod resolver;
 
 pub use codegen::{emit_full_app_crate, emit_native_crate, emit_rust_module, AppRouteCodegen};
 pub use interpreter::IrNativeApp;
@@ -1239,5 +1241,104 @@ export default function DirectoryPage() {
         assert_eq!(vsec.sections.len(), 2);
         let hdr = vsec.builder.section_header(1, "B");
         assert_eq!(hdr.text.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn compiles_standard_npm_imports_without_wrapper_packages() {
+        let tsx = r##"
+import { useState } from "react";
+import axios from "axios";
+import { z } from "zod";
+import { create } from "zustand";
+import _ from "lodash";
+import { FaHome } from "react-icons/fa";
+import { motion } from "framer-motion";
+
+const useCounterStore = create((set) => ({
+  count: 10,
+  inc: () => set((s) => ({ count: s.count + 1 })),
+}));
+
+const userSchema = z.object({
+  name: z.string().min(2),
+  age: z.number().min(18),
+});
+
+export default function NpmCompatScreen() {
+  const [users, setUsers] = useState([]);
+  const { count, inc } = useCounterStore();
+  const deduped = _.uniq([1, 1, 2, 3]);
+  const title = _.capitalize("pingnative");
+  const check = userSchema.safeParse({ name: "Ravindra", age: 25 });
+  const badCheck = userSchema.safeParse({ name: "A", age: 12 });
+  const parsedHost = new URL("https://example.com/api/users?page=2").hostname;
+  const parsedPage = new URL("https://example.com/api/users?page=2").searchParams.get("page");
+
+  async function fetchUsers() {
+    const res = await axios.get("https://example.com/api/users");
+    setUsers(res.data);
+  }
+
+  return (
+    <motion.div className="p-4 flex flex-col gap-3">
+      <div className="flex flex-row items-center gap-2">
+        <FaHome size={20} color="#2563EB" />
+        <h1>{title}</h1>
+      </div>
+      <p>Store Count: {count}</p>
+      <p>Zod: {check.success ? "ok" : "err"} / {badCheck.success ? "ok" : "err"}</p>
+      <p>Uniq: {deduped.length} | Host: {parsedHost} | Page: {parsedPage}</p>
+      <button onClick={inc}>Inc Store</button>
+      <button onClick={fetchUsers}>Load Axios ({users.length})</button>
+    </motion.div>
+  );
+}
+"##;
+        let ir = compile_tsx_for_target(tsx, pingnative_runtime::CompileTarget::Windows)
+            .expect("Standard NPM imports should compile cleanly without @pingnative/* wrappers");
+        let rust = emit_rust_module(&ir);
+        assert!(rust.contains("lodash_uniq"));
+        assert!(rust.contains("zod_safe_parse_json_spec"));
+        assert!(rust.contains("WebUrl::parse"));
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let tree = host.tree();
+        let row = &tree.children[0];
+        assert!(row.children[0].svg_markup.is_some());
+        assert_eq!(row.children[1].text.as_deref(), Some("Pingnative"));
+        assert_eq!(tree.children[1].text.as_deref(), Some("Store Count: 10"));
+        assert_eq!(tree.children[2].text.as_deref(), Some("Zod: ok / err"));
+        assert_eq!(
+            tree.children[3].text.as_deref(),
+            Some("Uniq: 3 | Host: example.com | Page: 2")
+        );
+
+        let inc_ev = tree.children[4].on_click.expect("Inc Store click event");
+        assert!(host.trigger(inc_ev));
+        assert_eq!(
+            host.tree().children[1].text.as_deref(),
+            Some("Store Count: 11")
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_dynamic_js_and_server_only_imports() {
+        let eval_tsx = r#"
+export default function BadEval() {
+  const x = eval("1+1");
+  return <div>{x}</div>;
+}
+"#;
+        let err_eval = compile_tsx(eval_tsx).unwrap_err();
+        assert_eq!(err_eval.code, "PING-E1301");
+
+        let prisma_tsx = r#"
+import { PrismaClient } from "@prisma/client";
+export default function BadServer() {
+  return <div>bad</div>;
+}
+"#;
+        let err_prisma = compile_tsx(prisma_tsx).unwrap_err();
+        assert_eq!(err_prisma.code, "PING-E1303");
     }
 }

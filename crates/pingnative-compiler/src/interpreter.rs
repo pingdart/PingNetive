@@ -9,7 +9,7 @@ use pingnative_runtime::{
 
 use crate::ir::{
     ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, ExprIr, HandlerActionIr, JsxNodeIr,
-    ObjectEntryIr, RouterPropKind, StringMethodKind, TextSegmentIr,
+    LodashOpKind, ObjectEntryIr, RouterPropKind, StringMethodKind, TextSegmentIr,
 };
 
 pub struct IrNativeApp {
@@ -771,6 +771,78 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
         ExprIr::JsonStringify(inner) => {
             StateValue::Text(eval_expr_env(inner, state, env).to_json())
         }
+        ExprIr::LodashOp { op, arg, extra } => {
+            let val = eval_expr_env(arg, state, env);
+            match op {
+                LodashOpKind::Uniq => pingnative_runtime::web_apis::lodash_uniq(&val),
+                LodashOpKind::Compact => pingnative_runtime::web_apis::lodash_compact(&val),
+                LodashOpKind::Flatten => pingnative_runtime::web_apis::lodash_flatten(&val),
+                LodashOpKind::Chunk => {
+                    let sz = extra
+                        .first()
+                        .map(|e| eval_expr_env(e, state, env).as_i64())
+                        .unwrap_or(1);
+                    pingnative_runtime::web_apis::lodash_chunk(&val, sz)
+                }
+                LodashOpKind::Capitalize => StateValue::Text(
+                    pingnative_runtime::web_apis::lodash_capitalize(&val.display()),
+                ),
+                LodashOpKind::Clamp => {
+                    let lo = extra
+                        .first()
+                        .map(|e| eval_expr_env(e, state, env).as_i64())
+                        .unwrap_or(0);
+                    let hi = extra
+                        .get(1)
+                        .map(|e| eval_expr_env(e, state, env).as_i64())
+                        .unwrap_or(0);
+                    StateValue::Int(val.as_i64().clamp(lo, hi))
+                }
+            }
+        }
+        ExprIr::ZodSafeParse {
+            schema_json,
+            value,
+            unwrap_data,
+        } => {
+            let val = eval_expr_env(value, state, env);
+            let res = pingnative_runtime::web_apis::zod_safe_parse_json_spec(schema_json, &val);
+            if *unwrap_data {
+                res.get_prop("data")
+            } else {
+                res
+            }
+        }
+        ExprIr::UrlProp {
+            url,
+            prop,
+            query_key,
+        } => {
+            let u = eval_expr_env(url, state, env).display();
+            let Ok(parsed) = pingnative_runtime::web_apis::WebUrl::parse(&u) else {
+                return StateValue::Null;
+            };
+            if prop == "searchParams" {
+                parsed
+                    .search_params()
+                    .get(query_key.as_deref().unwrap_or(""))
+                    .map(|v| StateValue::Text(v.to_string()))
+                    .unwrap_or(StateValue::Null)
+            } else {
+                StateValue::Text(match prop.as_str() {
+                    "hostname" => parsed.hostname,
+                    "protocol" => parsed.protocol,
+                    "port" => parsed.port,
+                    "host" => parsed.host,
+                    "origin" => parsed.origin,
+                    "pathname" => parsed.pathname,
+                    "search" => parsed.search,
+                    "hash" => parsed.hash,
+                    _ => parsed.href,
+                })
+            }
+        }
+        ExprIr::RandomUuid => StateValue::Text(pingnative_runtime::web_apis::random_uuid_v4()),
         ExprIr::EventValue => state.event_value(),
         ExprIr::Binary { op, left, right } => {
             if *op == BinOp::And {

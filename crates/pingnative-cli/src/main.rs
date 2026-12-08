@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 mod android_dev_server;
 mod config;
+mod deps_cmd;
 mod desktop_shell;
 mod font_sync;
 mod icon_gen;
@@ -121,6 +122,16 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 println!("{}", rep.format_human());
             }
             Ok(())
+        }
+        "deps" => {
+            let sub_args: Vec<String> = args
+                .iter()
+                .skip(1)
+                .filter(|a| *a != "--json" && *a != "--skip-typecheck")
+                .cloned()
+                .collect();
+            let filtered = strip_flag_pair(&sub_args, "--app");
+            deps_cmd::run_deps_command(&app_dir, &filtered, json_flag)
         }
         "clean" => {
             let dot_pn = app_dir.join(".pingnative");
@@ -3249,6 +3260,23 @@ fn generate_capability_matrix_markdown() -> String {
     out
 }
 
+fn strip_flag_pair(args: &[String], flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == flag {
+            skip_next = true;
+            continue;
+        }
+        out.push(a.clone());
+    }
+    out
+}
+
 fn print_help() {
     println!(
         "PingNative Compiler & Engine CLI (Rust) v0.1.0-alpha.5
@@ -3260,6 +3288,7 @@ Usage:
   pingnative routes --app <path>
   pingnative check --app <path> [--json] [--skip-typecheck]
   pingnative inspect --app <path> [--json]
+  pingnative deps <check|list|inspect|report> [pkg] --app <path> [--json]
   pingnative migrate --app <path> [--dry-run] [--apply --yes] [--revert [--force]] [--json]
   pingnative bench --app <path> [--json] [--with-aot-build]
   pingnative clean --app <path>

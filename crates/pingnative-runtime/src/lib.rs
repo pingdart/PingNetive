@@ -5,6 +5,7 @@ pub mod native;
 pub mod os;
 pub mod security;
 pub mod stor;
+pub mod web_apis;
 
 use std::collections::BTreeMap;
 
@@ -387,7 +388,11 @@ impl StateStore {
             if module == "fetch" {
                 match http_fetch_arg(arg) {
                     Ok(body) => {
-                        let parsed = json::parse_json(&body).unwrap_or(StateValue::Text(body));
+                        let parsed = if method == "axios" {
+                            crate::web_apis::axios_response_object(200, &body)
+                        } else {
+                            json::parse_json(&body).unwrap_or(StateValue::Text(body))
+                        };
                         if let Some((Some(slot), _, val)) =
                             self.native.resolve_async_full(req_id, true, parsed, None)
                         {
