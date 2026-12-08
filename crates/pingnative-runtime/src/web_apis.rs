@@ -1614,13 +1614,950 @@ pub fn js_object_call(method: &str, args: &[StateValue]) -> StateValue {
             .first()
             .and_then(|o| match o {
                 StateValue::Object(m) => m.get("__proto").cloned(),
+                StateValue::Array(_) => {
+                    Some(StateValue::Text("__pn_builtin:Array.prototype".into()))
+                }
                 _ => None,
             })
             .unwrap_or(StateValue::Null),
+        "setPrototypeOf" => {
+            let mut obj = args.first().cloned().unwrap_or(StateValue::Null);
+            let proto = args.get(1).cloned().unwrap_or(StateValue::Null);
+            if let StateValue::Object(ref mut m) = obj {
+                m.insert("__proto".into(), proto.clone());
+                if let StateValue::Object(pm) = proto {
+                    if let Some(cls) = pm.get("__cls") {
+                        m.insert("__cls".into(), cls.clone());
+                    }
+                    for (k, v) in pm {
+                        if !k.starts_with("__") && !m.contains_key(&k) {
+                            m.insert(k, v);
+                        }
+                    }
+                }
+            }
+            obj
+        }
+        "defineProperty" => {
+            let mut obj = args.first().cloned().unwrap_or(StateValue::Null);
+            let prop = args.get(1).map(StateValue::display).unwrap_or_default();
+            if let (StateValue::Object(ref mut m), Some(StateValue::Object(desc))) =
+                (&mut obj, args.get(2))
+            {
+                if let Some(val) = desc.get("value") {
+                    m.insert(prop, val.clone());
+                } else if let Some(getter) = desc.get("get") {
+                    m.insert(format!("__pn_get_{prop}"), getter.clone());
+                }
+            }
+            obj
+        }
+        "defineProperties" => {
+            let mut obj = args.first().cloned().unwrap_or(StateValue::Null);
+            if let (StateValue::Object(ref mut m), Some(StateValue::Object(props))) =
+                (&mut obj, args.get(1))
+            {
+                for (prop, desc_v) in props {
+                    if let StateValue::Object(desc) = desc_v {
+                        if let Some(val) = desc.get("value") {
+                            m.insert(prop.clone(), val.clone());
+                        } else if let Some(getter) = desc.get("get") {
+                            m.insert(format!("__pn_get_{prop}"), getter.clone());
+                        }
+                    }
+                }
+            }
+            obj
+        }
+        "getOwnPropertyDescriptor" => {
+            let (Some(StateValue::Object(m)), Some(k)) = (args.first(), args.get(1)) else {
+                return StateValue::Null;
+            };
+            let key = k.display();
+            if let Some(v) = m.get(&key) {
+                let mut desc = BTreeMap::new();
+                desc.insert("value".into(), v.clone());
+                desc.insert("writable".into(), StateValue::Bool(true));
+                desc.insert("enumerable".into(), StateValue::Bool(true));
+                desc.insert("configurable".into(), StateValue::Bool(true));
+                StateValue::Object(desc)
+            } else {
+                StateValue::Null
+            }
+        }
+        "getOwnPropertySymbols" => StateValue::Array(Vec::new()),
+        "is" => {
+            let a = args.first().unwrap_or(&StateValue::Null);
+            let b = args.get(1).unwrap_or(&StateValue::Null);
+            StateValue::Bool(a == b)
+        }
         "freeze" | "seal" | "preventExtensions" => {
             args.first().cloned().unwrap_or(StateValue::Null)
         }
         _ => StateValue::Null,
+    }
+}
+
+/// Static subset of ECMAScript `Reflect.*` (safe metadata/property operations without `Proxy`).
+pub fn js_reflect_call(method: &str, args: &[StateValue]) -> StateValue {
+    match method {
+        "ownKeys" => js_object_call("getOwnPropertyNames", args),
+        "get" => {
+            let tgt = args.first().unwrap_or(&StateValue::Null);
+            let key = args.get(1).map(StateValue::display).unwrap_or_default();
+            tgt.get_prop(&key)
+        }
+        "has" => {
+            let tgt = args.first().unwrap_or(&StateValue::Null);
+            let key = args.get(1).map(StateValue::display).unwrap_or_default();
+            matches!(tgt, StateValue::Object(m) if m.contains_key(&key)).into_bool_sv()
+        }
+        "set" => StateValue::Bool(matches!(args.first(), Some(StateValue::Object(_)))),
+        "deleteProperty" => StateValue::Bool(matches!(args.first(), Some(StateValue::Object(_)))),
+        "getPrototypeOf" => js_object_call("getPrototypeOf", args),
+        "setPrototypeOf" => StateValue::Bool(matches!(args.first(), Some(StateValue::Object(_)))),
+        _ => StateValue::Null,
+    }
+}
+
+trait IntoBoolSv {
+    fn into_bool_sv(self) -> StateValue;
+}
+impl IntoBoolSv for bool {
+    fn into_bool_sv(self) -> StateValue {
+        StateValue::Bool(self)
+    }
+}
+
+// =============================================================================
+// Phase 13.5E — Standard Web & Node Runtime Primitives (Fetch, URL, Streams, Binary)
+// =============================================================================
+
+pub fn js_url_parse_value(raw: &str, base: Option<&str>) -> Result<StateValue, String> {
+    let resolved = if let Some(b) = base.filter(|s| !s.is_empty()) {
+        if raw.starts_with("http://") || raw.starts_with("https://") {
+            raw.to_string()
+        } else if raw.starts_with('/') {
+            let base_url = WebUrl::parse(b)?;
+            format!("{}{}", base_url.origin, raw)
+        } else {
+            let base_url = WebUrl::parse(b)?;
+            let dir = base_url
+                .pathname
+                .rfind('/')
+                .map(|idx| &base_url.pathname[..=idx])
+                .unwrap_or("/");
+            format!("{}{dir}{raw}", base_url.origin)
+        }
+    } else {
+        raw.to_string()
+    };
+    let parsed = WebUrl::parse(&resolved)?;
+    let mut sp_map = BTreeMap::new();
+    sp_map.insert("__type".into(), StateValue::Text("URLSearchParams".into()));
+    sp_map.insert("__raw".into(), StateValue::Text(parsed.search.clone()));
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("URL".into()));
+    m.insert("href".into(), StateValue::Text(parsed.href));
+    m.insert("protocol".into(), StateValue::Text(parsed.protocol));
+    m.insert("hostname".into(), StateValue::Text(parsed.hostname));
+    m.insert("port".into(), StateValue::Text(parsed.port));
+    m.insert("host".into(), StateValue::Text(parsed.host));
+    m.insert("origin".into(), StateValue::Text(parsed.origin));
+    m.insert("pathname".into(), StateValue::Text(parsed.pathname));
+    m.insert("search".into(), StateValue::Text(parsed.search));
+    m.insert("hash".into(), StateValue::Text(parsed.hash));
+    m.insert("searchParams".into(), StateValue::Object(sp_map));
+    Ok(StateValue::Object(m))
+}
+
+fn parse_sp_entries(val: &StateValue) -> Vec<(String, String)> {
+    if let StateValue::Object(m) = val {
+        if m.get("__type")
+            .is_some_and(|t| t.display() == "URLSearchParams")
+        {
+            let raw = m.get("__raw").map(StateValue::display).unwrap_or_default();
+            return UrlSearchParams::parse(&raw).entries.into_iter().collect();
+        }
+        return m
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__"))
+            .map(|(k, v)| (k.clone(), v.display()))
+            .collect();
+    }
+    if let StateValue::Array(items) = val {
+        let mut pairs = Vec::new();
+        for it in items {
+            let kv = it.items();
+            if kv.len() >= 2 {
+                pairs.push((kv[0].display(), kv[1].display()));
+            }
+        }
+        return pairs;
+    }
+    UrlSearchParams::parse(&val.display()).entries
+}
+
+pub fn js_url_search_params_new(init: Option<&StateValue>) -> StateValue {
+    let pairs = init.map(parse_sp_entries).unwrap_or_default();
+    let mut sp = UrlSearchParams::parse("");
+    sp.entries = pairs;
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("URLSearchParams".into()));
+    m.insert("__raw".into(), StateValue::Text(sp.serialize()));
+    StateValue::Object(m)
+}
+
+pub fn js_url_search_params_call(
+    obj: &StateValue,
+    method: &str,
+    args: &[StateValue],
+) -> (StateValue, Option<StateValue>) {
+    let raw = obj.get_prop("__raw").display();
+    let mut sp = UrlSearchParams::parse(&raw);
+    let key = args.first().map(StateValue::display).unwrap_or_default();
+    match method {
+        "get" => (
+            sp.get(&key)
+                .map(|v| StateValue::Text(v.to_string()))
+                .unwrap_or(StateValue::Null),
+            None,
+        ),
+        "getAll" => (
+            StateValue::Array(
+                sp.get_all(&key)
+                    .into_iter()
+                    .map(|v| StateValue::Text(v.to_string()))
+                    .collect(),
+            ),
+            None,
+        ),
+        "has" => (StateValue::Bool(sp.has(&key)), None),
+        "append" => {
+            let val = args.get(1).map(StateValue::display).unwrap_or_default();
+            sp.append(key, val);
+            let next = obj
+                .clone()
+                .with_prop("__raw", StateValue::Text(sp.serialize()));
+            (StateValue::Null, Some(next))
+        }
+        "set" => {
+            let val = args.get(1).map(StateValue::display).unwrap_or_default();
+            sp.set(key, val);
+            let next = obj
+                .clone()
+                .with_prop("__raw", StateValue::Text(sp.serialize()));
+            (StateValue::Null, Some(next))
+        }
+        "delete" => {
+            sp.delete(&key);
+            let next = obj
+                .clone()
+                .with_prop("__raw", StateValue::Text(sp.serialize()));
+            (StateValue::Null, Some(next))
+        }
+        "sort" => {
+            sp.entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let next = obj
+                .clone()
+                .with_prop("__raw", StateValue::Text(sp.serialize()));
+            (StateValue::Null, Some(next))
+        }
+        "toString" => (StateValue::Text(sp.serialize()), None),
+        "keys" => (
+            StateValue::Array(
+                sp.entries
+                    .into_iter()
+                    .map(|(k, _)| StateValue::Text(k))
+                    .collect(),
+            ),
+            None,
+        ),
+        "values" => (
+            StateValue::Array(
+                sp.entries
+                    .into_iter()
+                    .map(|(_, v)| StateValue::Text(v))
+                    .collect(),
+            ),
+            None,
+        ),
+        "entries" => (
+            StateValue::Array(
+                sp.entries
+                    .into_iter()
+                    .map(|(k, v)| StateValue::Array(vec![StateValue::Text(k), StateValue::Text(v)]))
+                    .collect(),
+            ),
+            None,
+        ),
+        _ => (StateValue::Null, None),
+    }
+}
+
+pub fn js_headers_new(init: Option<&StateValue>) -> StateValue {
+    let mut map = BTreeMap::new();
+    match init {
+        Some(StateValue::Object(m)) => {
+            if let Some(StateValue::Object(inner)) = m.get("__headers") {
+                for (k, v) in inner {
+                    map.insert(k.to_ascii_lowercase(), StateValue::Text(v.display()));
+                }
+            } else {
+                for (k, v) in m {
+                    if !k.starts_with("__") {
+                        map.insert(k.to_ascii_lowercase(), StateValue::Text(v.display()));
+                    }
+                }
+            }
+        }
+        Some(StateValue::Array(arr)) => {
+            for pair in arr {
+                let kv = pair.items();
+                if kv.len() >= 2 {
+                    map.insert(
+                        kv[0].display().to_ascii_lowercase(),
+                        StateValue::Text(kv[1].display()),
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut out = BTreeMap::new();
+    out.insert("__type".into(), StateValue::Text("Headers".into()));
+    out.insert("__headers".into(), StateValue::Object(map));
+    StateValue::Object(out)
+}
+
+pub fn js_headers_call(
+    obj: &StateValue,
+    method: &str,
+    args: &[StateValue],
+) -> (StateValue, Option<StateValue>) {
+    let mut hdrs = match obj.get_prop("__headers") {
+        StateValue::Object(m) => m,
+        _ => BTreeMap::new(),
+    };
+    let key = args
+        .first()
+        .map(StateValue::display)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match method {
+        "get" => (hdrs.get(&key).cloned().unwrap_or(StateValue::Null), None),
+        "has" => (StateValue::Bool(hdrs.contains_key(&key)), None),
+        "set" => {
+            let val = args.get(1).map(StateValue::display).unwrap_or_default();
+            hdrs.insert(key, StateValue::Text(val));
+            let next = obj.clone().with_prop("__headers", StateValue::Object(hdrs));
+            (StateValue::Null, Some(next))
+        }
+        "append" => {
+            let val = args.get(1).map(StateValue::display).unwrap_or_default();
+            let combined = match hdrs.get(&key) {
+                Some(prev) if !prev.display().is_empty() => format!("{}, {val}", prev.display()),
+                _ => val,
+            };
+            hdrs.insert(key, StateValue::Text(combined));
+            let next = obj.clone().with_prop("__headers", StateValue::Object(hdrs));
+            (StateValue::Null, Some(next))
+        }
+        "delete" => {
+            hdrs.remove(&key);
+            let next = obj.clone().with_prop("__headers", StateValue::Object(hdrs));
+            (StateValue::Null, Some(next))
+        }
+        "keys" => (
+            StateValue::Array(hdrs.keys().cloned().map(StateValue::Text).collect()),
+            None,
+        ),
+        "values" => (StateValue::Array(hdrs.values().cloned().collect()), None),
+        "entries" => (
+            StateValue::Array(
+                hdrs.into_iter()
+                    .map(|(k, v)| StateValue::Array(vec![StateValue::Text(k), v]))
+                    .collect(),
+            ),
+            None,
+        ),
+        _ => (StateValue::Null, None),
+    }
+}
+
+pub fn js_abort_controller_new() -> StateValue {
+    let mut sig = BTreeMap::new();
+    sig.insert("__type".into(), StateValue::Text("AbortSignal".into()));
+    sig.insert("aborted".into(), StateValue::Bool(false));
+    sig.insert("reason".into(), StateValue::Null);
+    let mut ctrl = BTreeMap::new();
+    ctrl.insert("__type".into(), StateValue::Text("AbortController".into()));
+    ctrl.insert("signal".into(), StateValue::Object(sig));
+    StateValue::Object(ctrl)
+}
+
+pub fn js_request_new(input: Option<&StateValue>, init: Option<&StateValue>) -> StateValue {
+    let base = input.unwrap_or(&StateValue::Null);
+    let mut url = match base {
+        StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Request") => {
+            m.get("url").map(StateValue::display).unwrap_or_default()
+        }
+        StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "URL") => {
+            m.get("href").map(StateValue::display).unwrap_or_default()
+        }
+        other => other.display(),
+    };
+    if let StateValue::Object(m) = base {
+        if url.is_empty() {
+            url = m
+                .get("url")
+                .or_else(|| m.get("href"))
+                .map(StateValue::display)
+                .unwrap_or_default();
+        }
+    }
+    let init_obj = init.unwrap_or(&StateValue::Null);
+    let method = match init_obj.get_prop("method") {
+        StateValue::Null => {
+            let m = base.get_prop("method");
+            if matches!(m, StateValue::Null) {
+                "GET".to_string()
+            } else {
+                m.display().to_ascii_uppercase()
+            }
+        }
+        v => v.display().to_ascii_uppercase(),
+    };
+    let headers = match init_obj.get_prop("headers") {
+        StateValue::Null => js_headers_new(None),
+        h => js_headers_new(Some(&h)),
+    };
+    let body = init_obj.get_prop("body");
+    let signal = init_obj.get_prop("signal");
+    let mut req = BTreeMap::new();
+    req.insert("__type".into(), StateValue::Text("Request".into()));
+    req.insert("url".into(), StateValue::Text(url));
+    req.insert("method".into(), StateValue::Text(method));
+    req.insert("headers".into(), headers);
+    req.insert("body".into(), body);
+    req.insert("signal".into(), signal);
+    StateValue::Object(req)
+}
+
+pub fn js_response_new(body: Option<&StateValue>, init: Option<&StateValue>) -> StateValue {
+    let status = init
+        .map(|i| i.get_prop("status").as_i64())
+        .filter(|&s| s > 0)
+        .unwrap_or(200);
+    let status_text = init
+        .map(|i| i.get_prop("statusText").display())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if (200..300).contains(&status) {
+                "OK".into()
+            } else {
+                "".into()
+            }
+        });
+    let headers = init
+        .map(|i| js_headers_new(Some(&i.get_prop("headers"))))
+        .unwrap_or_else(|| js_headers_new(None));
+    let body_text = body.map(StateValue::display).unwrap_or_default();
+    let mut resp = BTreeMap::new();
+    resp.insert("__type".into(), StateValue::Text("Response".into()));
+    resp.insert("ok".into(), StateValue::Bool((200..300).contains(&status)));
+    resp.insert("status".into(), StateValue::Int(status));
+    resp.insert("statusText".into(), StateValue::Text(status_text));
+    resp.insert("headers".into(), headers);
+    resp.insert(
+        "url".into(),
+        StateValue::Text(
+            init.map(|i| i.get_prop("url").display())
+                .unwrap_or_default(),
+        ),
+    );
+    resp.insert("redirected".into(), StateValue::Bool(false));
+    resp.insert("__body".into(), StateValue::Text(body_text));
+    StateValue::Object(resp)
+}
+
+pub fn js_response_call(obj: &StateValue, method: &str) -> StateValue {
+    let raw = obj.get_prop("__body").display();
+    match method {
+        "text" => StateValue::Text(raw),
+        "json" => parse_json(&raw).unwrap_or(StateValue::Null),
+        "arrayBuffer" => {
+            let bytes: Vec<StateValue> = raw
+                .as_bytes()
+                .iter()
+                .map(|b| StateValue::Int(*b as i64))
+                .collect();
+            make_array_buffer_obj(bytes)
+        }
+        "clone" => obj.clone(),
+        _ => StateValue::Null,
+    }
+}
+
+/// Executes a synchronous Fetch API call backed by `pingnative_runtime::native::http_fetch_detailed`.
+pub fn js_fetch_perform(
+    input: Option<&StateValue>,
+    init: Option<&StateValue>,
+) -> Result<StateValue, String> {
+    let req = js_request_new(input, init);
+    let sig = req.get_prop("signal");
+    if sig.get_prop("aborted").as_bool() {
+        return Err("AbortError: The operation was aborted.".into());
+    }
+    let url = req.get_prop("url").display();
+    if url.trim().is_empty() {
+        return Err("TypeError: Failed to parse URL from empty fetch target".into());
+    }
+    let method = req.get_prop("method").display();
+    let body = match req.get_prop("body") {
+        StateValue::Null => String::new(),
+        other => other.display(),
+    };
+    let mut headers_obj = BTreeMap::new();
+    if let StateValue::Object(hm) = req.get_prop("headers").get_prop("__headers") {
+        for (k, v) in hm {
+            headers_obj.insert(k, v);
+        }
+    }
+    let arg = if method == "GET" && body.is_empty() && headers_obj.is_empty() {
+        url.clone()
+    } else {
+        let hdr_json = stringify_json(&StateValue::Object(headers_obj));
+        format!("{url}|{method}|{hdr_json}|{body}")
+    };
+    let details = crate::native::http_fetch_detailed(&arg)?;
+    let mut hdr_map = BTreeMap::new();
+    for (k, v) in details.headers {
+        hdr_map.insert(k.to_ascii_lowercase(), v);
+    }
+    let mut headers_wrap = BTreeMap::new();
+    headers_wrap.insert("__type".into(), StateValue::Text("Headers".into()));
+    headers_wrap.insert("__headers".into(), StateValue::Object(hdr_map));
+
+    let body_text = String::from_utf8_lossy(&details.body).into_owned();
+    let bytes: Vec<StateValue> = details
+        .body
+        .into_iter()
+        .map(|b| StateValue::Int(b as i64))
+        .collect();
+    let mut resp = BTreeMap::new();
+    resp.insert("__type".into(), StateValue::Text("Response".into()));
+    resp.insert(
+        "ok".into(),
+        StateValue::Bool((200..300).contains(&details.status)),
+    );
+    resp.insert("status".into(), StateValue::Int(details.status as i64));
+    resp.insert("statusText".into(), StateValue::Text(details.status_text));
+    resp.insert("url".into(), StateValue::Text(url));
+    resp.insert("redirected".into(), StateValue::Bool(false));
+    resp.insert("headers".into(), StateValue::Object(headers_wrap));
+    resp.insert("__body".into(), StateValue::Text(body_text));
+    resp.insert("__bytes".into(), StateValue::Array(bytes));
+    Ok(StateValue::Object(resp))
+}
+
+fn make_array_buffer_obj(bytes: Vec<StateValue>) -> StateValue {
+    let len = bytes.len() as i64;
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("ArrayBuffer".into()));
+    m.insert("byteLength".into(), StateValue::Int(len));
+    m.insert("__bytes".into(), StateValue::Array(bytes));
+    StateValue::Object(m)
+}
+
+pub fn js_array_buffer_new(len_arg: Option<&StateValue>) -> StateValue {
+    let n = len_arg
+        .map(StateValue::as_i64)
+        .unwrap_or(0)
+        .clamp(0, 65_536) as usize;
+    make_array_buffer_obj(vec![StateValue::Int(0); n])
+}
+
+pub fn js_array_buffer_is_view(arg: Option<&StateValue>) -> bool {
+    match arg {
+        Some(StateValue::Array(_)) => true,
+        Some(StateValue::Object(m)) => matches!(
+            m.get("__type").map(StateValue::display).as_deref(),
+            Some("Uint8Array" | "Buffer" | "DataView")
+        ),
+        _ => false,
+    }
+}
+
+pub fn extract_byte_vec(val: &StateValue) -> Vec<u8> {
+    match val {
+        StateValue::Array(items) => items.iter().map(|v| (v.as_i64() & 0xFF) as u8).collect(),
+        StateValue::Text(s) => s.as_bytes().to_vec(),
+        StateValue::Object(m) => {
+            if let Some(StateValue::Array(items)) = m.get("__bytes") {
+                items.iter().map(|v| (v.as_i64() & 0xFF) as u8).collect()
+            } else if let Some(len) = m.get("length").map(StateValue::as_i64) {
+                let n = len.clamp(0, 65_536) as usize;
+                (0..n)
+                    .map(|i| {
+                        (m.get(&i.to_string()).map(StateValue::as_i64).unwrap_or(0) & 0xFF) as u8
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn make_typed_bytes_obj(kind: &str, bytes: Vec<u8>) -> StateValue {
+    let len = bytes.len() as i64;
+    let sv_bytes: Vec<StateValue> = bytes
+        .into_iter()
+        .map(|b| StateValue::Int(b as i64))
+        .collect();
+    let ab = make_array_buffer_obj(sv_bytes.clone());
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text(kind.into()));
+    m.insert("length".into(), StateValue::Int(len));
+    m.insert("byteLength".into(), StateValue::Int(len));
+    m.insert("byteOffset".into(), StateValue::Int(0));
+    m.insert("buffer".into(), ab);
+    m.insert("__bytes".into(), StateValue::Array(sv_bytes));
+    StateValue::Object(m)
+}
+
+pub fn js_uint8_array_new(args: &[StateValue]) -> StateValue {
+    let bytes = match args.first() {
+        Some(StateValue::Int(n)) => vec![0u8; (*n).clamp(0, 65_536) as usize],
+        Some(StateValue::Float(f)) => vec![0u8; (*f as i64).clamp(0, 65_536) as usize],
+        Some(StateValue::Object(m))
+            if m.get("__type")
+                .is_some_and(|t| t.display() == "ArrayBuffer") =>
+        {
+            let raw = extract_byte_vec(&StateValue::Object(m.clone()));
+            let off = args.get(1).map(StateValue::as_i64).unwrap_or(0).max(0) as usize;
+            let len = args
+                .get(2)
+                .map(StateValue::as_i64)
+                .map(|l| l.max(0) as usize)
+                .unwrap_or_else(|| raw.len().saturating_sub(off));
+            raw.into_iter().skip(off).take(len).collect()
+        }
+        Some(other) => extract_byte_vec(other),
+        None => Vec::new(),
+    };
+    make_typed_bytes_obj("Uint8Array", bytes)
+}
+
+pub fn js_data_view_new(args: &[StateValue]) -> StateValue {
+    let raw = args.first().map(extract_byte_vec).unwrap_or_default();
+    let off = args.get(1).map(StateValue::as_i64).unwrap_or(0).max(0) as usize;
+    let len = args
+        .get(2)
+        .map(StateValue::as_i64)
+        .map(|l| l.max(0) as usize)
+        .unwrap_or_else(|| raw.len().saturating_sub(off));
+    let sliced: Vec<u8> = raw.into_iter().skip(off).take(len).collect();
+    let mut obj = make_typed_bytes_obj("DataView", sliced);
+    obj = obj.with_prop("byteOffset", StateValue::Int(off as i64));
+    obj
+}
+
+pub fn js_data_view_call(
+    obj: &StateValue,
+    method: &str,
+    args: &[StateValue],
+) -> (StateValue, Option<StateValue>) {
+    let mut bytes = extract_byte_vec(obj);
+    let idx = args.first().map(StateValue::as_i64).unwrap_or(0).max(0) as usize;
+    let le = args.get(1).is_some_and(StateValue::as_bool);
+    match method {
+        "getUint8" => (
+            StateValue::Int(bytes.get(idx).copied().unwrap_or(0) as i64),
+            None,
+        ),
+        "getInt8" => (
+            StateValue::Int(bytes.get(idx).copied().unwrap_or(0) as i8 as i64),
+            None,
+        ),
+        "getUint16" => {
+            let b0 = bytes.get(idx).copied().unwrap_or(0);
+            let b1 = bytes.get(idx + 1).copied().unwrap_or(0);
+            let v = if le {
+                u16::from_le_bytes([b0, b1])
+            } else {
+                u16::from_be_bytes([b0, b1])
+            };
+            (StateValue::Int(v as i64), None)
+        }
+        "getUint32" => {
+            let mut arr = [0u8; 4];
+            for (k, slot) in arr.iter_mut().enumerate() {
+                *slot = bytes.get(idx + k).copied().unwrap_or(0);
+            }
+            let v = if le {
+                u32::from_le_bytes(arr)
+            } else {
+                u32::from_be_bytes(arr)
+            };
+            (StateValue::Int(v as i64), None)
+        }
+        "getInt32" => {
+            let mut arr = [0u8; 4];
+            for (k, slot) in arr.iter_mut().enumerate() {
+                *slot = bytes.get(idx + k).copied().unwrap_or(0);
+            }
+            let v = if le {
+                i32::from_le_bytes(arr)
+            } else {
+                i32::from_be_bytes(arr)
+            };
+            (StateValue::Int(v as i64), None)
+        }
+        "setUint8" => {
+            let v = (args.get(1).map(StateValue::as_i64).unwrap_or(0) & 0xFF) as u8;
+            if idx < bytes.len() {
+                bytes[idx] = v;
+            }
+            (
+                StateValue::Null,
+                Some(make_typed_bytes_obj("DataView", bytes)),
+            )
+        }
+        _ => (StateValue::Null, None),
+    }
+}
+
+pub fn js_buffer_static(method: &str, args: &[StateValue]) -> StateValue {
+    match method {
+        "from" => {
+            let enc = args
+                .get(1)
+                .map(StateValue::display)
+                .unwrap_or_else(|| "utf8".into());
+            let bytes = match args.first() {
+                Some(StateValue::Text(s)) => match enc.to_ascii_lowercase().as_str() {
+                    "hex" => NodeBuffer::from_hex(s).map(|b| b.0).unwrap_or_default(),
+                    "base64" | "base64url" => {
+                        NodeBuffer::from_base64(s).map(|b| b.0).unwrap_or_default()
+                    }
+                    _ => s.as_bytes().to_vec(),
+                },
+                Some(other) => extract_byte_vec(other),
+                None => Vec::new(),
+            };
+            make_typed_bytes_obj("Buffer", bytes)
+        }
+        "alloc" | "allocUnsafe" => {
+            let n = args
+                .first()
+                .map(StateValue::as_i64)
+                .unwrap_or(0)
+                .clamp(0, 65_536) as usize;
+            let fill = args.get(1).map(StateValue::as_i64).unwrap_or(0) as u8;
+            make_typed_bytes_obj("Buffer", vec![fill; n])
+        }
+        "concat" => {
+            let mut out = Vec::new();
+            if let Some(list) = args.first() {
+                for item in list.items() {
+                    out.extend_from_slice(&extract_byte_vec(item));
+                }
+            }
+            make_typed_bytes_obj("Buffer", out)
+        }
+        "isBuffer" => StateValue::Bool(matches!(
+            args.first(),
+            Some(StateValue::Object(m)) if m.get("__type").is_some_and(|t| t.display() == "Buffer")
+        )),
+        "byteLength" => StateValue::Int(
+            args.first()
+                .map(|v| match v {
+                    StateValue::Text(s) => s.len() as i64,
+                    other => extract_byte_vec(other).len() as i64,
+                })
+                .unwrap_or(0),
+        ),
+        _ => StateValue::Null,
+    }
+}
+
+pub fn js_bytes_method(
+    obj: &StateValue,
+    kind: &str,
+    method: &str,
+    args: &[StateValue],
+) -> (StateValue, Option<StateValue>) {
+    let mut bytes = extract_byte_vec(obj);
+    let len = bytes.len() as isize;
+    match method {
+        "toString" => {
+            let enc = args
+                .first()
+                .map(StateValue::display)
+                .unwrap_or_else(|| "utf8".into());
+            let nb = NodeBuffer(bytes);
+            let txt = match enc.to_ascii_lowercase().as_str() {
+                "hex" => nb.to_hex(),
+                "base64" => nb.to_base64(),
+                "utf8" | "utf-8" | "ascii" | "latin1" => nb.to_utf8(),
+                _ => nb.to_utf8(),
+            };
+            (StateValue::Text(txt), None)
+        }
+        "slice" | "subarray" => {
+            let s0 = args.first().map(StateValue::as_i64).unwrap_or(0) as isize;
+            let e0 = args.get(1).map(|v| v.as_i64() as isize).unwrap_or(len);
+            let st = if s0 < 0 {
+                (len + s0).max(0)
+            } else {
+                s0.min(len)
+            } as usize;
+            let en = if e0 < 0 {
+                (len + e0).max(0)
+            } else {
+                e0.min(len)
+            } as usize;
+            let sub = if st < en {
+                bytes[st..en].to_vec()
+            } else {
+                Vec::new()
+            };
+            (make_typed_bytes_obj(kind, sub), None)
+        }
+        "fill" => {
+            let v = (args.first().map(StateValue::as_i64).unwrap_or(0) & 0xFF) as u8;
+            bytes.fill(v);
+            let next = make_typed_bytes_obj(kind, bytes);
+            (next.clone(), Some(next))
+        }
+        "set" => {
+            let src = args.first().map(extract_byte_vec).unwrap_or_default();
+            let off = args.get(1).map(StateValue::as_i64).unwrap_or(0).max(0) as usize;
+            for (k, b) in src.into_iter().enumerate() {
+                if off + k < bytes.len() {
+                    bytes[off + k] = b;
+                }
+            }
+            (StateValue::Null, Some(make_typed_bytes_obj(kind, bytes)))
+        }
+        "equals" => {
+            let other = args.first().map(extract_byte_vec).unwrap_or_default();
+            (StateValue::Bool(bytes == other), None)
+        }
+        "at" => {
+            let idx = args.first().map(StateValue::as_i64).unwrap_or(0) as isize;
+            let norm = if idx < 0 { len + idx } else { idx };
+            let out = if norm >= 0 && norm < len {
+                StateValue::Int(bytes[norm as usize] as i64)
+            } else {
+                StateValue::Null
+            };
+            (out, None)
+        }
+        _ => (StateValue::Null, None),
+    }
+}
+
+pub fn js_readable_stream_new(source: Option<&StateValue>) -> StateValue {
+    let chunks = match source {
+        Some(StateValue::Array(arr)) => arr.clone(),
+        _ => Vec::new(),
+    };
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("ReadableStream".into()));
+    m.insert("__chunks".into(), StateValue::Array(chunks));
+    m.insert("__locked".into(), StateValue::Bool(false));
+    m.insert("locked".into(), StateValue::Bool(false));
+    if let Some(src) = source {
+        m.insert("__source".into(), src.clone());
+    }
+    StateValue::Object(m)
+}
+
+pub fn js_writable_stream_new(sink: Option<&StateValue>) -> StateValue {
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("WritableStream".into()));
+    m.insert("__written".into(), StateValue::Array(Vec::new()));
+    m.insert("locked".into(), StateValue::Bool(false));
+    if let Some(s) = sink {
+        m.insert("__sink".into(), s.clone());
+    }
+    StateValue::Object(m)
+}
+
+pub fn js_transform_stream_new() -> StateValue {
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("TransformStream".into()));
+    m.insert("readable".into(), js_readable_stream_new(None));
+    m.insert("writable".into(), js_writable_stream_new(None));
+    StateValue::Object(m)
+}
+
+pub fn js_stream_call(
+    obj: &StateValue,
+    method: &str,
+    args: &[StateValue],
+) -> (StateValue, Option<StateValue>) {
+    let ty = obj.get_prop("__type").display();
+    match (ty.as_str(), method) {
+        ("ReadableStream", "getReader") => {
+            let mut reader = BTreeMap::new();
+            reader.insert(
+                "__type".into(),
+                StateValue::Text("ReadableStreamReader".into()),
+            );
+            reader.insert("__chunks".into(), obj.get_prop("__chunks"));
+            reader.insert("__idx".into(), StateValue::Int(0));
+            let next_stream = obj.clone().with_prop("locked", StateValue::Bool(true));
+            (StateValue::Object(reader), Some(next_stream))
+        }
+        ("ReadableStreamReader", "read") => {
+            let idx = obj.get_prop("__idx").as_i64().max(0) as usize;
+            let chunks = obj.get_prop("__chunks");
+            let items = chunks.items();
+            let mut res = BTreeMap::new();
+            if let Some(chunk) = items.get(idx) {
+                res.insert("done".into(), StateValue::Bool(false));
+                res.insert("value".into(), chunk.clone());
+                let next_reader = obj
+                    .clone()
+                    .with_prop("__idx", StateValue::Int((idx + 1) as i64));
+                (StateValue::Object(res), Some(next_reader))
+            } else {
+                res.insert("done".into(), StateValue::Bool(true));
+                res.insert("value".into(), StateValue::Null);
+                (StateValue::Object(res), None)
+            }
+        }
+        ("ReadableStream" | "ReadableStreamReader", "cancel" | "releaseLock") => {
+            let next = obj.clone().with_prop("locked", StateValue::Bool(false));
+            (StateValue::Null, Some(next))
+        }
+        ("WritableStream", "getWriter") => {
+            let mut writer = BTreeMap::new();
+            writer.insert(
+                "__type".into(),
+                StateValue::Text("WritableStreamWriter".into()),
+            );
+            writer.insert("__written".into(), obj.get_prop("__written"));
+            writer.insert("closed".into(), StateValue::Bool(false));
+            let next_stream = obj.clone().with_prop("locked", StateValue::Bool(true));
+            (StateValue::Object(writer), Some(next_stream))
+        }
+        ("WritableStreamWriter", "write") => {
+            let chunk = args.first().cloned().unwrap_or(StateValue::Null);
+            let updated = obj.get_prop("__written").push_item(chunk);
+            let next = obj.clone().with_prop("__written", updated);
+            (StateValue::Null, Some(next))
+        }
+        ("WritableStreamWriter", "close" | "abort") => {
+            let next = obj.clone().with_prop("closed", StateValue::Bool(true));
+            (StateValue::Null, Some(next))
+        }
+        _ => (StateValue::Null, None),
     }
 }
 
@@ -1634,6 +2571,9 @@ pub fn js_array_from(arg: &StateValue) -> StateValue {
         StateValue::Object(map) => {
             if let Some(StateValue::Array(items)) = map.get("__items") {
                 return StateValue::Array(items.clone());
+            }
+            if let Some(StateValue::Array(bytes)) = map.get("__bytes") {
+                return StateValue::Array(bytes.clone());
             }
             if let Some(len) = map.get("length").map(StateValue::as_i64) {
                 let n = len.max(0) as usize;

@@ -127,10 +127,25 @@ impl StateValue {
 
     pub fn get_prop(&self, key: &str) -> StateValue {
         if key == "length" {
+            if let StateValue::Object(map) = self {
+                if let Some(len) = map.get("length") {
+                    return len.clone();
+                }
+            }
             return StateValue::Int(self.len() as i64);
         }
         match self {
-            StateValue::Object(map) => map.get(key).cloned().unwrap_or(StateValue::Null),
+            StateValue::Object(map) => {
+                if let Some(v) = map.get(key) {
+                    return v.clone();
+                }
+                if let (Ok(idx), Some(StateValue::Array(bytes))) =
+                    (key.parse::<usize>(), map.get("__bytes"))
+                {
+                    return bytes.get(idx).cloned().unwrap_or(StateValue::Null);
+                }
+                StateValue::Null
+            }
             StateValue::Array(items) => key
                 .parse::<usize>()
                 .ok()
@@ -151,6 +166,15 @@ impl StateValue {
     pub fn get_index(&self, idx: usize) -> StateValue {
         match self {
             StateValue::Array(items) => items.get(idx).cloned().unwrap_or(StateValue::Null),
+            StateValue::Object(map) => {
+                if let Some(StateValue::Array(bytes)) = map.get("__bytes") {
+                    bytes.get(idx).cloned().unwrap_or(StateValue::Null)
+                } else {
+                    map.get(&idx.to_string())
+                        .cloned()
+                        .unwrap_or(StateValue::Null)
+                }
+            }
             StateValue::Text(s) => s
                 .chars()
                 .nth(idx)

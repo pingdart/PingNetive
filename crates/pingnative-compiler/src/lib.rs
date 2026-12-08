@@ -2360,4 +2360,132 @@ export default function Page() {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn phase_13_5e_web_fetch_streams_buffer_url_events_and_reflect() {
+        let dir = std::env::temp_dir().join(format!(
+            "pingnative_phase13_5e_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mod_dir = dir.join("node_modules");
+        std::fs::create_dir_all(mod_dir.join("web-runtime-check")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"p135e","dependencies":{"web-runtime-check":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mod_dir.join("web-runtime-check/package.json"),
+            r#"{"name":"web-runtime-check","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mod_dir.join("web-runtime-check/index.mjs"),
+            r#"
+import { EventEmitter } from "node:events";
+
+export async function runWebRuntimeSuite() {
+  // 1. URL & URLSearchParams
+  const u = new URL("https://api.pingnative.dev:8443/v1/items?tag=a&tag=b");
+  const sp = new URLSearchParams(u.search);
+  sp.append("sort", "asc");
+  sp.delete("tag");
+  const urlOk = u.origin === "https://api.pingnative.dev:8443" && u.searchParams.getAll("tag").length === 2;
+
+  // 2. TextEncoder / TextDecoder / Buffer / Uint8Array / DataView
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const rawBytes = enc.encode("hi");
+  const hex = Buffer.from(rawBytes).toString("hex");
+  const dv = new DataView(rawBytes.buffer);
+  const b0 = dv.getUint8(0);
+  const isViewOk = ArrayBuffer.isView(rawBytes) && dec.decode(rawBytes) === "hi";
+
+  // 3. Headers / Request / Response / AbortController
+  const hdrs = new Headers({ "X-Custom": "Ping" });
+  const req = new Request("https://api.pingnative.dev/ping", { method: "POST", headers: hdrs, body: "ok" });
+  const resp = new Response('{"n":42}', { status: 201 });
+  const parsedBody = await resp.json();
+  const ac = new AbortController();
+  ac.abort("stop");
+  let abortedCaught = false;
+  try {
+    await fetch("http://127.0.0.1:1/never", { signal: ac.signal });
+  } catch (e) {
+    abortedCaught = String(e).includes("AbortError");
+  }
+
+  // 4. ReadableStream / WritableStream
+  const rs = new ReadableStream(["c1", "c2"]);
+  const reader = rs.getReader();
+  const r1 = await reader.read();
+  const r2 = await reader.read();
+  const r3 = await reader.read();
+  const ws = new WritableStream();
+  const writer = ws.getWriter();
+  writer.write("w1");
+
+  // 5. EventEmitter + Reflect
+  const ee = new EventEmitter();
+  let sum = 0;
+  ee.on("add", (n) => { sum += n; });
+  ee.emit("add", 7);
+  const obj = { k1: 10, k2: 20 };
+  const keys = Reflect.ownKeys(obj);
+  const got = Reflect.get(obj, "k2");
+
+  return [
+    String(urlOk),
+    sp.toString(),
+    hex + ":" + b0 + ":" + isViewOk,
+    req.method + ":" + hdrs.get("x-custom") + ":" + resp.ok + ":" + parsedBody.n + ":" + abortedCaught,
+    r1.value + "," + r2.value + "," + String(r3.done),
+    String(sum) + ":" + keys.length + ":" + got
+  ].join(" | ");
+}
+"#,
+        )
+        .unwrap();
+
+        let app_dir = dir.join("app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let page = app_dir.join("page.tsx");
+        std::fs::write(
+            &page,
+            r#"
+import { runWebRuntimeSuite } from "web-runtime-check";
+export default function Page() {
+  return <p>{runWebRuntimeSuite()}</p>;
+}
+"#,
+        )
+        .unwrap();
+
+        let ir = compile_tsx_file(&page).expect("Phase 13.5E Web/Node runtime suite must compile");
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let tree = host.tree();
+        assert_eq!(
+            tree.text.as_deref(),
+            Some("true | sort=asc | 6869:104:true | POST:Ping:true:42:true | c1,c2,true | 7:2:20")
+        );
+
+        // Explicit `new Proxy()` security/AOT boundary check (PING-E1301)
+        std::fs::write(
+            mod_dir.join("web-runtime-check/proxy_bad.js"),
+            "export const p = new Proxy({}, {});",
+        )
+        .unwrap();
+        let err = crate::js_aot::check_js_hazards(
+            "export const p = new Proxy({}, {});",
+            &mod_dir.join("web-runtime-check/proxy_bad.js"),
+        )
+        .expect_err("new Proxy() must reject with PING-E1301");
+        assert_eq!(err.code, "PING-E1301");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
