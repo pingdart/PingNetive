@@ -5,6 +5,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const MAX_MODULE_DEPTH: usize = 32;
+const MAX_MODULES_PER_SESSION: usize = 1000;
+const MAX_MODULE_BUDGET_MS: u128 = 8_000;
+const MAX_JS_PARSE_DEPTH: usize = 64;
+const MAX_JS_EVAL_EXPR_DEPTH: usize = 64;
 
 use pingnative_runtime::json::{parse_json, stringify_json};
 use pingnative_runtime::web_apis::{
@@ -284,6 +291,10 @@ pub struct JsCompilerSession {
     pub ts_paths: TsPathConfig,
     pub bundle: JsAotBundle,
     modules_by_path: HashMap<PathBuf, LoadedJsModule>,
+    filtered_modules: HashMap<(PathBuf, Vec<String>), LoadedJsModule>,
+    modules_compiled: usize,
+    compile_started: Instant,
+    pub circular_modules: Vec<PathBuf>,
     classes: HashMap<String, JsClassDef>,
     pub fn_props: HashMap<usize, BTreeMap<String, JsExportTarget>>,
 }
@@ -306,6 +317,10 @@ impl JsCompilerSession {
             ts_paths,
             bundle: JsAotBundle::default(),
             modules_by_path: HashMap::new(),
+            filtered_modules: HashMap::new(),
+            modules_compiled: 0,
+            compile_started: Instant::now(),
+            circular_modules: Vec::new(),
             classes: HashMap::new(),
             fn_props: HashMap::new(),
         }
@@ -357,9 +372,10 @@ impl JsCompilerSession {
         else {
             return Ok(None);
         };
+        self.compile_started = Instant::now();
         let canonical = fs::canonicalize(&entry).unwrap_or(entry);
         let mut stack = HashSet::new();
-        let mod_loaded = self.compile_module_file_filtered(&canonical, &mut stack, wanted)?;
+        let mod_loaded = self.compile_module_file_filtered(&canonical, &mut stack, wanted, 0)?;
         Ok(Some(mod_loaded))
     }
 
@@ -408,20 +424,56 @@ impl JsCompilerSession {
         path: &Path,
         stack: &mut HashSet<PathBuf>,
         wanted: Option<&HashSet<String>>,
+        depth: usize,
     ) -> Result<LoadedJsModule, CompileError> {
-        if wanted.is_none() {
-            if let Some(cached) = self.modules_by_path.get(path) {
+        if let Some(cached) = self.modules_by_path.get(path) {
+            return Ok(cached.clone());
+        }
+        let wanted_key = wanted.map(|w| {
+            let mut k: Vec<String> = w.iter().cloned().collect();
+            k.sort();
+            k
+        });
+        if let Some(ref wk) = wanted_key {
+            if let Some(cached) = self.filtered_modules.get(&(path.to_path_buf(), wk.clone())) {
                 return Ok(cached.clone());
             }
         }
-        if !stack.insert(path.to_path_buf()) {
-            // Break circular require/import cycles cleanly with partial empty exports.
+        if depth > MAX_MODULE_DEPTH {
             return Ok(LoadedJsModule {
                 file_path: path.to_path_buf(),
                 exports: BTreeMap::new(),
                 fn_props: HashMap::new(),
             });
         }
+        if !stack.insert(path.to_path_buf()) {
+            // Break circular require/import cycles cleanly with partial empty exports.
+            if !self.circular_modules.iter().any(|p| p == path) {
+                self.circular_modules.push(path.to_path_buf());
+            }
+            return Ok(LoadedJsModule {
+                file_path: path.to_path_buf(),
+                exports: BTreeMap::new(),
+                fn_props: HashMap::new(),
+            });
+        }
+        if self.modules_compiled >= MAX_MODULES_PER_SESSION
+            || self.compile_started.elapsed().as_millis() >= MAX_MODULE_BUDGET_MS
+        {
+            stack.remove(path);
+            return Err(CompileError {
+                code: "PING-E1308".into(),
+                file: Some(path.display().to_string()),
+                message: format!(
+                    "Module compilation resource budget exceeded (modules={}, elapsed_ms={})",
+                    self.modules_compiled,
+                    self.compile_started.elapsed().as_millis()
+                ),
+                line: 1,
+                col: 1,
+            });
+        }
+        self.modules_compiled += 1;
 
         let src = fs::read_to_string(path).map_err(|e| CompileError {
             code: "PING-E0003".into(),
@@ -447,6 +499,10 @@ impl JsCompilerSession {
 
         // First collect imports, re-exports, consts, functions, classes, and CommonJS exports.
         while p.peek().kind != JsTokKind::Eof {
+            if let Some(err) = p.fatal_error.take() {
+                stack.remove(path);
+                return Err(err);
+            }
             let loop_pos = p.pos;
             // `import ... from "..."`
             if p.eat_kw("import") {
@@ -461,6 +517,7 @@ impl JsCompilerSession {
                         &mut env_consts,
                         &mut local_fns,
                         stack,
+                        depth + 1,
                     );
                     continue;
                 }
@@ -515,6 +572,7 @@ impl JsCompilerSession {
                             &mut env_consts,
                             &mut local_fns,
                             stack,
+                            depth + 1,
                         );
                     }
                 }
@@ -566,9 +624,13 @@ impl JsCompilerSession {
                                 }
                             };
                             if should_follow {
-                                if let Ok(Some(dep)) = self
-                                    .resolve_sub_module_filtered(&file_dir, &spec, stack, wanted)
-                                {
+                                if let Ok(Some(dep)) = self.resolve_sub_module_filtered(
+                                    &file_dir,
+                                    &spec,
+                                    stack,
+                                    wanted,
+                                    depth + 1,
+                                ) {
                                     if let Some(ns) = ns_opt {
                                         let mut ns_map = BTreeMap::new();
                                         for (k, tgt) in &dep.exports {
@@ -639,6 +701,7 @@ impl JsCompilerSession {
                                     &spec,
                                     stack,
                                     sub_wanted.as_ref(),
+                                    depth + 1,
                                 ) {
                                     for (orig, alias) in list {
                                         if let Some(tgt) = dep.exports.get(&orig) {
@@ -710,6 +773,8 @@ impl JsCompilerSession {
                         &mut env_consts,
                         &local_classes,
                         &mut exports,
+                        stack,
+                        depth,
                     );
                     continue;
                 }
@@ -779,6 +844,8 @@ impl JsCompilerSession {
                     &mut env_consts,
                     &local_classes,
                     &mut exports,
+                    stack,
+                    depth,
                 );
                 continue;
             }
@@ -948,6 +1015,10 @@ impl JsCompilerSession {
                 p.bump();
             }
         }
+        if let Some(err) = p.fatal_error.take() {
+            stack.remove(path);
+            return Err(err);
+        }
 
         // Backfill captured top-level module constants for hoisted/nested JS functions.
         if !env_consts.is_empty() {
@@ -967,7 +1038,10 @@ impl JsCompilerSession {
             fn_props: self.fn_props.clone(),
         };
         stack.remove(path);
-        if wanted.is_none() {
+        if let Some(wk) = wanted_key {
+            self.filtered_modules
+                .insert((path.to_path_buf(), wk), loaded.clone());
+        } else {
             self.modules_by_path
                 .insert(path.to_path_buf(), loaded.clone());
         }
@@ -979,8 +1053,9 @@ impl JsCompilerSession {
         from_dir: &Path,
         spec: &str,
         stack: &mut HashSet<PathBuf>,
+        depth: usize,
     ) -> Result<Option<LoadedJsModule>, CompileError> {
-        self.resolve_sub_module_filtered(from_dir, spec, stack, None)
+        self.resolve_sub_module_filtered(from_dir, spec, stack, None, depth)
     }
 
     fn resolve_sub_module_filtered(
@@ -989,6 +1064,7 @@ impl JsCompilerSession {
         spec: &str,
         stack: &mut HashSet<PathBuf>,
         wanted: Option<&HashSet<String>>,
+        depth: usize,
     ) -> Result<Option<LoadedJsModule>, CompileError> {
         let Some((dep_path, _)) =
             resolve_module_specifier(from_dir, &self.app_dir, spec, &self.ts_paths)
@@ -996,9 +1072,9 @@ impl JsCompilerSession {
             return Ok(None);
         };
         let canonical = fs::canonicalize(&dep_path).unwrap_or(dep_path);
-        Ok(Some(
-            self.compile_module_file_filtered(&canonical, stack, wanted)?,
-        ))
+        Ok(Some(self.compile_module_file_filtered(
+            &canonical, stack, wanted, depth,
+        )?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1011,8 +1087,9 @@ impl JsCompilerSession {
         env_consts: &mut BTreeMap<String, StateValue>,
         local_fns: &mut BTreeMap<String, usize>,
         stack: &mut HashSet<PathBuf>,
+        depth: usize,
     ) -> Result<(), CompileError> {
-        let Some(dep) = self.resolve_sub_module(from_dir, spec, stack)? else {
+        let Some(dep) = self.resolve_sub_module(from_dir, spec, stack, depth)? else {
             return Ok(());
         };
         if let Some(d) = def_name {
@@ -1067,6 +1144,8 @@ impl JsCompilerSession {
         env_consts: &mut BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
         exports: &mut BTreeMap<String, JsExportTarget>,
+        stack: &mut HashSet<PathBuf>,
+        depth: usize,
     ) {
         // Handle destructuring `const { a, b: alias } = require("./sub")`
         if p.peek().kind == JsTokKind::LBrace {
@@ -1101,9 +1180,8 @@ impl JsCompilerSession {
                         .parent()
                         .unwrap_or(&self.app_dir)
                         .to_path_buf();
-                    let mut dummy_stack = HashSet::new();
                     if let Ok(Some(dep)) =
-                        self.resolve_sub_module(&file_dir, &spec, &mut dummy_stack)
+                        self.resolve_sub_module(&file_dir, &spec, stack, depth + 1)
                     {
                         for (orig, alias) in pairs {
                             if let Some(tgt) = dep.exports.get(&orig) {
@@ -1157,9 +1235,8 @@ impl JsCompilerSession {
                         .parent()
                         .unwrap_or(&self.app_dir)
                         .to_path_buf();
-                    let mut dummy_stack = HashSet::new();
                     if let Ok(Some(dep)) =
-                        self.resolve_sub_module(&file_dir, &spec, &mut dummy_stack)
+                        self.resolve_sub_module(&file_dir, &spec, stack, depth + 1)
                     {
                         if let Some(JsExportTarget::Function(id)) = dep.exports.get("default") {
                             local_fns.insert(name.clone(), *id);
@@ -2119,6 +2196,8 @@ struct JsParser<'a> {
     tokens: &'a [JsTok],
     pos: usize,
     file_name: &'a str,
+    depth: usize,
+    fatal_error: Option<CompileError>,
 }
 
 impl<'a> JsParser<'a> {
@@ -2127,7 +2206,26 @@ impl<'a> JsParser<'a> {
             tokens,
             pos: 0,
             file_name,
+            depth: 0,
+            fatal_error: None,
         }
+    }
+
+    fn err_depth(&mut self) -> CompileError {
+        let tok = self.peek().clone();
+        let err = CompileError {
+            code: "PING-E1307".into(),
+            file: Some(self.file_name.to_string()),
+            message: format!(
+                "JavaScript AST nesting depth limit exceeded (max {MAX_JS_PARSE_DEPTH})"
+            ),
+            line: tok.line,
+            col: tok.col,
+        };
+        if self.fatal_error.is_none() {
+            self.fatal_error = Some(err.clone());
+        }
+        err
     }
 
     fn peek(&self) -> &JsTok {
@@ -2490,6 +2588,22 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<Vec<JsStmt>, CompileError> {
+        if self.depth >= MAX_JS_PARSE_DEPTH {
+            return Err(self.err_depth());
+        }
+        self.depth += 1;
+        let res = self.parse_block_inner(bundle, local_fns, env_consts, local_classes);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_block_inner(
+        &mut self,
+        bundle: &mut JsAotBundle,
+        local_fns: &BTreeMap<String, usize>,
+        env_consts: &BTreeMap<String, StateValue>,
+        local_classes: &HashMap<String, String>,
+    ) -> Result<Vec<JsStmt>, CompileError> {
         self.expect_kind(&JsTokKind::LBrace)?;
         let mut stmts = Vec::new();
         let mut inner_fns = local_fns.clone();
@@ -2511,6 +2625,22 @@ impl<'a> JsParser<'a> {
     }
 
     fn parse_stmt(
+        &mut self,
+        bundle: &mut JsAotBundle,
+        local_fns: &mut BTreeMap<String, usize>,
+        env_consts: &BTreeMap<String, StateValue>,
+        local_classes: &HashMap<String, String>,
+    ) -> Result<Option<JsStmt>, CompileError> {
+        if self.depth >= MAX_JS_PARSE_DEPTH {
+            return Err(self.err_depth());
+        }
+        self.depth += 1;
+        let res = self.parse_stmt_inner(bundle, local_fns, env_consts, local_classes);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_stmt_inner(
         &mut self,
         bundle: &mut JsAotBundle,
         local_fns: &mut BTreeMap<String, usize>,
@@ -2871,6 +3001,22 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
+        if self.depth >= MAX_JS_PARSE_DEPTH {
+            return Err(self.err_depth());
+        }
+        self.depth += 1;
+        let res = self.parse_expr_inner(bundle, local_fns, env_consts, local_classes);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_expr_inner(
+        &mut self,
+        bundle: &mut JsAotBundle,
+        local_fns: &BTreeMap<String, usize>,
+        env_consts: &BTreeMap<String, StateValue>,
+        local_classes: &HashMap<String, String>,
+    ) -> Result<JsExpr, CompileError> {
         let expr = self.parse_ternary(bundle, local_fns, env_consts, local_classes)?;
         if self.is_kw("as") {
             self.bump();
@@ -2887,7 +3033,7 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
-        let cond = self.parse_nullish(bundle, local_fns, env_consts, local_classes)?;
+        let cond = self.parse_binop(1, bundle, local_fns, env_consts, local_classes)?;
         if self.eat_kind(&JsTokKind::Question) {
             let then_expr = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
             self.expect_kind(&JsTokKind::Colon)?;
@@ -2901,243 +3047,51 @@ impl<'a> JsParser<'a> {
         Ok(cond)
     }
 
-    fn parse_nullish(
-        &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_or(bundle, local_fns, env_consts, local_classes)?;
-        while self.eat_kind(&JsTokKind::QuestionQuestion) {
-            let right = self.parse_or(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op: JsBinOp::Nullish,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
+    fn peek_binop_prec(&self) -> Option<(JsBinOp, u8, bool)> {
+        match &self.peek().kind {
+            JsTokKind::QuestionQuestion => Some((JsBinOp::Nullish, 1, false)),
+            JsTokKind::OrOr => Some((JsBinOp::Or, 2, false)),
+            JsTokKind::AndAnd => Some((JsBinOp::And, 3, false)),
+            JsTokKind::Pipe => Some((JsBinOp::BitOr, 4, false)),
+            JsTokKind::Caret => Some((JsBinOp::BitXor, 5, false)),
+            JsTokKind::Amp => Some((JsBinOp::BitAnd, 6, false)),
+            JsTokKind::EqEq | JsTokKind::EqEqEq => Some((JsBinOp::Eq, 7, false)),
+            JsTokKind::NotEq | JsTokKind::NotEqEq => Some((JsBinOp::NotEq, 7, false)),
+            JsTokKind::Lt => Some((JsBinOp::Lt, 8, false)),
+            JsTokKind::LtEq => Some((JsBinOp::LtEq, 8, false)),
+            JsTokKind::Gt => Some((JsBinOp::Gt, 8, false)),
+            JsTokKind::GtEq => Some((JsBinOp::GtEq, 8, false)),
+            JsTokKind::Ident(kw) if kw == "instanceof" => Some((JsBinOp::InstanceOf, 8, false)),
+            JsTokKind::Ident(kw) if kw == "in" => Some((JsBinOp::In, 8, false)),
+            JsTokKind::Shl => Some((JsBinOp::Shl, 9, false)),
+            JsTokKind::Shr => Some((JsBinOp::Shr, 9, false)),
+            JsTokKind::Ushr => Some((JsBinOp::Ushr, 9, false)),
+            JsTokKind::Plus => Some((JsBinOp::Add, 10, false)),
+            JsTokKind::Minus => Some((JsBinOp::Sub, 10, false)),
+            JsTokKind::Star => Some((JsBinOp::Mul, 11, false)),
+            JsTokKind::Slash => Some((JsBinOp::Div, 11, false)),
+            JsTokKind::Percent => Some((JsBinOp::Mod, 11, false)),
+            JsTokKind::StarStar => Some((JsBinOp::Pow, 12, true)),
+            _ => None,
         }
-        Ok(left)
     }
 
-    fn parse_or(
+    fn parse_binop(
         &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_and(bundle, local_fns, env_consts, local_classes)?;
-        while self.eat_kind(&JsTokKind::OrOr) {
-            let right = self.parse_and(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op: JsBinOp::Or,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_and(
-        &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_bit_or(bundle, local_fns, env_consts, local_classes)?;
-        while self.eat_kind(&JsTokKind::AndAnd) {
-            let right = self.parse_bit_or(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op: JsBinOp::And,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_bit_or(
-        &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_bit_xor(bundle, local_fns, env_consts, local_classes)?;
-        while self.eat_kind(&JsTokKind::Pipe) {
-            let right = self.parse_bit_xor(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op: JsBinOp::BitOr,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_bit_xor(
-        &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_bit_and(bundle, local_fns, env_consts, local_classes)?;
-        while self.eat_kind(&JsTokKind::Caret) {
-            let right = self.parse_bit_and(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op: JsBinOp::BitXor,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_bit_and(
-        &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_eq(bundle, local_fns, env_consts, local_classes)?;
-        while self.eat_kind(&JsTokKind::Amp) {
-            let right = self.parse_eq(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op: JsBinOp::BitAnd,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_eq(
-        &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_cmp(bundle, local_fns, env_consts, local_classes)?;
-        loop {
-            let op = match self.peek().kind {
-                JsTokKind::EqEq | JsTokKind::EqEqEq => JsBinOp::Eq,
-                JsTokKind::NotEq | JsTokKind::NotEqEq => JsBinOp::NotEq,
-                _ => break,
-            };
-            self.bump();
-            let right = self.parse_cmp(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_cmp(
-        &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_shift(bundle, local_fns, env_consts, local_classes)?;
-        loop {
-            let op = match self.peek().kind {
-                JsTokKind::Lt => JsBinOp::Lt,
-                JsTokKind::LtEq => JsBinOp::LtEq,
-                JsTokKind::Gt => JsBinOp::Gt,
-                JsTokKind::GtEq => JsBinOp::GtEq,
-                JsTokKind::Ident(ref kw) if kw == "instanceof" => JsBinOp::InstanceOf,
-                JsTokKind::Ident(ref kw) if kw == "in" => JsBinOp::In,
-                _ => break,
-            };
-            self.bump();
-            let right = self.parse_shift(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_shift(
-        &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_add(bundle, local_fns, env_consts, local_classes)?;
-        loop {
-            let op = match self.peek().kind {
-                JsTokKind::Shl => JsBinOp::Shl,
-                JsTokKind::Shr => JsBinOp::Shr,
-                JsTokKind::Ushr => JsBinOp::Ushr,
-                _ => break,
-            };
-            self.bump();
-            let right = self.parse_add(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_add(
-        &mut self,
-        bundle: &mut JsAotBundle,
-        local_fns: &BTreeMap<String, usize>,
-        env_consts: &BTreeMap<String, StateValue>,
-        local_classes: &HashMap<String, String>,
-    ) -> Result<JsExpr, CompileError> {
-        let mut left = self.parse_mul(bundle, local_fns, env_consts, local_classes)?;
-        loop {
-            let op = match self.peek().kind {
-                JsTokKind::Plus => JsBinOp::Add,
-                JsTokKind::Minus => JsBinOp::Sub,
-                _ => break,
-            };
-            self.bump();
-            let right = self.parse_mul(bundle, local_fns, env_consts, local_classes)?;
-            left = JsExpr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    fn parse_mul(
-        &mut self,
+        min_prec: u8,
         bundle: &mut JsAotBundle,
         local_fns: &BTreeMap<String, usize>,
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
         let mut left = self.parse_unary(bundle, local_fns, env_consts, local_classes)?;
-        loop {
-            let op = match self.peek().kind {
-                JsTokKind::Star => JsBinOp::Mul,
-                JsTokKind::Slash => JsBinOp::Div,
-                JsTokKind::Percent => JsBinOp::Mod,
-                JsTokKind::StarStar => JsBinOp::Pow,
-                _ => break,
-            };
+        while let Some((op, prec, right_assoc)) = self.peek_binop_prec() {
+            if prec < min_prec {
+                break;
+            }
             self.bump();
-            let right = self.parse_unary(bundle, local_fns, env_consts, local_classes)?;
+            let next_min = if right_assoc { prec } else { prec + 1 };
+            let right = self.parse_binop(next_min, bundle, local_fns, env_consts, local_classes)?;
             left = JsExpr::Binary {
                 op,
                 left: Box::new(left),
@@ -3154,39 +3108,30 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
-        if self.eat_kind(&JsTokKind::Bang) {
-            return Ok(JsExpr::UnaryNot(Box::new(self.parse_unary(
-                bundle,
-                local_fns,
-                env_consts,
-                local_classes,
-            )?)));
+        let mut ops: Vec<u8> = Vec::new();
+        loop {
+            if self.eat_kind(&JsTokKind::Bang) {
+                ops.push(0);
+            } else if self.eat_kind(&JsTokKind::Minus) {
+                ops.push(1);
+            } else if self.eat_kind(&JsTokKind::Plus) {
+                ops.push(2);
+            } else if self.eat_kw("typeof") {
+                ops.push(3);
+            } else {
+                break;
+            }
         }
-        if self.eat_kind(&JsTokKind::Minus) {
-            return Ok(JsExpr::UnaryNeg(Box::new(self.parse_unary(
-                bundle,
-                local_fns,
-                env_consts,
-                local_classes,
-            )?)));
+        let mut expr = self.parse_postfix(bundle, local_fns, env_consts, local_classes)?;
+        for op in ops.into_iter().rev() {
+            expr = match op {
+                0 => JsExpr::UnaryNot(Box::new(expr)),
+                1 => JsExpr::UnaryNeg(Box::new(expr)),
+                2 => JsExpr::UnaryPlus(Box::new(expr)),
+                _ => JsExpr::UnaryTypeof(Box::new(expr)),
+            };
         }
-        if self.eat_kind(&JsTokKind::Plus) {
-            return Ok(JsExpr::UnaryPlus(Box::new(self.parse_unary(
-                bundle,
-                local_fns,
-                env_consts,
-                local_classes,
-            )?)));
-        }
-        if self.eat_kw("typeof") {
-            return Ok(JsExpr::UnaryTypeof(Box::new(self.parse_unary(
-                bundle,
-                local_fns,
-                env_consts,
-                local_classes,
-            )?)));
-        }
-        self.parse_postfix(bundle, local_fns, env_consts, local_classes)
+        Ok(expr)
     }
 
     fn parse_postfix(
@@ -3232,6 +3177,22 @@ impl<'a> JsParser<'a> {
     }
 
     fn parse_primary(
+        &mut self,
+        bundle: &mut JsAotBundle,
+        local_fns: &BTreeMap<String, usize>,
+        env_consts: &BTreeMap<String, StateValue>,
+        local_classes: &HashMap<String, String>,
+    ) -> Result<JsExpr, CompileError> {
+        if self.depth >= MAX_JS_PARSE_DEPTH {
+            return Err(self.err_depth());
+        }
+        self.depth += 1;
+        let res = self.parse_primary_inner(bundle, local_fns, env_consts, local_classes);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_primary_inner(
         &mut self,
         bundle: &mut JsAotBundle,
         local_fns: &BTreeMap<String, usize>,
@@ -3610,6 +3571,7 @@ impl<'a> JsParser<'a> {
             let expr_src = &after[..end];
             let toks = tokenize_js(expr_src, Path::new(self.file_name))?;
             let mut sub_p = JsParser::new(&toks, self.file_name);
+            sub_p.depth = self.depth + 1;
             let expr = sub_p.parse_expr(bundle, local_fns, env_consts, local_classes)?;
             segs.push(JsTemplateSeg::Expr(expr));
             rest = &after[end + 1..];
@@ -3872,6 +3834,7 @@ struct EvalFrame {
     scopes: std::rc::Rc<std::cell::RefCell<Vec<EvalScope>>>,
     scope_id: usize,
     loop_fuel: usize,
+    expr_depth: usize,
 }
 
 impl EvalFrame {
@@ -3880,6 +3843,7 @@ impl EvalFrame {
             scopes: std::rc::Rc::new(std::cell::RefCell::new(vec![EvalScope::default()])),
             scope_id: 0,
             loop_fuel: 200_000,
+            expr_depth: 0,
         }
     }
 
@@ -3895,6 +3859,7 @@ impl EvalFrame {
             scopes: self.scopes.clone(),
             scope_id: next_id,
             loop_fuel,
+            expr_depth: self.expr_depth,
         }
     }
 
@@ -4468,6 +4433,22 @@ fn apply_assign_op(cur: &StateValue, op: JsAssignOp, rhs: &StateValue) -> StateV
 }
 
 fn eval_js_expr_in(
+    expr: &JsExpr,
+    bundle: &JsAotBundle,
+    frame: &mut EvalFrame,
+) -> Result<StateValue, StateValue> {
+    if frame.expr_depth >= MAX_JS_EVAL_EXPR_DEPTH {
+        return Err(StateValue::Text(
+            "Maximum expression evaluation depth exceeded".into(),
+        ));
+    }
+    frame.expr_depth += 1;
+    let res = eval_js_expr_inner(expr, bundle, frame);
+    frame.expr_depth -= 1;
+    res
+}
+
+fn eval_js_expr_inner(
     expr: &JsExpr,
     bundle: &JsAotBundle,
     frame: &mut EvalFrame,

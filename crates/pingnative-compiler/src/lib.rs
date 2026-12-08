@@ -1816,4 +1816,100 @@ export default function Page() {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn phase_13_5a_handles_circular_cjs_and_deep_ast_limits_without_crashing() {
+        use std::fs;
+        let dir = std::env::temp_dir().join("pingnative_phase13_5a_stability");
+        let _ = fs::remove_dir_all(&dir);
+        let mod_dir = dir.join("node_modules");
+        fs::create_dir_all(mod_dir.join("cyc-pkg")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"p135a","dependencies":{"cyc-pkg":"1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("cyc-pkg/package.json"),
+            r#"{"name":"cyc-pkg","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("cyc-pkg/a.js"),
+            r#"
+const b = require("./b");
+function step(n) { if (n <= 0) return 10; return b.bounce(n - 1); }
+module.exports = { step };
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("cyc-pkg/b.js"),
+            r#"
+const a = require("./a");
+function bounce(n) { return n + 1; }
+function run(n) { return a.step ? a.step(n) : bounce(n); }
+module.exports = { bounce, run };
+"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("cyc-pkg/index.js"),
+            r#"
+const { step } = require("./a");
+const { bounce } = require("./b");
+export { step, bounce };
+"#,
+        )
+        .unwrap();
+
+        // 1. Circular CommonJS require must terminate cleanly (zero stack overflow) & execute
+        let app_dir = dir.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let cyc_page = app_dir.join("page.tsx");
+        fs::write(
+            &cyc_page,
+            r#"import { bounce } from "cyc-pkg"; export default function Page() { return <view><text>{bounce(4)}</text></view>; }"#,
+        )
+        .unwrap();
+        let ir = compile_tsx_file(&cyc_page).expect("circular CJS package must not overflow stack");
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        assert_eq!(host.tree().children[0].text.as_deref(), Some("5"));
+
+        // 2. Deep JS AST paren bomb must return structured PING-E1307 diagnostic without crashing
+        fs::create_dir_all(mod_dir.join("deep-ast")).unwrap();
+        fs::write(
+            mod_dir.join("deep-ast/package.json"),
+            r#"{"name":"deep-ast","main":"index.js"}"#,
+        )
+        .unwrap();
+        let deep_expr = format!(
+            "export function f() {{ return {}1{}; }}",
+            "(".repeat(220),
+            ")".repeat(220)
+        );
+        fs::write(mod_dir.join("deep-ast/index.js"), deep_expr).unwrap();
+        let deep_js_page = app_dir.join("deep_js.tsx");
+        fs::write(
+            &deep_js_page,
+            r#"import { f } from "deep-ast"; export default function Page() { return <text>{f()}</text>; }"#,
+        )
+        .unwrap();
+        let err = compile_tsx_file(&deep_js_page).expect_err("deep JS AST should hit depth limit");
+        assert_eq!(err.code, "PING-E1307");
+
+        // 3. Deep TSX paren bomb must return structured PING-E1008 diagnostic without crashing
+        let deep_tsx_page = app_dir.join("deep_tsx.tsx");
+        let tsx_src = format!(
+            "export default function Page() {{ return <text>{{{}1{}}}</text>; }}",
+            "(".repeat(180),
+            ")".repeat(180)
+        );
+        fs::write(&deep_tsx_page, tsx_src).unwrap();
+        let tsx_err =
+            compile_tsx_file(&deep_tsx_page).expect_err("deep TSX should hit depth limit");
+        assert_eq!(tsx_err.code, "PING-E1008");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

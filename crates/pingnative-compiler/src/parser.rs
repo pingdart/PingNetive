@@ -147,6 +147,7 @@ fn compile_tsx_impl(
         events: Vec::new(),
         next_node_id: 1,
         next_event_id: 1,
+        parse_depth: 0,
     };
     parser.parse_module().map_err(|mut e| {
         if e.file.is_none() {
@@ -201,6 +202,7 @@ struct Parser<'a> {
     events: Vec<EventHandlerIr>,
     next_node_id: u32,
     next_event_id: u32,
+    parse_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -871,6 +873,7 @@ impl<'a> Parser<'a> {
             events: Vec::new(),
             next_node_id: self.next_node_id,
             next_event_id: self.next_event_id,
+            parse_depth: self.parse_depth + 1,
         };
         sub.parse_expr().ok()
     }
@@ -1106,6 +1109,7 @@ impl<'a> Parser<'a> {
             events: std::mem::take(&mut self.events),
             next_node_id: self.next_node_id,
             next_event_id: self.next_event_id,
+            parse_depth: self.parse_depth + 1,
         };
 
         let _ = comp.params;
@@ -1161,6 +1165,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_jsx_element(&mut self) -> Result<JsxNodeIr, CompileError> {
+        if self.parse_depth >= 28 {
+            return Err(self.err_code(
+                "PING-E1008",
+                "TSX component/JSX nesting depth limit exceeded (max 28)",
+            ));
+        }
+        self.parse_depth += 1;
+        let res = self.parse_jsx_element_inner();
+        self.parse_depth -= 1;
+        res
+    }
+
+    fn parse_jsx_element_inner(&mut self) -> Result<JsxNodeIr, CompileError> {
         let jsx_open_start = self.peek().start;
         self.expect_kind(&TokenKind::LAngle)?;
 
@@ -4779,7 +4796,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<ExprIr, CompileError> {
-        self.parse_ternary()
+        if self.parse_depth >= 28 {
+            return Err(self.err_code(
+                "PING-E1008",
+                "TSX expression nesting depth limit exceeded (max 28)",
+            ));
+        }
+        self.parse_depth += 1;
+        let res = self.parse_ternary();
+        self.parse_depth -= 1;
+        res
     }
 
     fn parse_ternary(&mut self) -> Result<ExprIr, CompileError> {
@@ -7325,6 +7351,7 @@ fn extract_module_exports(src: &str, tokens: &[Token], out: &mut LoadedImports) 
         events: Vec::new(),
         next_node_id: 1,
         next_event_id: 1,
+        parse_depth: 0,
     };
 
     while scanner.peek().kind != TokenKind::Eof {
@@ -7488,6 +7515,7 @@ fn parse_loaded_hook(
         events: Vec::new(),
         next_node_id: 1,
         next_event_id: 1,
+        parse_depth: 0,
     };
 
     let mut actions: HashMap<String, Vec<HookAction>> = HashMap::new();
