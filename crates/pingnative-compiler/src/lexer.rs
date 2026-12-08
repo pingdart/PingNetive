@@ -24,6 +24,7 @@ pub enum TokenKind {
     AndAnd,
     OrOr,
     QuestionQuestion,
+    QuestionDot,
     Question,
     Plus,
     Minus,
@@ -347,6 +348,23 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
             col += 2;
             tokens.push(Token {
                 kind,
+                start,
+                end: i,
+                line,
+                col: start_col,
+            });
+            continue;
+        }
+        if src[i..].starts_with("?.")
+            && !src
+                .as_bytes()
+                .get(i + 2)
+                .is_some_and(|b| b.is_ascii_digit())
+        {
+            i += 2;
+            col += 2;
+            tokens.push(Token {
+                kind: TokenKind::QuestionDot,
                 start,
                 end: i,
                 line,

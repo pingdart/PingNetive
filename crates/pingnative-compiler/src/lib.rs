@@ -2228,4 +2228,136 @@ export default function Page() {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn phase_13_5d_react_hooks_external_components_ts_generics_and_destructuring() {
+        use std::fs;
+        let dir = std::env::temp_dir().join("pingnative_phase13_5d_react_ts");
+        let _ = fs::remove_dir_all(&dir);
+        let mod_dir = dir.join("node_modules");
+        for p in ["ext-react-hooks", "ext-react-ui", "generic-helper"] {
+            fs::create_dir_all(mod_dir.join(p)).unwrap();
+        }
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"p135d","dependencies":{"ext-react-hooks":"1.0.0","ext-react-ui":"1.0.0","generic-helper":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        // 1. External React hook in node_modules using `import * as React from "react"` (`useState` + `useMemo`)
+        fs::write(
+            mod_dir.join("ext-react-hooks/package.json"),
+            r#"{"name":"ext-react-hooks","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("ext-react-hooks/index.mjs"),
+            r#"
+import * as React from "react";
+export function useSortableRows(rows) {
+  const [sortDir, setSortDir] = React.useState("asc");
+  const sorted = React.useMemo(() => {
+    const copy = rows.slice();
+    return sortDir === "desc" ? copy.reverse() : copy;
+  }, [sortDir]);
+  return {
+    rows: sorted,
+    sortDir,
+    toggle: () => setSortDir(sortDir === "asc" ? "desc" : "asc"),
+  };
+}
+export function useSingleTuple(v) {
+  const [val] = React.useState(v);
+  return [val];
+}
+"#,
+        )
+        .unwrap();
+
+        // 2. External React components (`Wrapper` with children, `RenderBox` with `render` prop)
+        fs::write(
+            mod_dir.join("ext-react-ui/package.json"),
+            r#"{"name":"ext-react-ui","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("ext-react-ui/index.mjs"),
+            r#"
+export function Wrapper(props) { return props.children; }
+export function RenderBox(props) { return props.render(); }
+export function Msg(props) { return props.defaultMessage || ""; }
+"#,
+        )
+        .unwrap();
+
+        // 3. Inline lambda + generic helper + optional chaining + object/single-array destructuring
+        fs::write(
+            mod_dir.join("generic-helper/package.json"),
+            r#"{"name":"generic-helper","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("generic-helper/index.mjs"),
+            r#"
+export function applyTransform(val, fn) { return fn(val); }
+export function maybeNested(flag) { return flag ? { nested: { label: "ok" } } : null; }
+"#,
+        )
+        .unwrap();
+
+        let app_dir = dir.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let page = app_dir.join("page.tsx");
+        fs::write(
+            &page,
+            r#"
+import { useSortableRows, useSingleTuple } from "ext-react-hooks";
+import { Wrapper, RenderBox, Msg } from "ext-react-ui";
+import { applyTransform, maybeNested } from "generic-helper";
+
+function localHelper(x: number) {
+  const xml = "<root><n>" + x + "</n></root>";
+  return xml.length;
+}
+
+export default function Page() {
+  const { rows, sortDir, toggle } = useSortableRows(["A", "B", "C"]);
+  const [single] = useSingleTuple<string>("solo");
+  const transformed = applyTransform<number>(5, (n) => n * 3);
+  const opt = maybeNested(true)?.nested?.label;
+  const optNone = maybeNested(false)?.nested?.label ?? "empty";
+  return (
+    <Wrapper>
+      <text>{rows.join(",")} | {sortDir} | {single} | {transformed} | {opt}:{optNone} | {localHelper(7)}</text>
+      <RenderBox render={() => <button onClick={() => toggle()}>Flip</button>} />
+      <Msg id="greeting" defaultMessage="HiIntl" />
+    </Wrapper>
+  );
+}
+"#,
+        )
+        .unwrap();
+
+        let ir = compile_tsx_file(&page).expect("Phase 13.5D React/TSX test must compile");
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let t0 = host.tree();
+        assert_eq!(
+            t0.children[0].text.as_deref(),
+            Some("A,B,C | asc | solo | 15 | ok:empty | 21")
+        );
+        assert_eq!(t0.children[2].text.as_deref(), Some("HiIntl"));
+
+        // Click button that invokes external hook closure `toggle()` updating `React.useState` slot
+        let flip_ev = t0.children[1].children[0]
+            .on_click
+            .expect("Flip button onClick");
+        host.trigger(flip_ev);
+        let t1 = host.tree();
+        assert_eq!(
+            t1.children[0].text.as_deref(),
+            Some("C,B,A | desc | solo | 15 | ok:empty | 21")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

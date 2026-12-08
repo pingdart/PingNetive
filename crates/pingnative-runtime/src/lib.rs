@@ -752,7 +752,7 @@ impl StateStore {
         self.dirty = false;
     }
 
-    fn mark_dirty(&mut self) {
+    pub fn mark_dirty(&mut self) {
         if self.batch_depth > 0 {
             self.pending_dirty = true;
         } else {

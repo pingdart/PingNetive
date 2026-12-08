@@ -273,6 +273,10 @@ fn emit_actions(out: &mut String, actions: &[HandlerActionIr], indent: usize, ir
             HandlerActionIr::NavBack => {
                 let _ = writeln!(out, "{pad}state.nav_back();");
             }
+            HandlerActionIr::EvalExpr(expr) => {
+                let ev = emit_expr_value(expr, ir);
+                let _ = writeln!(out, "{pad}let _ = {ev}; state.mark_dirty();");
+            }
             HandlerActionIr::If {
                 cond,
                 then_actions,
@@ -1850,7 +1854,7 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
             let t = emit_expr_value(target, ir);
             let arg_rs: Vec<String> = args.iter().map(|a| emit_expr_value(a, ir)).collect();
             format!(
-                "{{ let __mr = {t}; let __ma = [{}]; if pingnative_runtime::web_apis::is_js_date_object(&__mr).is_some() {{ pingnative_runtime::web_apis::js_date_call(&__mr, {method:?}, &__ma).0 }} else {{ let __cls = __mr.get_prop(\"__cls\").display(); if let Some(__mid) = __ping_js_lookup_method(&__cls, {method:?}) {{ __ping_js_dispatch_this_fn(__mid, __mr, &__ma).0 }} else if let StateValue::Text(ref t) = __mr.get_prop({method:?}) {{ if let Some(__fid) = t.strip_prefix(\"__ping_fn__:\").and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }} }}",
+                "{{ let __mr = {t}; let __ma = [{}]; if {method:?} == \"__call__\" {{ if let StateValue::Text(ref __ft) = __mr {{ if let Some(__fid) = __ft.strip_prefix(\"__ping_fn__:\").and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }} else if pingnative_runtime::web_apis::is_js_date_object(&__mr).is_some() {{ pingnative_runtime::web_apis::js_date_call(&__mr, {method:?}, &__ma).0 }} else {{ let __cls = __mr.get_prop(\"__cls\").display(); if let Some(__mid) = __ping_js_lookup_method(&__cls, {method:?}) {{ __ping_js_dispatch_this_fn(__mid, __mr, &__ma).0 }} else if let StateValue::Text(ref t) = __mr.get_prop({method:?}) {{ if let Some(__fid) = t.strip_prefix(\"__ping_fn__:\").and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }} }}",
                 arg_rs.join(", ")
             )
         }

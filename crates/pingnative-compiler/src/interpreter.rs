@@ -14,11 +14,15 @@ use crate::ir::{
 
 pub struct IrNativeApp {
     pub ir: ComponentIr,
+    hook_slots: crate::js_aot::HookSlotStore,
 }
 
 impl IrNativeApp {
     pub fn new(ir: ComponentIr) -> Self {
-        Self { ir }
+        Self {
+            ir,
+            hook_slots: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        }
     }
 
     /// Renders the compiled component tree while binding `<Link href="...">` navigation events
@@ -29,7 +33,7 @@ impl IrNativeApp {
         route_paths: &[String],
         active_route: Option<&str>,
     ) -> RenderNode {
-        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle, Some(self.hook_slots.clone()));
         build_render_node(
             &self.ir.root,
             state,
@@ -44,13 +48,18 @@ impl IrNativeApp {
 struct EvalEnv {
     bindings: Vec<(String, StateValue)>,
     js_bundle: Option<std::sync::Arc<crate::js_aot::JsAotBundle>>,
+    hook_slots: Option<crate::js_aot::HookSlotStore>,
 }
 
 impl EvalEnv {
-    fn with_bundle(bundle: &crate::js_aot::JsAotBundle) -> Self {
+    fn with_bundle(
+        bundle: &crate::js_aot::JsAotBundle,
+        hook_slots: Option<crate::js_aot::HookSlotStore>,
+    ) -> Self {
         Self {
             bindings: Vec::new(),
             js_bundle: Some(std::sync::Arc::new(bundle.clone())),
+            hook_slots,
         }
     }
 
@@ -73,7 +82,7 @@ impl EvalEnv {
 
 impl NativeApp for IrNativeApp {
     fn init_state(&self, state: &mut StateStore) {
-        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle, Some(self.hook_slots.clone()));
         for r in &self.ir.refs {
             let init_val = match &r.initial_expr {
                 Some(expr) => eval_expr_env(expr, state, &mut env),
@@ -91,7 +100,7 @@ impl NativeApp for IrNativeApp {
     }
 
     fn render(&self, state: &StateStore) -> RenderNode {
-        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle, Some(self.hook_slots.clone()));
         build_render_node(&self.ir.root, state, &mut env, None, None)
     }
 
@@ -103,13 +112,13 @@ impl NativeApp for IrNativeApp {
             .find(|e| e.id == event.0)
             .map(|e| e.actions.clone())
         {
-            let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
+            let mut env = EvalEnv::with_bundle(&self.ir.js_bundle, Some(self.hook_slots.clone()));
             exec_actions(&actions, state, &mut env);
         }
     }
 
     fn sync_effects(&mut self, state: &mut StateStore) {
-        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle, Some(self.hook_slots.clone()));
         for eff in &self.ir.effects {
             let evaluated_deps = eff.deps.as_ref().map(|list| {
                 list.iter()
@@ -127,7 +136,7 @@ impl NativeApp for IrNativeApp {
     }
 
     fn unmount_effects(&mut self, state: &mut StateStore) {
-        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle, Some(self.hook_slots.clone()));
         for eff in &self.ir.effects {
             if state.mark_effect_unmounted(eff.slot) && !eff.cleanup.is_empty() {
                 exec_actions(&eff.cleanup, state, &mut env);
@@ -212,6 +221,10 @@ fn exec_actions(actions: &[HandlerActionIr], state: &mut StateStore, env: &mut E
             }
             HandlerActionIr::NavBack => {
                 state.nav_back();
+            }
+            HandlerActionIr::EvalExpr(expr) => {
+                let _ = eval_expr_env(expr, state, env);
+                state.mark_dirty();
             }
             HandlerActionIr::If {
                 cond,
@@ -985,7 +998,12 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
             let eval_args: Vec<StateValue> =
                 args.iter().map(|a| eval_expr_env(a, state, env)).collect();
             if let Some(bundle) = &env.js_bundle {
-                crate::js_aot::eval_compiled_js_fn(bundle, *fn_id, &eval_args)
+                crate::js_aot::eval_compiled_js_fn_with_hooks(
+                    bundle,
+                    *fn_id,
+                    &eval_args,
+                    env.hook_slots.as_ref(),
+                )
             } else {
                 StateValue::Null
             }
@@ -999,7 +1017,13 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
             let eval_args: Vec<StateValue> =
                 args.iter().map(|a| eval_expr_env(a, state, env)).collect();
             if let Some(bundle) = &env.js_bundle {
-                crate::js_aot::eval_compiled_js_method(bundle, &recv, method, &eval_args)
+                crate::js_aot::eval_compiled_js_method_with_hooks(
+                    bundle,
+                    &recv,
+                    method,
+                    &eval_args,
+                    env.hook_slots.as_ref(),
+                )
             } else {
                 StateValue::Null
             }

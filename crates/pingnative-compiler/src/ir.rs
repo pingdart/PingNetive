@@ -254,6 +254,7 @@ pub enum HandlerActionIr {
     NavPush(ExprIr),
     NavReplace(ExprIr),
     NavBack,
+    EvalExpr(ExprIr),
     If {
         cond: ExprIr,
         then_actions: Vec<HandlerActionIr>,
@@ -518,6 +519,9 @@ fn offset_actions_slots(actions: &mut [HandlerActionIr], offset: usize) {
             | HandlerActionIr::DispatchEvent(_)
             | HandlerActionIr::NavBack => {}
             HandlerActionIr::NavPush(expr) | HandlerActionIr::NavReplace(expr) => {
+                offset_expr_slots(expr, offset);
+            }
+            HandlerActionIr::EvalExpr(expr) => {
                 offset_expr_slots(expr, offset);
             }
             HandlerActionIr::NativeCall { arg, .. } => offset_expr_slots(arg, offset),

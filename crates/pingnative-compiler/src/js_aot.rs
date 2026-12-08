@@ -440,6 +440,27 @@ impl JsCompilerSession {
         }
     }
 
+    /// Compiles an inline JS/TS arrow lambda or function expression from TSX into `JsFuncIr`
+    /// and returns its function ID.
+    pub fn compile_inline_js_lambda(
+        &mut self,
+        lambda_src: &str,
+        known_fns: &BTreeMap<String, usize>,
+        known_consts: &BTreeMap<String, StateValue>,
+    ) -> Option<usize> {
+        let p_dummy = self.app_dir.join("__inline_lambda.js");
+        let tokens = tokenize_js(lambda_src, &p_dummy).ok()?;
+        let mut p = JsParser::new(&tokens, "<inline>");
+        let local_classes = HashMap::new();
+        let expr = p
+            .parse_expr(&mut self.bundle, known_fns, known_consts, &local_classes)
+            .ok()?;
+        match expr {
+            JsExpr::FnRef(fid) => Some(fid),
+            _ => None,
+        }
+    }
+
     /// Resolves `specifier` from `from_file` and extracts compiled JS/TS exports + real icon SVGs.
     pub fn load_import(
         &mut self,
@@ -456,6 +477,9 @@ impl JsCompilerSession {
         specifier: &str,
         wanted: Option<&HashSet<String>>,
     ) -> Result<Option<LoadedJsModule>, CompileError> {
+        if let Some(react_mod) = synthetic_react_module(specifier) {
+            return Ok(Some(react_mod));
+        }
         let from_dir = from_file.parent().unwrap_or(&self.app_dir);
         let Some((entry, _fmt)) =
             resolve_module_specifier(from_dir, &self.app_dir, specifier, &self.ts_paths)
@@ -1463,6 +1487,9 @@ impl JsCompilerSession {
         wanted: Option<&HashSet<String>>,
         depth: usize,
     ) -> Result<Option<LoadedJsModule>, CompileError> {
+        if let Some(react_mod) = synthetic_react_module(spec) {
+            return Ok(Some(react_mod));
+        }
         let Some((dep_path, _)) =
             resolve_module_specifier(from_dir, &self.app_dir, spec, &self.ts_paths)
         else {
@@ -2070,7 +2097,111 @@ fn expr_calls_unresolved_fn(
     }
 }
 
-fn eval_top_expr_frozen(
+fn synthetic_react_module(spec: &str) -> Option<LoadedJsModule> {
+    if !matches!(
+        spec,
+        "react" | "react-dom" | "react-dom/client" | "react/jsx-runtime" | "react/jsx-dev-runtime"
+    ) {
+        return None;
+    }
+    let mut exports = BTreeMap::new();
+    let mut default_obj = BTreeMap::new();
+    for name in [
+        "useState",
+        "useReducer",
+        "useRef",
+        "useMemo",
+        "useCallback",
+        "useEffect",
+        "useLayoutEffect",
+        "useContext",
+        "useId",
+        "useSyncExternalStore",
+        "useTransition",
+        "useDeferredValue",
+        "createContext",
+        "createElement",
+        "cloneElement",
+        "isValidElement",
+        "forwardRef",
+        "memo",
+        "Fragment",
+        "jsx",
+        "jsxs",
+        "jsxDEV",
+    ] {
+        let val = StateValue::Text(format!("__pn_builtin:React.{name}"));
+        exports.insert(name.to_string(), JsExportTarget::Const(val.clone()));
+        default_obj.insert(name.to_string(), val);
+    }
+    let mut children_obj = BTreeMap::new();
+    for m in ["toArray", "count", "map", "forEach", "only"] {
+        children_obj.insert(
+            m.to_string(),
+            StateValue::Text(format!("__pn_builtin:React.Children.{m}")),
+        );
+    }
+    let children_val = StateValue::Object(children_obj);
+    exports.insert(
+        "Children".into(),
+        JsExportTarget::Const(children_val.clone()),
+    );
+    default_obj.insert("Children".into(), children_val);
+    default_obj.insert("version".into(), StateValue::Text("19.0.0".into()));
+    exports.insert(
+        "default".into(),
+        JsExportTarget::Const(StateValue::Object(default_obj)),
+    );
+    Some(LoadedJsModule {
+        file_path: PathBuf::from(spec),
+        exports,
+        fn_props: HashMap::new(),
+    })
+}
+
+fn freeze_runtime_closures(val: StateValue, frame: &EvalFrame, depth: usize) -> StateValue {
+    if depth > 6 {
+        return val;
+    }
+    if let Some((fid, Some(sc))) = decode_fn_val_scope(&val) {
+        let captured = collect_closure_scope_vars(frame, sc);
+        if !captured.is_empty() {
+            let mut env_obj = BTreeMap::new();
+            for (k, v) in captured.into_iter().take(24) {
+                if decode_fn_val_scope(&v).is_some_and(|(f, s)| f == fid && s == Some(sc)) {
+                    continue;
+                }
+                env_obj.insert(k, freeze_runtime_closures(v, frame, depth + 1));
+            }
+            let mut bound = BTreeMap::new();
+            bound.insert("__pn_bound_fn".into(), StateValue::Int(fid as i64));
+            bound.insert("__pn_this".into(), StateValue::Null);
+            bound.insert("__pn_args".into(), StateValue::Array(Vec::new()));
+            bound.insert("__pn_env".into(), StateValue::Object(env_obj));
+            return StateValue::Object(bound);
+        }
+    }
+    match val {
+        StateValue::Array(arr) => StateValue::Array(
+            arr.into_iter()
+                .map(|x| freeze_runtime_closures(x, frame, depth + 1))
+                .collect(),
+        ),
+        StateValue::Object(map) => {
+            if map.contains_key("__pn_bound_fn") {
+                return StateValue::Object(map);
+            }
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k, freeze_runtime_closures(v, frame, depth + 1));
+            }
+            StateValue::Object(out)
+        }
+        other => other,
+    }
+}
+
+pub fn eval_top_expr_frozen(
     expr: &JsExpr,
     bundle: &mut JsAotBundle,
     consts: &BTreeMap<String, StateValue>,
@@ -4885,11 +5016,16 @@ struct EvalScope {
     parent: Option<usize>,
 }
 
+pub type HookSlotStore = std::sync::Arc<std::sync::Mutex<BTreeMap<(usize, usize), StateValue>>>;
+
 #[derive(Clone)]
 struct EvalFrame {
     scopes: std::rc::Rc<std::cell::RefCell<Vec<EvalScope>>>,
     scope_id: usize,
     loop_fuel: std::rc::Rc<std::cell::Cell<usize>>,
+    hook_slots: HookSlotStore,
+    hook_ns: usize,
+    hook_cursor: std::rc::Rc<std::cell::Cell<usize>>,
     expr_depth: usize,
 }
 
@@ -4903,8 +5039,29 @@ impl EvalFrame {
             scopes: std::rc::Rc::new(std::cell::RefCell::new(vec![EvalScope::default()])),
             scope_id: 0,
             loop_fuel: std::rc::Rc::new(std::cell::Cell::new(fuel)),
+            hook_slots: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            hook_ns: 0,
+            hook_cursor: std::rc::Rc::new(std::cell::Cell::new(0)),
             expr_depth: 0,
         }
+    }
+
+    fn new_with_hooks(hooks: HookSlotStore, hook_ns: usize) -> Self {
+        Self {
+            scopes: std::rc::Rc::new(std::cell::RefCell::new(vec![EvalScope::default()])),
+            scope_id: 0,
+            loop_fuel: std::rc::Rc::new(std::cell::Cell::new(200_000)),
+            hook_slots: hooks,
+            hook_ns,
+            hook_cursor: std::rc::Rc::new(std::cell::Cell::new(0)),
+            expr_depth: 0,
+        }
+    }
+
+    fn next_hook_key(&self) -> (usize, usize) {
+        let cur = self.hook_cursor.get();
+        self.hook_cursor.set(cur + 1);
+        (self.hook_ns, cur)
     }
 
     fn consume_fuel(&self) -> bool {
@@ -4930,6 +5087,9 @@ impl EvalFrame {
             scopes: self.scopes.clone(),
             scope_id: next_id,
             loop_fuel: self.loop_fuel.clone(),
+            hook_slots: self.hook_slots.clone(),
+            hook_ns: self.hook_ns,
+            hook_cursor: self.hook_cursor.clone(),
             expr_depth: self.expr_depth,
         }
     }
@@ -5115,7 +5275,7 @@ fn is_callable_val(v: &StateValue) -> bool {
         return true;
     }
     if let StateValue::Object(m) = v {
-        return m.contains_key("__pn_bound_fn");
+        return m.contains_key("__pn_bound_fn") || m.contains_key("__pn_react_dispatch");
     }
     matches!(v, StateValue::Text(t) if t.starts_with("__pn_builtin:"))
 }
@@ -5139,10 +5299,18 @@ fn invoke_callable_val(
                 .map(|v| v.items().to_vec())
                 .unwrap_or_default();
             full_args.extend_from_slice(args);
-            let parent_scope = m.get("__pn_scope").and_then(|v| match v {
-                StateValue::Int(s) if *s >= 0 => Some(*s as usize),
-                _ => None,
-            });
+            let parent_scope = if let Some(StateValue::Object(env_map)) = m.get("__pn_env") {
+                let env_frame = frame.child_frame(None);
+                for (ek, ev) in env_map {
+                    env_frame.decl_var(ek.clone(), ev.clone());
+                }
+                Some(env_frame.scope_id)
+            } else {
+                m.get("__pn_scope").and_then(|v| match v {
+                    StateValue::Int(s) if *s >= 0 => Some(*s as usize),
+                    _ => None,
+                })
+            };
             let eff_this = if matches!(bound_this, StateValue::Null) {
                 this_override
             } else {
@@ -5158,9 +5326,266 @@ fn invoke_callable_val(
                 depth,
             );
         }
+        if let (Some(StateValue::Int(ns)), Some(StateValue::Int(slot))) =
+            (m.get("__pn_react_ns"), m.get("__pn_react_dispatch"))
+        {
+            let key = (*ns as usize, *slot as usize);
+            let reducer = m.get("__pn_reducer").cloned().unwrap_or(StateValue::Null);
+            let prev = frame
+                .hook_slots
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or(StateValue::Null);
+            let act = args.first().cloned().unwrap_or(StateValue::Null);
+            let (next, _) = invoke_callable_val(
+                bundle,
+                frame,
+                &reducer,
+                StateValue::Null,
+                &[prev, act],
+                depth + 1,
+            )?;
+            frame.hook_slots.lock().unwrap().insert(key, next);
+            return Ok((StateValue::Null, this_override));
+        }
     }
     if let StateValue::Text(builtin) = callee_val {
         if let Some(spec) = builtin.strip_prefix("__pn_builtin:") {
+            if let Some(slot_s) = spec.strip_prefix("React.setter:") {
+                if let Some((ns_s, idx_s)) = slot_s.split_once(':') {
+                    if let (Ok(ns), Ok(idx)) = (ns_s.parse::<usize>(), idx_s.parse::<usize>()) {
+                        let key = (ns, idx);
+                        let prev = frame
+                            .hook_slots
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or(StateValue::Null);
+                        let next_arg = args.first().cloned().unwrap_or(StateValue::Null);
+                        let next = if is_callable_val(&next_arg) {
+                            invoke_callable_val(
+                                bundle,
+                                frame,
+                                &next_arg,
+                                StateValue::Null,
+                                &[prev],
+                                depth + 1,
+                            )?
+                            .0
+                        } else {
+                            next_arg
+                        };
+                        frame.hook_slots.lock().unwrap().insert(key, next);
+                    }
+                }
+                return Ok((StateValue::Null, this_override));
+            }
+            if let Some(rmethod) = spec.strip_prefix("React.") {
+                let res = match rmethod {
+                    "useState" => {
+                        let key = frame.next_hook_key();
+                        let existing = frame.hook_slots.lock().unwrap().get(&key).cloned();
+                        let cur = if let Some(v) = existing {
+                            v
+                        } else {
+                            let init_arg = args.first().cloned().unwrap_or(StateValue::Null);
+                            let init_v = if is_callable_val(&init_arg) {
+                                invoke_callable_val(
+                                    bundle,
+                                    frame,
+                                    &init_arg,
+                                    StateValue::Null,
+                                    &[],
+                                    depth + 1,
+                                )?
+                                .0
+                            } else {
+                                init_arg
+                            };
+                            frame.hook_slots.lock().unwrap().insert(key, init_v.clone());
+                            init_v
+                        };
+                        StateValue::Array(vec![
+                            cur,
+                            StateValue::Text(format!(
+                                "__pn_builtin:React.setter:{}:{}",
+                                key.0, key.1
+                            )),
+                        ])
+                    }
+                    "useReducer" => {
+                        let key = frame.next_hook_key();
+                        let reducer = args.first().cloned().unwrap_or(StateValue::Null);
+                        let existing = frame.hook_slots.lock().unwrap().get(&key).cloned();
+                        let cur = if let Some(v) = existing {
+                            v
+                        } else {
+                            let init_arg = args.get(1).cloned().unwrap_or(StateValue::Null);
+                            let init_v =
+                                if let Some(init_fn) = args.get(2).filter(|f| is_callable_val(f)) {
+                                    invoke_callable_val(
+                                        bundle,
+                                        frame,
+                                        init_fn,
+                                        StateValue::Null,
+                                        &[init_arg],
+                                        depth + 1,
+                                    )?
+                                    .0
+                                } else {
+                                    init_arg
+                                };
+                            frame.hook_slots.lock().unwrap().insert(key, init_v.clone());
+                            init_v
+                        };
+                        let mut disp = BTreeMap::new();
+                        disp.insert("__pn_react_ns".into(), StateValue::Int(key.0 as i64));
+                        disp.insert("__pn_react_dispatch".into(), StateValue::Int(key.1 as i64));
+                        disp.insert("__pn_reducer".into(), reducer);
+                        StateValue::Array(vec![cur, StateValue::Object(disp)])
+                    }
+                    "useRef" => {
+                        let key = frame.next_hook_key();
+                        let existing = frame.hook_slots.lock().unwrap().get(&key).cloned();
+                        if let Some(v) = existing {
+                            v
+                        } else {
+                            let mut r = BTreeMap::new();
+                            r.insert(
+                                "current".into(),
+                                args.first().cloned().unwrap_or(StateValue::Null),
+                            );
+                            let rv = StateValue::Object(r);
+                            frame.hook_slots.lock().unwrap().insert(key, rv.clone());
+                            rv
+                        }
+                    }
+                    "useMemo" => {
+                        if let Some(cb) = args.first().filter(|v| is_callable_val(v)) {
+                            invoke_callable_val(
+                                bundle,
+                                frame,
+                                cb,
+                                StateValue::Null,
+                                &[],
+                                depth + 1,
+                            )?
+                            .0
+                        } else {
+                            StateValue::Null
+                        }
+                    }
+                    "useCallback" | "forwardRef" | "memo" => {
+                        args.first().cloned().unwrap_or(StateValue::Null)
+                    }
+                    "useSyncExternalStore" => {
+                        if let Some(snap) = args.get(1).filter(|v| is_callable_val(v)) {
+                            invoke_callable_val(
+                                bundle,
+                                frame,
+                                snap,
+                                StateValue::Null,
+                                &[],
+                                depth + 1,
+                            )?
+                            .0
+                        } else {
+                            StateValue::Null
+                        }
+                    }
+                    "useId" => {
+                        let key = frame.next_hook_key();
+                        StateValue::Text(format!(":r{}_{}:", key.0, key.1))
+                    }
+                    "useTransition" => StateValue::Array(vec![
+                        StateValue::Bool(false),
+                        StateValue::Text("__pn_builtin:React.useCallback".into()),
+                    ]),
+                    "useDeferredValue" => args.first().cloned().unwrap_or(StateValue::Null),
+                    "createContext" => {
+                        let mut c = BTreeMap::new();
+                        c.insert(
+                            "__pn_ctx_default".into(),
+                            args.first().cloned().unwrap_or(StateValue::Null),
+                        );
+                        c.insert(
+                            "Provider".into(),
+                            StateValue::Text("__pn_builtin:React.Provider".into()),
+                        );
+                        StateValue::Object(c)
+                    }
+                    "useContext" => {
+                        let ctx = args.first().unwrap_or(&StateValue::Null);
+                        let v = ctx.get_prop("__pn_ctx_val");
+                        if matches!(v, StateValue::Null) {
+                            ctx.get_prop("__pn_ctx_default")
+                        } else {
+                            v
+                        }
+                    }
+                    "createElement" | "jsx" | "jsxs" | "jsxDEV" => {
+                        let ty = args.first().cloned().unwrap_or(StateValue::Null);
+                        let mut props = match args.get(1) {
+                            Some(StateValue::Object(m)) => m.clone(),
+                            _ => BTreeMap::new(),
+                        };
+                        let children: Vec<StateValue> = args.iter().skip(2).cloned().collect();
+                        if !children.is_empty() && !props.contains_key("children") {
+                            let cv = if children.len() == 1 {
+                                children[0].clone()
+                            } else {
+                                StateValue::Array(children.clone())
+                            };
+                            props.insert("children".into(), cv);
+                        }
+                        if is_callable_val(&ty) {
+                            invoke_callable_val(
+                                bundle,
+                                frame,
+                                &ty,
+                                StateValue::Null,
+                                &[StateValue::Object(props)],
+                                depth + 1,
+                            )?
+                            .0
+                        } else {
+                            let mut vnode = BTreeMap::new();
+                            vnode.insert("__pn_jsx".into(), StateValue::Bool(true));
+                            vnode.insert("type".into(), ty);
+                            vnode.insert("props".into(), StateValue::Object(props));
+                            vnode.insert("children".into(), StateValue::Array(children));
+                            StateValue::Object(vnode)
+                        }
+                    }
+                    "cloneElement" => args.first().cloned().unwrap_or(StateValue::Null),
+                    "isValidElement" => StateValue::Bool(
+                        matches!(args.first(), Some(StateValue::Object(m)) if m.get("__pn_jsx").is_some_and(StateValue::as_bool)),
+                    ),
+                    "Children.toArray" => {
+                        let c = args.first().unwrap_or(&StateValue::Null);
+                        match c {
+                            StateValue::Array(_) => c.clone(),
+                            StateValue::Null => StateValue::Array(Vec::new()),
+                            other => StateValue::Array(vec![other.clone()]),
+                        }
+                    }
+                    "Children.count" => {
+                        let n = match args.first() {
+                            Some(StateValue::Array(a)) => a.len(),
+                            Some(StateValue::Null) | None => 0,
+                            _ => 1,
+                        };
+                        StateValue::Int(n as i64)
+                    }
+                    "Children.only" => args.first().cloned().unwrap_or(StateValue::Null),
+                    "useEffect" | "useLayoutEffect" => StateValue::Null,
+                    _ => StateValue::Null,
+                };
+                return Ok((res, this_override));
+            }
             let res = match spec {
                 "Object.hasOwn" => {
                     let key = args.first().cloned().unwrap_or(StateValue::Null);
@@ -5217,17 +5642,41 @@ fn invoke_callable_val(
 pub fn eval_compiled_js_fn(bundle: &JsAotBundle, fn_id: usize, args: &[StateValue]) -> StateValue {
     let root = EvalFrame::new();
     eval_js_fn_in_frame(bundle, fn_id, None, StateValue::Null, args, &root, 0)
-        .map(|(ret, _)| ret)
+        .map(|(ret, _)| freeze_runtime_closures(ret, &root, 0))
         .unwrap_or(StateValue::Null)
 }
 
-pub fn eval_compiled_js_method(
+pub fn eval_compiled_js_fn_with_hooks(
+    bundle: &JsAotBundle,
+    fn_id: usize,
+    args: &[StateValue],
+    hooks: Option<&HookSlotStore>,
+) -> StateValue {
+    let root = match hooks {
+        Some(h) => EvalFrame::new_with_hooks(h.clone(), fn_id + 1),
+        None => EvalFrame::new(),
+    };
+    eval_js_fn_in_frame(bundle, fn_id, None, StateValue::Null, args, &root, 0)
+        .map(|(ret, _)| freeze_runtime_closures(ret, &root, 0))
+        .unwrap_or(StateValue::Null)
+}
+
+pub fn eval_compiled_js_method_with_hooks(
     bundle: &JsAotBundle,
     recv: &StateValue,
     method: &str,
     args: &[StateValue],
+    hooks: Option<&HookSlotStore>,
 ) -> StateValue {
-    let frame = EvalFrame::new();
+    let frame = match hooks {
+        Some(h) => EvalFrame::new_with_hooks(h.clone(), 0),
+        None => EvalFrame::new(),
+    };
+    if method == "__call__" && is_callable_val(recv) {
+        return invoke_callable_val(bundle, &frame, recv, StateValue::Null, args, 0)
+            .map(|(ret, _)| ret)
+            .unwrap_or(StateValue::Null);
+    }
     if is_js_date_object(recv).is_some() {
         return js_date_call(recv, method, args).0;
     }
@@ -5245,14 +5694,38 @@ pub fn eval_compiled_js_method(
             }
         }
     }
-    let prop_val = recv.get_prop(method);
+    let prop_val = read_prop_proto(recv, method);
     if is_callable_val(&prop_val) {
         if let Ok((res, _)) = invoke_callable_val(bundle, &frame, &prop_val, recv.clone(), args, 0)
         {
             return res;
         }
     }
-    StateValue::Null
+    match recv {
+        StateValue::Array(arr) => eval_array_method(
+            arr,
+            method,
+            args,
+            &JsExpr::Lit(StateValue::Null),
+            &mut frame.clone(),
+            bundle,
+        )
+        .unwrap_or(StateValue::Null),
+        StateValue::Text(s) => eval_string_method_in(s, method, args, bundle, &mut frame.clone())
+            .unwrap_or(StateValue::Null),
+        StateValue::Int(n) => eval_number_method(*n as f64, method, args),
+        StateValue::Float(f) => eval_number_method(*f, method, args),
+        _ => StateValue::Null,
+    }
+}
+
+pub fn eval_compiled_js_method(
+    bundle: &JsAotBundle,
+    recv: &StateValue,
+    method: &str,
+    args: &[StateValue],
+) -> StateValue {
+    eval_compiled_js_method_with_hooks(bundle, recv, method, args, None)
 }
 
 fn eval_js_fn_depth(
