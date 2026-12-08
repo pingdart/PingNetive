@@ -1675,4 +1675,137 @@ export default function ExpandedAdaptersScreen() {
             Some("Watch: dev@pingnative.dev | Submitted: yes")
         );
     }
+
+    #[test]
+    fn verifies_closures_bind_date_regex_and_ctor_prototype_js_aot() {
+        use std::fs;
+        let dir =
+            std::env::temp_dir().join(format!("pingnative_js_aot_core_{}", std::process::id()));
+        let mod_dir = dir.join("node_modules");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(mod_dir.join("ee-sim")).unwrap();
+        fs::create_dir_all(mod_dir.join("uuid-sim")).unwrap();
+        fs::create_dir_all(mod_dir.join("date-sim")).unwrap();
+
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"aot-core-test","dependencies":{"ee-sim":"1.0.0","uuid-sim":"1.0.0","date-sim":"1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("ee-sim/package.json"),
+            r#"{"name":"ee-sim","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("uuid-sim/package.json"),
+            r#"{"name":"uuid-sim","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("date-sim/package.json"),
+            r#"{"name":"date-sim","main":"index.js"}"#,
+        )
+        .unwrap();
+
+        // CJS prototype class + arguments + comma decls + mutable closures
+        fs::write(
+            mod_dir.join("ee-sim/index.js"),
+            r#"
+var prefix = '~';
+function EE(fn, ctx) { this.fn = fn; this.ctx = ctx; }
+function Emitter() { this._events = {}; this._count = 0; }
+Emitter.prototype.on = function(evt, fn) {
+  var key = prefix + evt, rec = new EE(fn, this);
+  this._events[key] = rec, this._count++;
+  return this;
+};
+Emitter.prototype.emit = function(evt, a1) {
+  var key = prefix + evt, rec = this._events[key], len = arguments.length;
+  if (!rec) return false;
+  if (len === 2) return rec.fn.call(rec.ctx, a1), true;
+  return false;
+};
+module.exports = Emitter;
+"#,
+        )
+        .unwrap();
+
+        // Imported regex constant captured inside module function + OS CSPRNG
+        fs::write(
+            mod_dir.join("uuid-sim/regex.js"),
+            "export default /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;\n",
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("uuid-sim/index.js"),
+            r#"
+import REGEX from "./regex.js";
+export function makeV4() { return crypto.randomUUID(); }
+export function checkV4(s) { return typeof s === "string" && REGEX.test(s); }
+"#,
+        )
+        .unwrap();
+
+        // Date arithmetic, UnaryPlus, instanceof Date, new date.constructor, .bind, ?.
+        fs::write(
+            mod_dir.join("date-sim/index.js"),
+            r#"
+function buildDate(ref, val) {
+  if (ref instanceof Date) return new ref.constructor(val);
+  return new Date(val);
+}
+export function addUtcDays(d, n, opts) {
+  const fn = buildDate.bind(null, opts?.fallback || d);
+  const copy = fn(d.getTime());
+  copy.setUTCDate(copy.getUTCDate() + n);
+  return Math.round((+copy - +d) / 86400000);
+}
+"#,
+        )
+        .unwrap();
+
+        let page = dir.join("app/page.tsx");
+        fs::create_dir_all(page.parent().unwrap()).unwrap();
+        fs::write(
+            &page,
+            r#"
+import Emitter from "ee-sim";
+import { makeV4, checkV4 } from "uuid-sim";
+import { addUtcDays } from "date-sim";
+function runEmitter() {
+  const e = new Emitter();
+  let sum = 1;
+  e.on("add", (n) => { sum += n; });
+  e.emit("add", 4);
+  return sum;
+}
+export default function Page() {
+  const id = makeV4();
+  const d = new Date("2026-01-01T00:00:00Z");
+  return (
+    <view>
+      <text>{runEmitter()}:{checkV4(id)}:{addUtcDays(d, 5)}</text>
+      <text>{typeof addUtcDays}:{id.length}</text>
+    </view>
+  );
+}
+"#,
+        )
+        .unwrap();
+
+        let ir = compile_tsx_file(&page).expect("compile core AOT parity test");
+        let rust_code = emit_rust_module(&ir);
+        assert!(
+            rust_code.contains("__ping_js_fn_"),
+            "expected emitted Rust JS functions"
+        );
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let tree = host.tree();
+        assert_eq!(tree.children[0].text.as_deref(), Some("5:true:5"));
+        assert_eq!(tree.children[1].text.as_deref(), Some("function:36"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1778,9 +1778,76 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
         }
         ExprIr::RandomUuid => "StateValue::Text(pingnative_runtime::web_apis::random_uuid_v4())".into(),
         ExprIr::EventValue => "state.event_value()".into(),
+        ExprIr::UnaryTypeof(inner) => format!(
+            "{{ let __tv = {}; match &__tv {{ StateValue::Text(t) if t.starts_with(\"__ping_fn__:\") || t.starts_with(\"__pn_builtin:\") => StateValue::Text(\"function\".into()), _ => StateValue::Text(pingnative_runtime::web_apis::js_typeof(&__tv).into()) }} }}",
+            emit_expr_value(inner, ir)
+        ),
+        ExprIr::JsBuiltinCall { name, args } => {
+            let arg_rs: Vec<String> = args.iter().map(|a| emit_expr_value(a, ir)).collect();
+            match name.as_str() {
+                "String" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("StateValue::Text(({a0}).display())")
+                }
+                "Number" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!(
+                        "{{ let __n = {a0}; if let Some(ms) = pingnative_runtime::web_apis::is_js_date_object(&__n) {{ StateValue::Int(ms) }} else if matches!(__n, StateValue::Int(_) | StateValue::Float(_)) {{ __n }} else {{ StateValue::Int(__n.as_i64()) }} }}"
+                    )
+                }
+                "Boolean" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("StateValue::Bool(({a0}).as_bool())")
+                }
+                "Array.isArray" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("StateValue::Bool(matches!(&({a0}), StateValue::Array(_)))")
+                }
+                "Date.new" => format!(
+                    "pingnative_runtime::web_apis::js_date_new(&[{}])",
+                    arg_rs.join(", ")
+                ),
+                "Date.now" => "StateValue::Int(pingnative_runtime::web_apis::js_date_now_ms())".into(),
+                "Date.parse" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!(
+                        "pingnative_runtime::web_apis::js_date_parse_ms(&({a0}).display()).map(StateValue::Int).unwrap_or(StateValue::Null)"
+                    )
+                }
+                "Date.UTC" => format!(
+                    "StateValue::Int(pingnative_runtime::web_apis::js_date_utc_ms(&[{}]))",
+                    arg_rs.join(", ")
+                ),
+                _ => "StateValue::Null".into(),
+            }
+        }
+        ExprIr::DateMethod {
+            target,
+            method,
+            args,
+        } => {
+            let t = emit_expr_value(target, ir);
+            let arg_rs: Vec<String> = args.iter().map(|a| emit_expr_value(a, ir)).collect();
+            format!(
+                "pingnative_runtime::web_apis::js_date_call(&({t}), {method:?}, &[{}]).0",
+                arg_rs.join(", ")
+            )
+        }
         ExprIr::JsModuleCall { fn_id, args } => {
             let arg_rs: Vec<String> = args.iter().map(|a| emit_expr_value(a, ir)).collect();
             format!("__ping_js_fn_{fn_id}(&[{}])", arg_rs.join(", "))
+        }
+        ExprIr::JsMethodCall {
+            target,
+            method,
+            args,
+        } => {
+            let t = emit_expr_value(target, ir);
+            let arg_rs: Vec<String> = args.iter().map(|a| emit_expr_value(a, ir)).collect();
+            format!(
+                "{{ let __mr = {t}; let __ma = [{}]; if pingnative_runtime::web_apis::is_js_date_object(&__mr).is_some() {{ pingnative_runtime::web_apis::js_date_call(&__mr, {method:?}, &__ma).0 }} else {{ let __cls = __mr.get_prop(\"__cls\").display(); if let Some(__mid) = __ping_js_lookup_method(&__cls, {method:?}) {{ __ping_js_dispatch_this_fn(__mid, __mr, &__ma).0 }} else if let StateValue::Text(ref t) = __mr.get_prop({method:?}) {{ if let Some(__fid) = t.strip_prefix(\"__ping_fn__:\").and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }} }}",
+                arg_rs.join(", ")
+            )
         }
         _ => format!("StateValue::Int({})", emit_int_or_bool_expr_top(expr, ir)),
     }

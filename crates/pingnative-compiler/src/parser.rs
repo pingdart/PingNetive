@@ -316,8 +316,11 @@ impl<'a> Parser<'a> {
                 }
                 self.bump(); // export
                 if self.eat_ident("const") {
-                    if !self.try_parse_create_context() && !self.try_parse_npm_module_decl() {
-                        self.try_parse_array_const();
+                    if !self.try_parse_create_context()
+                        && !self.try_parse_npm_module_decl()
+                        && !self.try_parse_array_const()
+                    {
+                        self.try_parse_local_const_expr()?;
                     }
                 } else {
                     self.skip_statement();
@@ -325,8 +328,11 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.eat_ident("const") {
-                if !self.try_parse_create_context() && !self.try_parse_npm_module_decl() {
-                    self.try_parse_array_const();
+                if !self.try_parse_create_context()
+                    && !self.try_parse_npm_module_decl()
+                    && !self.try_parse_array_const()
+                {
+                    self.try_parse_local_const_expr()?;
                 }
                 continue;
             }
@@ -334,7 +340,29 @@ impl<'a> Parser<'a> {
                 if !has_export_default_fn {
                     break;
                 }
+                let fn_start = self.peek().start;
                 self.skip_statement();
+                let fn_end = self.tokens[self.pos.saturating_sub(1)].end;
+                if let Some(fn_src) = self.src.get(fn_start..fn_end) {
+                    if !fn_src.contains("</") && !fn_src.contains("/>") {
+                        let known_fns: BTreeMap<String, usize> = self
+                            .js_fn_vars
+                            .iter()
+                            .map(|(k, v)| (k.clone(), *v))
+                            .collect();
+                        let known_consts: BTreeMap<String, StateValue> = self
+                            .js_const_vars
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        if let Some((fname, fid)) =
+                            self.js_session
+                                .compile_inline_js_fn(fn_src, &known_fns, &known_consts)
+                        {
+                            self.js_fn_vars.insert(fname, fid);
+                        }
+                    }
+                }
                 continue;
             }
             self.bump();
@@ -526,7 +554,25 @@ impl<'a> Parser<'a> {
         }
 
         if !self.eat_ident("useState") {
-            return Err(self.err("Expected `useState(...)` or `useReducer(...)` destructuring"));
+            let rhs = self.parse_expr()?;
+            if self.peek().kind == TokenKind::Semicolon {
+                self.bump();
+            }
+            self.derived_exprs.insert(
+                var_name,
+                ExprIr::IndexAccess {
+                    target: Box::new(rhs.clone()),
+                    index: Box::new(ExprIr::Literal(StateValue::Int(0))),
+                },
+            );
+            self.derived_exprs.insert(
+                setter_name,
+                ExprIr::IndexAccess {
+                    target: Box::new(rhs),
+                    index: Box::new(ExprIr::Literal(StateValue::Int(1))),
+                },
+            );
+            return Ok(());
         }
 
         // Optional generic type parameter: `useState<number>(0)` or `useState<string | null>(null)`
@@ -3050,12 +3096,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn try_parse_array_const(&mut self) {
+    fn try_parse_array_const(&mut self) -> bool {
         let saved = self.pos;
         let Ok(name) = self.expect_ident() else {
             self.pos = saved;
-            self.skip_statement();
-            return;
+            return false;
         };
         // Optional TypeScript type annotation `: Type[]` before `=`
         if self.peek().kind == TokenKind::Colon {
@@ -3066,8 +3111,7 @@ impl<'a> Parser<'a> {
                     TokenKind::Equal if depth == 0 => break,
                     TokenKind::Semicolon if depth == 0 => {
                         self.pos = saved;
-                        self.skip_statement();
-                        return;
+                        return false;
                     }
                     TokenKind::LBrace
                     | TokenKind::LBracket
@@ -3091,14 +3135,12 @@ impl<'a> Parser<'a> {
         }
         if self.peek().kind != TokenKind::Equal {
             self.pos = saved;
-            self.skip_statement();
-            return;
+            return false;
         }
         self.bump();
         if self.peek().kind != TokenKind::LBracket {
             self.pos = saved;
-            self.skip_statement();
-            return;
+            return false;
         }
         self.bump(); // [
         let mut items = Vec::new();
@@ -3109,8 +3151,7 @@ impl<'a> Parser<'a> {
             }
             if self.peek().kind != TokenKind::LBrace {
                 self.pos = saved;
-                self.skip_statement();
-                return;
+                return false;
             }
             self.bump(); // {
             let mut obj = HashMap::new();
@@ -3121,27 +3162,23 @@ impl<'a> Parser<'a> {
                 }
                 let Ok(key) = self.expect_ident() else {
                     self.pos = saved;
-                    self.skip_statement();
-                    return;
+                    return false;
                 };
                 if self.peek().kind != TokenKind::Colon {
                     self.pos = saved;
-                    self.skip_statement();
-                    return;
+                    return false;
                 }
                 self.bump();
                 if let Ok(val) = self.parse_literal_value() {
                     obj.insert(key, val);
                 } else {
                     self.pos = saved;
-                    self.skip_statement();
-                    return;
+                    return false;
                 }
             }
             if self.peek().kind != TokenKind::RBrace {
                 self.pos = saved;
-                self.skip_statement();
-                return;
+                return false;
             }
             self.bump(); // }
             items.push(obj);
@@ -3152,10 +3189,10 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
             self.array_consts.insert(name, items);
-            return;
+            return true;
         }
         self.pos = saved;
-        self.skip_statement();
+        false
     }
 
     fn is_array_map_expr(&self) -> bool {
@@ -5007,12 +5044,74 @@ impl<'a> Parser<'a> {
                 Ok(ExprIr::Literal(StateValue::Null))
             }
             TokenKind::Ident(id) if id == "await" => self.parse_primary_atom(),
+            TokenKind::Ident(id) if id == "typeof" => {
+                let inner = self.parse_primary()?;
+                Ok(ExprIr::UnaryTypeof(Box::new(inner)))
+            }
             TokenKind::Ident(id) => {
                 if id == "eval" && self.peek().kind == TokenKind::LParen {
                     return Err(self.err_code(
                         "PING-E1301",
                         "Unsupported dynamic JavaScript: `eval()` cannot execute in zero-JS Native AOT",
                     ));
+                }
+                if matches!(id.as_str(), "String" | "Number" | "Boolean")
+                    && self.peek().kind == TokenKind::LParen
+                {
+                    self.bump(); // (
+                    let mut args = Vec::new();
+                    while self.peek().kind != TokenKind::RParen
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        args.push(self.parse_expr()?);
+                        if self.peek().kind == TokenKind::Comma {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_kind(&TokenKind::RParen)?;
+                    return Ok(ExprIr::JsBuiltinCall { name: id, args });
+                }
+                if id == "Array"
+                    && self.peek().kind == TokenKind::Dot
+                    && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if m == "isArray")
+                    && self.peek_n(2).kind == TokenKind::LParen
+                {
+                    self.bump(); // .
+                    self.bump(); // isArray
+                    self.bump(); // (
+                    let arg = self.parse_expr()?;
+                    self.expect_kind(&TokenKind::RParen)?;
+                    return Ok(ExprIr::JsBuiltinCall {
+                        name: "Array.isArray".into(),
+                        args: vec![arg],
+                    });
+                }
+                if id == "Date"
+                    && self.peek().kind == TokenKind::Dot
+                    && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if matches!(m.as_str(), "now" | "parse" | "UTC"))
+                    && self.peek_n(2).kind == TokenKind::LParen
+                {
+                    self.bump(); // .
+                    let method = self.expect_ident()?;
+                    self.bump(); // (
+                    let mut args = Vec::new();
+                    while self.peek().kind != TokenKind::RParen
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        args.push(self.parse_expr()?);
+                        if self.peek().kind == TokenKind::Comma {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_kind(&TokenKind::RParen)?;
+                    return Ok(ExprIr::JsBuiltinCall {
+                        name: format!("Date.{method}"),
+                        args,
+                    });
                 }
                 if id == "new" {
                     if let TokenKind::Ident(ctor) = self.peek().kind.clone() {
@@ -5027,6 +5126,45 @@ impl<'a> Parser<'a> {
                                 "PING-E1302",
                                 "Unsupported dynamic JavaScript: `Proxy` runtime reflection is unsupported in Native AOT",
                             ));
+                        }
+                        if ctor == "Date" && self.peek_n(1).kind == TokenKind::LParen {
+                            self.bump(); // Date
+                            self.bump(); // (
+                            let mut args = Vec::new();
+                            while self.peek().kind != TokenKind::RParen
+                                && self.peek().kind != TokenKind::Eof
+                            {
+                                args.push(self.parse_expr()?);
+                                if self.peek().kind == TokenKind::Comma {
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.expect_kind(&TokenKind::RParen)?;
+                            return Ok(ExprIr::JsBuiltinCall {
+                                name: "Date.new".into(),
+                                args,
+                            });
+                        }
+                        if let Some(&fn_id) = self.js_fn_vars.get(&ctor) {
+                            if self.peek_n(1).kind == TokenKind::LParen {
+                                self.bump(); // ctor
+                                self.bump(); // (
+                                let mut args = Vec::new();
+                                while self.peek().kind != TokenKind::RParen
+                                    && self.peek().kind != TokenKind::Eof
+                                {
+                                    args.push(self.parse_expr()?);
+                                    if self.peek().kind == TokenKind::Comma {
+                                        self.bump();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                self.expect_kind(&TokenKind::RParen)?;
+                                return Ok(ExprIr::JsModuleCall { fn_id, args });
+                            }
                         }
                         if ctor == "URL" && self.peek_n(1).kind == TokenKind::LParen {
                             self.bump(); // URL
@@ -5421,10 +5559,47 @@ impl<'a> Parser<'a> {
                         initial,
                     };
                 }
+                "getTime" | "valueOf" | "getFullYear" | "getMonth" | "getDate" | "getDay"
+                | "getHours" | "getMinutes" | "getSeconds" | "getMilliseconds"
+                | "getUTCFullYear" | "getUTCMonth" | "getUTCDate" | "getUTCDay" | "getUTCHours"
+                | "getUTCMinutes" | "getUTCSeconds" | "getUTCMilliseconds"
+                | "getTimezoneOffset" | "toISOString" | "toJSON" => {
+                    let mut args = Vec::new();
+                    while self.peek().kind != TokenKind::RParen
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        args.push(self.parse_expr()?);
+                        if self.peek().kind == TokenKind::Comma {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::DateMethod {
+                        target: Box::new(expr),
+                        method: prop,
+                        args,
+                    };
+                }
                 other => {
-                    return Err(
-                        self.err(format!("Unsupported method `.{other}(...)` in expression"))
-                    );
+                    let mut args = Vec::new();
+                    while self.peek().kind != TokenKind::RParen
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        args.push(self.parse_expr()?);
+                        if self.peek().kind == TokenKind::Comma {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect_kind(&TokenKind::RParen)?;
+                    expr = ExprIr::JsMethodCall {
+                        target: Box::new(expr),
+                        method: other.to_string(),
+                        args,
+                    };
                 }
             }
         }
@@ -5488,6 +5663,7 @@ impl<'a> Parser<'a> {
         }
 
         let mut default_name: Option<String> = None;
+        let mut is_namespace_import = false;
         let mut named: Vec<(String, String)> = Vec::new();
         while self.peek().kind != TokenKind::Eof && !self.is_ident("from") {
             if self.peek().kind == TokenKind::Star {
@@ -5496,6 +5672,7 @@ impl<'a> Parser<'a> {
                 if let TokenKind::Ident(ns) = self.peek().kind.clone() {
                     self.bump();
                     default_name = Some(ns);
+                    is_namespace_import = true;
                 }
             } else if self.peek().kind == TokenKind::LBrace {
                 self.bump();
@@ -5651,15 +5828,28 @@ impl<'a> Parser<'a> {
                 });
                 if !already_tsx_loaded {
                     if let Some(entry_fp) = self.file_path.clone() {
-                        if let Some(loaded) =
-                            self.js_session.load_import(Path::new(&entry_fp), &spec)?
-                        {
+                        let filter_set: Option<HashSet<String>> =
+                            if default_name.is_none() && !named.is_empty() {
+                                Some(named.iter().map(|(orig, _)| orig.clone()).collect())
+                            } else {
+                                None
+                            };
+                        if let Some(loaded) = self.js_session.load_import_filtered(
+                            Path::new(&entry_fp),
+                            &spec,
+                            filter_set.as_ref(),
+                        )? {
                             if let Some(d) = default_name {
-                                if let Some(tgt) = loaded.exports.get("default") {
+                                if is_namespace_import {
+                                    self.js_ns_vars.insert(d, loaded.exports.clone());
+                                } else if let Some(tgt) = loaded.exports.get("default") {
                                     match tgt {
                                         JsExportTarget::Function(id)
                                         | JsExportTarget::ClassCtor(id) => {
-                                            self.js_fn_vars.insert(d, *id);
+                                            self.js_fn_vars.insert(d.clone(), *id);
+                                            if let Some(props) = loaded.fn_props.get(id) {
+                                                self.js_ns_vars.insert(d, props.clone());
+                                            }
                                         }
                                         JsExportTarget::Const(v) => {
                                             self.js_const_vars.insert(d, v.clone());
@@ -5675,7 +5865,10 @@ impl<'a> Parser<'a> {
                                     match tgt {
                                         JsExportTarget::Function(id)
                                         | JsExportTarget::ClassCtor(id) => {
-                                            self.js_fn_vars.insert(alias, *id);
+                                            self.js_fn_vars.insert(alias.clone(), *id);
+                                            if let Some(props) = loaded.fn_props.get(id) {
+                                                self.js_ns_vars.insert(alias, props.clone());
+                                            }
                                         }
                                         JsExportTarget::Const(v) => {
                                             self.js_const_vars.insert(alias, v.clone());
@@ -6507,22 +6700,6 @@ impl<'a> Parser<'a> {
         }
 
         // Compiled JS/TS package function calls & namespace exports (`import { slugify } from "pkg"`, `import * as u from "pkg"`)
-        if let Some(&fn_id) = self.js_fn_vars.get(id) {
-            if self.peek().kind == TokenKind::LParen {
-                self.bump(); // (
-                let mut args = Vec::new();
-                while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
-                    args.push(self.parse_expr()?);
-                    if self.peek().kind == TokenKind::Comma {
-                        self.bump();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect_kind(&TokenKind::RParen)?;
-                return Ok(Some(ExprIr::JsModuleCall { fn_id, args }));
-            }
-        }
         if let Some(ns_exports) = self.js_ns_vars.get(id).cloned() {
             if self.peek().kind == TokenKind::Dot {
                 if let TokenKind::Ident(member) = self.peek_n(1).kind.clone() {
@@ -6551,6 +6728,11 @@ impl<'a> Parser<'a> {
                                     args,
                                 }));
                             }
+                            JsExportTarget::Function(fn_id) | JsExportTarget::ClassCtor(fn_id) => {
+                                return Ok(Some(ExprIr::Literal(StateValue::Text(format!(
+                                    "__ping_fn__:{fn_id}"
+                                )))));
+                            }
                             JsExportTarget::Const(val) => {
                                 return Ok(Some(ExprIr::Literal(val.clone())));
                             }
@@ -6560,8 +6742,41 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if let Some(&fn_id) = self.js_fn_vars.get(id) {
+            if self.peek().kind == TokenKind::LParen {
+                self.bump(); // (
+                let mut args = Vec::new();
+                while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+                    args.push(self.parse_expr()?);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Some(ExprIr::JsModuleCall { fn_id, args }));
+            } else if self.peek().kind != TokenKind::Dot {
+                return Ok(Some(ExprIr::Literal(StateValue::Text(format!(
+                    "__ping_fn__:{fn_id}"
+                )))));
+            }
+        }
         if let Some(val) = self.js_const_vars.get(id).cloned() {
             return Ok(Some(ExprIr::Literal(val)));
+        }
+        if !matches!(self.peek().kind, TokenKind::Dot | TokenKind::LParen) {
+            if self.npm_ctx.socket_io_vars.contains(id)
+                || self.npm_ctx.axios_vars.contains_key(id)
+                || self.npm_ctx.zustand_create_vars.contains(id)
+            {
+                return Ok(Some(ExprIr::Literal(StateValue::Text(
+                    "__pn_builtin:adapter".into(),
+                ))));
+            }
+            if self.npm_ctx.zod_vars.contains(id) || self.js_ns_vars.contains_key(id) {
+                return Ok(Some(ExprIr::Literal(StateValue::Object(BTreeMap::new()))));
+            }
         }
 
         Ok(None)
@@ -6874,6 +7089,7 @@ fn substitute_local_var(expr: &mut ExprIr, name: &str, replacement: &ExprIr) {
         | ExprIr::EventValue => {}
         ExprIr::UnaryNot(e)
         | ExprIr::UnaryNeg(e)
+        | ExprIr::UnaryTypeof(e)
         | ExprIr::StrLen(e)
         | ExprIr::JsonParse(e)
         | ExprIr::JsonStringify(e)
@@ -6956,7 +7172,13 @@ fn substitute_local_var(expr: &mut ExprIr, name: &str, replacement: &ExprIr) {
                 }
             }
         }
-        ExprIr::JsModuleCall { args, .. } => {
+        ExprIr::JsModuleCall { args, .. } | ExprIr::JsBuiltinCall { args, .. } => {
+            for a in args {
+                substitute_local_var(a, name, replacement);
+            }
+        }
+        ExprIr::DateMethod { target, args, .. } | ExprIr::JsMethodCall { target, args, .. } => {
+            substitute_local_var(target, name, replacement);
             for a in args {
                 substitute_local_var(a, name, replacement);
             }

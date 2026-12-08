@@ -187,10 +187,17 @@ fn probe_source_file(base: &Path) -> Option<PathBuf> {
     if base.is_file() {
         return Some(base.to_path_buf());
     }
+    let orig = base.to_string_lossy();
     for ext in ["tsx", "ts", "jsx", "js", "mjs", "cjs"] {
-        let with_ext = base.with_extension(ext);
-        if with_ext.is_file() {
-            return Some(with_ext);
+        let appended = PathBuf::from(format!("{orig}.{ext}"));
+        if appended.is_file() {
+            return Some(appended);
+        }
+        if base.extension().is_none() {
+            let with_ext = base.with_extension(ext);
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
         }
     }
     for idx in [
@@ -349,13 +356,66 @@ fn scan_source_hazards(path: &Path) -> Vec<String> {
     if content.contains("new Proxy(") {
         hazards.push("uses Proxy runtime reflection".into());
     }
-    if content.contains("process.binding(")
+    if (content.contains("process.binding(") && !content.contains("freeProcess.binding"))
         || content.contains(".node\"")
         || content.contains(".node'")
     {
         hazards.push("references Node.js native binary addon".into());
     }
     hazards
+}
+
+fn scan_pkg_dom_and_hazards(
+    entrypoint: &Path,
+    pkg_dir: &Path,
+    dependencies: &[String],
+) -> (Vec<String>, bool) {
+    let mut hazards = Vec::new();
+    let mut seen_hazards = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![entrypoint.to_path_buf()];
+    let mut dom_only = dependencies.iter().any(|d| d == "react-dom");
+
+    while let Some(file) = queue.pop() {
+        if visited.len() >= 16 {
+            break;
+        }
+        let canon = fs::canonicalize(&file).unwrap_or(file.clone());
+        if !visited.insert(canon.clone()) {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&canon) {
+            for h in scan_source_hazards(&canon) {
+                if seen_hazards.insert(h.clone()) {
+                    hazards.push(h);
+                }
+            }
+            if content.contains("document.createElement")
+                || content.contains("document.createTextNode")
+                || content.contains("window.addEventListener")
+                || content.contains("XMLHttpRequest")
+                || content.contains("from \"react-dom\"")
+                || content.contains("from 'react-dom'")
+                || content.contains("require(\"react-dom\")")
+                || content.contains("require('react-dom')")
+                || content.contains("createPortal(")
+            {
+                dom_only = true;
+            }
+            if let Some(dir) = canon.parent() {
+                for (spec, _) in extract_import_specifiers(&content) {
+                    if spec.starts_with('.') {
+                        if let Some(next) = probe_source_file(&dir.join(&spec)) {
+                            if next.starts_with(pkg_dir) {
+                                queue.push(next);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (hazards, dom_only)
 }
 
 fn collect_app_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -530,6 +590,7 @@ pub fn audit_project_dependencies(app_dir: &Path) -> DependencyAudit {
         let mut format = ModuleFormat::Unknown;
         let mut hazards = Vec::new();
 
+        let mut dom_only = false;
         if let Some(dir) = &pkg_dir {
             if let Ok(raw) = fs::read_to_string(dir.join("package.json")) {
                 if let Ok(StateValue::Object(manifest)) = parse_json(&raw) {
@@ -539,8 +600,14 @@ pub fn audit_project_dependencies(app_dir: &Path) -> DependencyAudit {
                     if let Some(StateValue::Bool(se)) = manifest.get("sideEffects") {
                         side_effects_free = !*se;
                     }
-                    if let Some(StateValue::Object(deps)) = manifest.get("dependencies") {
-                        dependencies = deps.keys().cloned().collect();
+                    for dep_key in ["dependencies", "peerDependencies"] {
+                        if let Some(StateValue::Object(deps)) = manifest.get(dep_key) {
+                            for k in deps.keys() {
+                                if !dependencies.contains(k) {
+                                    dependencies.push(k.clone());
+                                }
+                            }
+                        }
                     }
                     let sub = subpaths_used.get(&name).map(String::as_str).unwrap_or(".");
                     let (ep, fmt) = resolve_pkg_entrypoint(dir, sub, &manifest);
@@ -549,20 +616,13 @@ pub fn audit_project_dependencies(app_dir: &Path) -> DependencyAudit {
                 }
             }
             if let Some(ep) = &entrypoint {
-                hazards = scan_source_hazards(ep);
+                let (h, is_dom) = scan_pkg_dom_and_hazards(ep, dir, &dependencies);
+                hazards = h;
+                dom_only = is_dom;
             }
         }
 
         graph.insert(name.clone(), dependencies.clone());
-
-        let dom_only = entrypoint
-            .as_ref()
-            .and_then(|ep| fs::read_to_string(ep).ok())
-            .is_some_and(|src| {
-                src.contains("document.createElement")
-                    || src.contains("window.addEventListener")
-                    || src.contains("XMLHttpRequest")
-            });
 
         let (compat_class, adapter_engine, notes) = if let Some(spec) = lookup_native_adapter(&name)
         {

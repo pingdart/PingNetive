@@ -17,4 +17,35 @@ Developers use standard `npm install <package>` and original imports. Packages f
 | `razorpay` | External Checkout Adapter | Client checkout options/session flow | Server `new Razorpay({ key_secret })` blocked in client builds (`PING-E1306`) |
 | Pure JS/TS / CJS Libraries | Direct Package AOT (`js_aot.rs`) | Functions, closures, classes, loops/`switch`, `Map`/`Set`, pure-Rust `RegExp`, `Math`/`Object`/`Array`, transitive/circular modules | Differential parity tested vs `node` |
 | `prisma`, `mongoose`, `pg`, `firebase-admin` | Server-Only | Explicitly rejected in native client UI (`PING-E1306` / server-only diagnostic) | Stays on Next.js backend API routes |
-| DOM-only / `eval` Packages | `WebOnly` / Rejected | Classified by `resolver.rs`; unsupported browser DOM APIs report clear compile-time diagnostics | Zero hidden WebView fallback |
+| DOM-only / `eval` Packages | `WebOnly` / Rejected | Classified by `resolver.rs` (including transitive `react-dom`/DOM scan); unsupported browser DOM APIs report clear compile-time diagnostics | Zero hidden WebView fallback |
+
+## Phase 13.3 — Empirical 20-Package Pilot Matrix (Pinned Versions)
+
+Installed unmodified via `npm install --save-exact` and tested against live `node` ground truth on macOS `arm64` (`Next.js 16.5.1` + `React 19.3.1`). Compilation alone is **never** counted as runtime compatibility.
+
+| # | Package (`pinned`) | `deps check` Class | Phase 13.3 Empirical Status | Verified Behavior vs `node` & Notes |
+|---|---|---|---|---|
+| 1 | `lodash@4.18.1` | `native-adapter` | **Supported (Adapter)** | `_.camelCase("hello-world"):_.chunk(...,2).length` -> `"helloWorld:2"` matches `node`. Fixed `process.binding` false addon warning in `resolver.rs`. |
+| 2 | `date-fns@4.4.0` | `aot-compatible` | **Supported (Direct AOT)** | Unmodified `addDays` + `differenceInDays` (`49` compiled JS fns) -> `"5"` matches `node`. Uses pure-Rust `Date`, `UnaryPlus`, `instanceof Date`, `new date.constructor`, `.bind`, `?.`. |
+| 3 | `uuid@14.0.3` | `aot-compatible` | **Supported (Direct AOT)** | Unmodified `v4()` (`36`-char OS CSPRNG UUIDv4) + `validate(id)` (`REGEX.test`, `6` JS fns) -> `true` matches `node`. |
+| 4 | `axios@1.22.0` | `native-adapter` | **Supported (Adapter)** | `axios.create` + `typeof c` -> `"function"` matches `node`; HTTP calls lowered to `PingRuntime::NativeHttp`. |
+| 5 | `ky@2.2.0` | `aot-compatible` | **Partial (Compile + Typeof)** | Compiles (`131` JS fns), `typeof ky` -> `"function"`; browser `fetch`/`Request`/`Response` streaming semantics are not yet bridged. |
+| 6 | `socket.io-client@4.8.4` | `native-adapter` | **Supported (Adapter)** | `typeof io` -> `"function"`; runtime protocol lowered to pure-Rust `SocketIoClient` (RFC-6455 + Engine.IO v4). |
+| 7 | `react-hook-form@7.93.0` | `native-adapter` | **Supported (Adapter)** | `useForm`, `{...register("name")}`, `watch("name")` rendered `["ok", "ok"]`. |
+| 8 | `react-use@17.6.1` | `web-only` | **Web-Only** | Accurately flagged `web-only`; selective barrel filtering + loop guards eliminated infinite parser hang (`2` JS fns), browser hook closures remain DOM/React-bound. |
+| 9 | `zustand@5.1.0` | `native-adapter` | **Supported (Adapter)** | `create` + selector rendered `"2"` cleanly. |
+| 10 | `@reduxjs/toolkit@2.16.0` | `unsupported` | **Unsupported (Rejected `PING-E1301`)** | Accurately rejected at `redux-toolkit.modern.mjs:1886` (`new Proxy()` meta-programming) and flagged `unsupported` by `deps check`. |
+| 11 | `framer-motion@15.0.1` | `native-adapter` | **Supported (Adapter)** | `<motion.div initial={{opacity:0}} animate={{opacity:1}}>` rendered `["hi"]` via `ActiveMotion`. |
+| 12 | `@react-spring/web@10.1.2` | `web-only` | **Web-Only** | Accurately flagged `web-only` (`react-dom` DOM dep); renders child `"spring"` statically without web spring DOM animation. |
+| 13 | `zod@4.6.7` | `native-adapter` | **Supported (Adapter)** | `z.object({ a: z.string().min(2) }).safeParse({ a: "ok" }).success` -> `"true"` matches `node`. |
+| 14 | `yup@1.7.1` | `aot-compatible` | **Partial** | Compiles unmodified (`223` JS fns, module-level `const S = yup.object(...)`); `S.isValidSync(...)` returns empty/`null` vs `node` `true` due to mutable CJS schema builder gaps. |
+| 15 | `marked@18.4.0` | `aot-compatible` | **Partial** | Compiles unmodified (`47` JS fns); `marked.parse("# Hi")` returns empty/`null` vs `node` `"<h1>Hi</h1>\n"` (class fields / named class expressions / regex `.exec` groups). |
+| 16 | `readable-stream@4.8.0` | `aot-compatible` | **Partial** | Compiles (`470` JS fns); `typeof PassThrough` evaluates `"object"` vs `node` `"function"`, Node stream runtime semantics remain unbridged. |
+| 17 | `eventemitter3@5.0.4` | `aot-compatible` | **Supported (Direct AOT)** | Unmodified `new EventEmitter()`, `.on("inc", (n) => { x += n; })`, `.emit("inc", 3)` (`13` JS fns) -> `"3"` matches `node`. |
+| 18 | `@radix-ui/react-dialog@1.3.4` | `web-only` | **Web-Only** | Accurately flagged `web-only` (`react-dom` / DOM portal deps); compiles only as passthrough elements without modal portal/focus/ESC dialog semantics. |
+| 19 | `react-select@5.10.2` | `web-only` | **Web-Only** | Accurately flagged `web-only` (`react-dom` / DOM layout deps); compiles only as inert stub. |
+| 20 | `@tanstack/react-table@9.3.1` | `aot-compatible` | **Supported (Headless Core) / Hook Partial** | Unmodified `createColumnHelper().accessor("firstName", { header: "First" })`, `typeof createCoreRowModel`, `typeof useTable` (`1,284` JS fns) match `node` (`function:function:function:firstName:First`); stateful `useTable()` hook interactivity not claimed. |
+
+**Combined Multi-Package Build Audit (`9` packages in 1 screen: `lodash`, `date-fns`, `uuid`, `eventemitter3`, `@tanstack/react-table`, `zod`, `zustand`, `react-hook-form`, `framer-motion`)**:
+- Standalone macOS `arm64` `.app` executable: **`9,547,184` bytes (`9.10 MiB`)**, zero compiler errors (`pingnative build macos`).
+- `otool -L` + `strings` audit: links ONLY Apple system frameworks (`AppKit`, `CoreGraphics`, `CoreText`, `Foundation`, `Security`, `IOKit`, `Network`, `UserNotifications`, `AVFoundation`, `CoreLocation`, `LocalAuthentication`, `CoreBluetooth`, `Contacts`, `CoreFoundation`, `libSystem.B`, `libobjc.A`); **`0` WebKit / WKWebView / JavaScriptCore / V8 / Hermes / Node-API symbols or `.js` bundles**.

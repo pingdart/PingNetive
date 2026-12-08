@@ -910,11 +910,96 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
         }
         ExprIr::RandomUuid => StateValue::Text(pingnative_runtime::web_apis::random_uuid_v4()),
         ExprIr::EventValue => state.event_value(),
+        ExprIr::UnaryTypeof(inner) => {
+            let v = eval_expr_env(inner, state, env);
+            if matches!(&v, StateValue::Text(t) if t.starts_with("__ping_fn__:") || t.starts_with("__pn_builtin:"))
+            {
+                StateValue::Text("function".into())
+            } else {
+                StateValue::Text(pingnative_runtime::web_apis::js_typeof(&v).into())
+            }
+        }
+        ExprIr::JsBuiltinCall { name, args } => {
+            let eval_args: Vec<StateValue> =
+                args.iter().map(|a| eval_expr_env(a, state, env)).collect();
+            match name.as_str() {
+                "String" => StateValue::Text(
+                    eval_args
+                        .first()
+                        .map(StateValue::display)
+                        .unwrap_or_default(),
+                ),
+                "Number" => eval_args
+                    .first()
+                    .map(|v| {
+                        if let Some(ms) = pingnative_runtime::web_apis::is_js_date_object(v) {
+                            StateValue::Int(ms)
+                        } else if matches!(v, StateValue::Int(_) | StateValue::Float(_)) {
+                            v.clone()
+                        } else {
+                            v.display()
+                                .trim()
+                                .parse::<f64>()
+                                .map(|f| {
+                                    if f.fract() == 0.0 {
+                                        StateValue::Int(f as i64)
+                                    } else {
+                                        StateValue::Float(f)
+                                    }
+                                })
+                                .unwrap_or(StateValue::Int(0))
+                        }
+                    })
+                    .unwrap_or(StateValue::Int(0)),
+                "Boolean" => StateValue::Bool(eval_args.first().is_some_and(StateValue::as_bool)),
+                "Array.isArray" => {
+                    StateValue::Bool(matches!(eval_args.first(), Some(StateValue::Array(_))))
+                }
+                "Date.new" => pingnative_runtime::web_apis::js_date_new(&eval_args),
+                "Date.now" => StateValue::Int(pingnative_runtime::web_apis::js_date_now_ms()),
+                "Date.parse" => pingnative_runtime::web_apis::js_date_parse_ms(
+                    &eval_args
+                        .first()
+                        .map(StateValue::display)
+                        .unwrap_or_default(),
+                )
+                .map(StateValue::Int)
+                .unwrap_or(StateValue::Null),
+                "Date.UTC" => {
+                    StateValue::Int(pingnative_runtime::web_apis::js_date_utc_ms(&eval_args))
+                }
+                _ => StateValue::Null,
+            }
+        }
+        ExprIr::DateMethod {
+            target,
+            method,
+            args,
+        } => {
+            let t = eval_expr_env(target, state, env);
+            let eval_args: Vec<StateValue> =
+                args.iter().map(|a| eval_expr_env(a, state, env)).collect();
+            pingnative_runtime::web_apis::js_date_call(&t, method, &eval_args).0
+        }
         ExprIr::JsModuleCall { fn_id, args } => {
             let eval_args: Vec<StateValue> =
                 args.iter().map(|a| eval_expr_env(a, state, env)).collect();
             if let Some(bundle) = &env.js_bundle {
                 crate::js_aot::eval_compiled_js_fn(bundle, *fn_id, &eval_args)
+            } else {
+                StateValue::Null
+            }
+        }
+        ExprIr::JsMethodCall {
+            target,
+            method,
+            args,
+        } => {
+            let recv = eval_expr_env(target, state, env);
+            let eval_args: Vec<StateValue> =
+                args.iter().map(|a| eval_expr_env(a, state, env)).collect();
+            if let Some(bundle) = &env.js_bundle {
+                crate::js_aot::eval_compiled_js_method(bundle, &recv, method, &eval_args)
             } else {
                 StateValue::Null
             }

@@ -34,7 +34,7 @@ Diagnostics classify every route, hook, package import, browser API, and CSS fea
 
 ## Unsupported / Web-Only Patterns in Native AOT
 
-- **Imperative loops (`for`, `while`, `do`), `switch`, and `class` in third-party `node_modules` libraries**: Supported inside `crates/pingnative-compiler/src/js_aot.rs` for direct pure JS/TS/CJS package AOT compilation; in TSX render bodies, prefer `.map()` / `.filter()` / `.reduce()` and conditional expressions.
+- **Imperative loops (`for`, `while`, `do`), `switch`, and `class` in third-party `node_modules` libraries**: Supported inside `crates/pingnative-compiler/src/js_aot.rs` for direct pure JS/TS/CJS package AOT compilation (including Phase 13.3 `Date`, shared mutable closures, `.bind()`, `arguments`, `?.`, `UnaryPlus`, `instanceof`/`in`, and `Ctor.prototype.*`); in TSX render bodies, prefer `.map()` / `.filter()` / `.reduce()` and conditional expressions.
 - Dynamic `eval()`, `new Function()`, arbitrary runtime `require(variable)`, and server-only secret SDKs (`firebase-admin`, `new Razorpay({ key_secret })` -> `PING-E1306`) remain explicitly rejected in client AOT builds.
 - Third-party NPM packages that directly mutate DOM (`document.createElement`, `getBoundingClientRect`, Canvas/WebGL libraries, CSS-in-JS runtime injectors) without native adapters are classified `WebOnly` / rejected with clear diagnostics.
 

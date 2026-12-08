@@ -1,7 +1,7 @@
 //! Universal `native` device API runtime, honest capability reporting,
 //! async request/callback queue, and Win32/macOS bindings.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use crate::os::{CompileTarget, OsInfo};

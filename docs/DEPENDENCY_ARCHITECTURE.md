@@ -6,7 +6,7 @@ Developers install and import standard NPM packages directly in a standard Next.
 
 1. **Direct Package AOT Compilation (`PingAOT` — `crates/pingnative-compiler/src/js_aot.rs`)**
    - `JsCompilerSession` resolves installed ESM, CJS (`require()` destructuring), and TypeScript files from `node_modules` via `resolve_module_specifier` (`crates/pingnative-compiler/src/resolver.rs`), handling transitive imports and circular dependencies.
-   - `JsParser` lowers functions, closures, classes, loops/`switch`, `Map`/`Set`, pure-Rust `RegExp`, `Math`/`Object`/`Array`, and `ExprIr::JsModuleCall` into standalone Rust functions (`emit_rust_js_bundle` -> `__ping_js_fn_{id}`), with `ComponentIr::js_bundle` wired through `ir.rs`, `interpreter.rs`, `codegen.rs`, and `parser.rs`.
+   - `JsParser` lowers functions, shared mutable closures, classes, `Ctor.prototype.*`, `Date`, `?.` optional chaining, `instanceof`/`in`, `arguments`/`.bind()`, loops/`switch`, `Map`/`Set`, pure-Rust `RegExp`, `Math`/`Object`/`Array`, and `ExprIr::JsModuleCall` / `ExprIr::JsMethodCall` into standalone Rust functions (`emit_rust_js_bundle` -> `__ping_js_fn_{id}`), with `ComponentIr::js_bundle` wired through `ir.rs`, `interpreter.rs`, `codegen.rs`, and `parser.rs`.
    - Icon extraction (`extract_icon_svg_from_file`) compiles real SVG definitions directly from installed `node_modules` packages (`GenIcon` / `createLucideIcon`).
 
 2. **Internal Native Protocol & UI Adapters (`PingBridge` — `crates/pingnative-compiler/src/adapters.rs`, `crates/pingnative-runtime/src/lib.rs`, `web_apis.rs`, `native.rs`, `socketio.rs`)**

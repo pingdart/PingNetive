@@ -147,8 +147,23 @@ pub enum ExprIr {
     RandomUuid,
     RouterProp(RouterPropKind),
     EventValue,
+    UnaryTypeof(Box<ExprIr>),
+    JsBuiltinCall {
+        name: String,
+        args: Vec<ExprIr>,
+    },
+    DateMethod {
+        target: Box<ExprIr>,
+        method: String,
+        args: Vec<ExprIr>,
+    },
     JsModuleCall {
         fn_id: usize,
+        args: Vec<ExprIr>,
+    },
+    JsMethodCall {
+        target: Box<ExprIr>,
+        method: String,
         args: Vec<ExprIr>,
     },
 }
@@ -616,7 +631,14 @@ pub fn offset_expr_slots(expr: &mut ExprIr, offset: usize) {
                 }
             }
         }
-        ExprIr::JsModuleCall { args, .. } => {
+        ExprIr::UnaryTypeof(inner) => offset_expr_slots(inner, offset),
+        ExprIr::JsBuiltinCall { args, .. } | ExprIr::JsModuleCall { args, .. } => {
+            for a in args {
+                offset_expr_slots(a, offset);
+            }
+        }
+        ExprIr::DateMethod { target, args, .. } | ExprIr::JsMethodCall { target, args, .. } => {
+            offset_expr_slots(target, offset);
             for a in args {
                 offset_expr_slots(a, offset);
             }

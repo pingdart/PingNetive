@@ -2,6 +2,16 @@
 
 All notable changes to **PingNative** are documented in this file.
 
+## [`0.1.0-alpha.5` — Phase 13.3 Update] — Universal 20-Package NPM Pilot & Core AOT Hardening (macOS `arm64`)
+
+### Core Compiler, Resolver & Runtime Improvements (`crates/pingnative-compiler`, `crates/pingnative-runtime`)
+- **Pure-Rust `Date` & OS CSPRNG (`web_apis.rs`)**: Added `js_date_new`, `js_date_now_ms`, `js_date_parse_ms`, `js_date_utc_ms`, `js_date_call` (`get*`/`set*`/`toISOString`/`getTimezoneOffset`), `is_js_date_object`, and `js_crypto_get_random_values` backed by `fill_os_csprng_bytes` (`date_and_csprng_helpers_match_ecmascript_utc_calendar`). Fixed missing macOS `BTreeMap` import in `native.rs`.
+- **Resolver Honesty & Infinite-Loop Fixes (`resolver.rs`, `js_aot.rs`)**: Fixed `probe_source_file` truncating dotted `.esm`/`.legacy-esm` stems, suppressed false `process.binding` addon error on `lodash`'s `freeProcess.binding` guard, added recursive intra-package DOM/`react-dom` scan (`scan_pkg_dom_and_hazards`) accurately flagging `@radix-ui/react-dialog`/`@react-spring/web`/`react-select`/`react-use` as `web-only`, and added monotonic progress guards + selective barrel loading (`compile_module_file_filtered`).
+- **General JS/TS & TSX AOT Upgrades (`js_aot.rs`, `parser.rs`, `ir.rs`, `interpreter.rs`, `codegen.rs`)**: Added module `captures` seeding inside functions (`uuid` `REGEX`), shared mutable closure scopes, `arguments`, `Function.prototype.bind`/`.call`/`.apply`, `UnaryPlus`, `instanceof`/`in`, `?.` optional chaining, comma sequences & multi-var declarations, deep member assignments (`Chain`), ES5 `new Ctor()` + `Ctor.prototype.*`, TSX `typeof`/`new Date`/`Date.*`/`JsMethodCall`/module-level const fallback, and fixed Rust codegen `E0499`/`E0308`/`E0268` (`verifies_closures_bind_date_regex_and_ctor_prototype_js_aot`).
+- **20-Package Pilot & Combined Zero-JS Audit (`docs/NPM_COMPATIBILITY.md`)**: Tested 20 pinned unmodified packages against `node` ground truth (`11` supported across 7 adapters + 4 direct AOT [`date-fns`, `uuid`, `eventemitter3`, `@tanstack/react-table` column helpers], `4` partial [`yup`, `marked`, `ky`, `readable-stream`], `4` `web-only`, `1` rejected [`@reduxjs/toolkit` `PING-E1301` Proxy]), built a 9-package combined macOS `arm64` `.app` (`9,547,184 B`, zero WebView/JS engines via `otool -L` & `strings`), and verified `102/102` active workspace Rust tests (`clippy` 0 warnings), `11/11` TypeScript packages, `8/8` core, `2/2` compiler, and `examples/my-app` `next build`. Windows/Linux/Android Phase 13.3 CI runs remain pending.
+
+---
+
 ## [`0.1.0-alpha.5` — Phase 13.2 Update] — Standard NPM Dependency Compatibility Engine & Linux/Windows Parallel Verification
 
 ### Direct JS/TS Package AOT, Native Adapters & Security (`crates/pingnative-compiler`, `crates/pingnative-runtime`, `crates/pingnative-renderer`)

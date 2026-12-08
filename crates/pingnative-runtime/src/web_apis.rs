@@ -384,6 +384,321 @@ pub fn random_uuid_v4() -> String {
     )
 }
 
+/// Fills `len` bytes using the OS CSPRNG (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix).
+pub fn js_crypto_get_random_values(target: &StateValue) -> StateValue {
+    let n = match target {
+        StateValue::Array(a) => a.len(),
+        StateValue::Int(k) => (*k).max(0) as usize,
+        _ => 16,
+    }
+    .min(65_536);
+    let mut buf = vec![0u8; n];
+    if fill_os_csprng_bytes(&mut buf).is_err() {
+        panic!("OS cryptographically secure PRNG unavailable for crypto.getRandomValues()");
+    }
+    StateValue::Array(buf.into_iter().map(|b| StateValue::Int(b as i64)).collect())
+}
+
+/// Returns current UNIX epoch milliseconds.
+pub fn js_date_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+fn ms_to_utc_parts(ms: i64) -> (i64, u32, u32, u32, u32, u32, u32, u32) {
+    let days = ms.div_euclid(86_400_000);
+    let rem = ms.rem_euclid(86_400_000);
+    let (y, m, d) = civil_from_days(days);
+    let weekday = ((days + 4).rem_euclid(7)) as u32; // 1970-01-01 was Thursday (4)
+    let hour = (rem / 3_600_000) as u32;
+    let rem_h = rem % 3_600_000;
+    let min = (rem_h / 60_000) as u32;
+    let rem_m = rem_h % 60_000;
+    let sec = (rem_m / 1_000) as u32;
+    let millis = (rem_m % 1_000) as u32;
+    (y, m, d, weekday, hour, min, sec, millis)
+}
+
+/// Parses ISO-8601 date strings (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS(.sss)?Z|+/-HH:MM`) into epoch ms.
+pub fn js_date_parse_ms(input: &str) -> Option<i64> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (date_part, time_part) = match s.find(['T', 't', ' ']) {
+        Some(idx) => (&s[..idx], Some(&s[idx + 1..])),
+        None => (s, None),
+    };
+    let mut dp = date_part.split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: i64 = dp.next().unwrap_or("1").parse().ok()?;
+    let day: i64 = dp.next().unwrap_or("1").parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let base_days = days_from_civil(year, month, day);
+    let mut ms = base_days * 86_400_000;
+    if let Some(tp_raw) = time_part {
+        let mut tz_offset_ms = 0i64;
+        let tp = if let Some(stripped) = tp_raw
+            .strip_suffix('Z')
+            .or_else(|| tp_raw.strip_suffix('z'))
+        {
+            stripped
+        } else if let Some(pos) = tp_raw.rfind(['+', '-']) {
+            let sign = if &tp_raw[pos..pos + 1] == "-" { -1 } else { 1 };
+            let off_str = &tp_raw[pos + 1..];
+            let (oh, om) = match off_str.split_once(':') {
+                Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+                None if off_str.len() == 4 => (
+                    off_str[..2].parse::<i64>().ok()?,
+                    off_str[2..].parse::<i64>().ok()?,
+                ),
+                None => (off_str.parse::<i64>().ok()?, 0),
+            };
+            tz_offset_ms = sign * (oh * 3_600_000 + om * 60_000);
+            &tp_raw[..pos]
+        } else {
+            tp_raw
+        };
+        let mut tparts = tp.split(':');
+        let h: i64 = tparts.next().unwrap_or("0").parse().ok()?;
+        let m: i64 = tparts.next().unwrap_or("0").parse().ok()?;
+        let sec_raw = tparts.next().unwrap_or("0");
+        let (sec, millis) = match sec_raw.split_once('.') {
+            Some((s_str, f_str)) => {
+                let s_val: i64 = s_str.parse().ok()?;
+                let padded = format!("{f_str:0<3}");
+                let ms_val: i64 = padded[..3].parse().unwrap_or(0);
+                (s_val, ms_val)
+            }
+            None => (sec_raw.parse::<i64>().ok()?, 0),
+        };
+        ms += h * 3_600_000 + m * 60_000 + sec * 1_000 + millis - tz_offset_ms;
+    }
+    Some(ms)
+}
+
+/// Computes `Date.UTC(year, monthIndex, day?, hour?, min?, sec?, ms?)`.
+pub fn js_date_utc_ms(args: &[StateValue]) -> i64 {
+    let mut y = args.first().map(StateValue::as_i64).unwrap_or(1970);
+    if (0..100).contains(&y) {
+        y += 1900;
+    }
+    let m0 = args.get(1).map(StateValue::as_i64).unwrap_or(0);
+    let y_adj = y + m0.div_euclid(12);
+    let m1 = m0.rem_euclid(12) + 1;
+    let d = args.get(2).map(StateValue::as_i64).unwrap_or(1);
+    let hh = args.get(3).map(StateValue::as_i64).unwrap_or(0);
+    let mm = args.get(4).map(StateValue::as_i64).unwrap_or(0);
+    let ss = args.get(5).map(StateValue::as_i64).unwrap_or(0);
+    let ms = args.get(6).map(StateValue::as_i64).unwrap_or(0);
+    days_from_civil(y_adj, m1, 1) * 86_400_000
+        + (d - 1) * 86_400_000
+        + hh * 3_600_000
+        + mm * 60_000
+        + ss * 1_000
+        + ms
+}
+
+pub fn make_js_date_object(ms: i64) -> StateValue {
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("Date".into()));
+    m.insert("__ms".into(), StateValue::Int(ms));
+    StateValue::Object(m)
+}
+
+pub fn is_js_date_object(val: &StateValue) -> Option<i64> {
+    if let StateValue::Object(m) = val {
+        if m.get("__type").is_some_and(|v| v.display() == "Date") {
+            return m.get("__ms").map(StateValue::as_i64);
+        }
+    }
+    None
+}
+
+/// Constructs a `Date` object matching `new Date(...)` semantics (using UTC calendar consistently).
+pub fn js_date_new(args: &[StateValue]) -> StateValue {
+    let ms = match args.len() {
+        0 => js_date_now_ms(),
+        1 => match &args[0] {
+            StateValue::Int(n) => *n,
+            StateValue::Float(f) => *f as i64,
+            other => {
+                if let Some(existing) = is_js_date_object(other) {
+                    existing
+                } else {
+                    js_date_parse_ms(&other.display()).unwrap_or(0)
+                }
+            }
+        },
+        _ => js_date_utc_ms(args),
+    };
+    make_js_date_object(ms)
+}
+
+pub fn js_date_iso(ms: i64) -> String {
+    let (y, m, d, _, hh, mm, ss, millis) = ms_to_utc_parts(ms);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
+}
+
+/// Invokes a standard `Date.prototype.*` method, returning `(return_value, optional_mutated_date)`.
+pub fn js_date_call(
+    date_val: &StateValue,
+    method: &str,
+    args: &[StateValue],
+) -> (StateValue, Option<StateValue>) {
+    let Some(ms) = is_js_date_object(date_val) else {
+        return (StateValue::Null, None);
+    };
+    let (y, m, d, wd, hh, mm, ss, millis) = ms_to_utc_parts(ms);
+    match method {
+        "getTime" | "valueOf" => (StateValue::Int(ms), None),
+        "getFullYear" | "getUTCFullYear" => (StateValue::Int(y), None),
+        "getMonth" | "getUTCMonth" => (StateValue::Int(m as i64 - 1), None),
+        "getDate" | "getUTCDate" => (StateValue::Int(d as i64), None),
+        "getDay" | "getUTCDay" => (StateValue::Int(wd as i64), None),
+        "getHours" | "getUTCHours" => (StateValue::Int(hh as i64), None),
+        "getMinutes" | "getUTCMinutes" => (StateValue::Int(mm as i64), None),
+        "getSeconds" | "getUTCSeconds" => (StateValue::Int(ss as i64), None),
+        "getMilliseconds" | "getUTCMilliseconds" => (StateValue::Int(millis as i64), None),
+        "getTimezoneOffset" => (StateValue::Int(0), None),
+        "toISOString" | "toJSON" => (StateValue::Text(js_date_iso(ms)), None),
+        "setTime" => {
+            let next_ms = args.first().map(StateValue::as_i64).unwrap_or(ms);
+            (StateValue::Int(next_ms), Some(make_js_date_object(next_ms)))
+        }
+        "setDate" | "setUTCDate" => {
+            let new_d = args.first().map(StateValue::as_i64).unwrap_or(d as i64);
+            let next_ms = js_date_utc_ms(&[
+                StateValue::Int(y),
+                StateValue::Int(m as i64 - 1),
+                StateValue::Int(new_d),
+                StateValue::Int(hh as i64),
+                StateValue::Int(mm as i64),
+                StateValue::Int(ss as i64),
+                StateValue::Int(millis as i64),
+            ]);
+            (StateValue::Int(next_ms), Some(make_js_date_object(next_ms)))
+        }
+        "setMonth" | "setUTCMonth" => {
+            let new_m = args.first().map(StateValue::as_i64).unwrap_or(m as i64 - 1);
+            let new_d = args.get(1).map(StateValue::as_i64).unwrap_or(d as i64);
+            let next_ms = js_date_utc_ms(&[
+                StateValue::Int(y),
+                StateValue::Int(new_m),
+                StateValue::Int(new_d),
+                StateValue::Int(hh as i64),
+                StateValue::Int(mm as i64),
+                StateValue::Int(ss as i64),
+                StateValue::Int(millis as i64),
+            ]);
+            (StateValue::Int(next_ms), Some(make_js_date_object(next_ms)))
+        }
+        "setFullYear" | "setUTCFullYear" => {
+            let new_y = args.first().map(StateValue::as_i64).unwrap_or(y);
+            let new_m = args.get(1).map(StateValue::as_i64).unwrap_or(m as i64 - 1);
+            let new_d = args.get(2).map(StateValue::as_i64).unwrap_or(d as i64);
+            let next_ms = js_date_utc_ms(&[
+                StateValue::Int(new_y),
+                StateValue::Int(new_m),
+                StateValue::Int(new_d),
+                StateValue::Int(hh as i64),
+                StateValue::Int(mm as i64),
+                StateValue::Int(ss as i64),
+                StateValue::Int(millis as i64),
+            ]);
+            (StateValue::Int(next_ms), Some(make_js_date_object(next_ms)))
+        }
+        "setHours" | "setUTCHours" => {
+            let nh = args.first().map(StateValue::as_i64).unwrap_or(hh as i64);
+            let nm = args.get(1).map(StateValue::as_i64).unwrap_or(mm as i64);
+            let ns = args.get(2).map(StateValue::as_i64).unwrap_or(ss as i64);
+            let nms = args.get(3).map(StateValue::as_i64).unwrap_or(millis as i64);
+            let next_ms = js_date_utc_ms(&[
+                StateValue::Int(y),
+                StateValue::Int(m as i64 - 1),
+                StateValue::Int(d as i64),
+                StateValue::Int(nh),
+                StateValue::Int(nm),
+                StateValue::Int(ns),
+                StateValue::Int(nms),
+            ]);
+            (StateValue::Int(next_ms), Some(make_js_date_object(next_ms)))
+        }
+        "setMinutes" | "setUTCMinutes" => {
+            let nm = args.first().map(StateValue::as_i64).unwrap_or(mm as i64);
+            let ns = args.get(1).map(StateValue::as_i64).unwrap_or(ss as i64);
+            let nms = args.get(2).map(StateValue::as_i64).unwrap_or(millis as i64);
+            let next_ms = js_date_utc_ms(&[
+                StateValue::Int(y),
+                StateValue::Int(m as i64 - 1),
+                StateValue::Int(d as i64),
+                StateValue::Int(hh as i64),
+                StateValue::Int(nm),
+                StateValue::Int(ns),
+                StateValue::Int(nms),
+            ]);
+            (StateValue::Int(next_ms), Some(make_js_date_object(next_ms)))
+        }
+        "setSeconds" | "setUTCSeconds" => {
+            let ns = args.first().map(StateValue::as_i64).unwrap_or(ss as i64);
+            let nms = args.get(1).map(StateValue::as_i64).unwrap_or(millis as i64);
+            let next_ms = js_date_utc_ms(&[
+                StateValue::Int(y),
+                StateValue::Int(m as i64 - 1),
+                StateValue::Int(d as i64),
+                StateValue::Int(hh as i64),
+                StateValue::Int(mm as i64),
+                StateValue::Int(ns),
+                StateValue::Int(nms),
+            ]);
+            (StateValue::Int(next_ms), Some(make_js_date_object(next_ms)))
+        }
+        "setMilliseconds" | "setUTCMilliseconds" => {
+            let nms = args
+                .first()
+                .map(StateValue::as_i64)
+                .unwrap_or(millis as i64);
+            let next_ms = js_date_utc_ms(&[
+                StateValue::Int(y),
+                StateValue::Int(m as i64 - 1),
+                StateValue::Int(d as i64),
+                StateValue::Int(hh as i64),
+                StateValue::Int(mm as i64),
+                StateValue::Int(ss as i64),
+                StateValue::Int(nms),
+            ]);
+            (StateValue::Int(next_ms), Some(make_js_date_object(next_ms)))
+        }
+        _ => (StateValue::Null, None),
+    }
+}
+
 type EventListener = Box<dyn Fn(&StateValue) + Send + Sync>;
 
 /// Synchronous `events.EventEmitter`-style event bus.
@@ -1813,5 +2128,19 @@ mod tests {
             ])
         );
         assert_eq!(lodash_capitalize("pING"), "Ping");
+    }
+
+    #[test]
+    fn date_and_csprng_helpers_match_ecmascript_utc_calendar() {
+        let d = js_date_new(&[StateValue::Text("2026-01-01T00:00:00Z".into())]);
+        let (yr, _) = js_date_call(&d, "getUTCFullYear", &[]);
+        assert_eq!(yr, StateValue::Int(2026));
+        let (_, mutated) = js_date_call(&d, "setUTCDate", &[StateValue::Int(32)]);
+        let d2 = mutated.expect("setUTCDate returns updated Date");
+        let (iso, _) = js_date_call(&d2, "toISOString", &[]);
+        assert_eq!(iso, StateValue::Text("2026-02-01T00:00:00.000Z".into()));
+
+        let rnd = js_crypto_get_random_values(&StateValue::Int(16));
+        assert_eq!(rnd.items().len(), 16);
     }
 }
