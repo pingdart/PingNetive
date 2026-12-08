@@ -11,14 +11,15 @@ use pingnative_runtime::{
 };
 
 use crate::adapters::{
-    normalize_package_name, react_icon_svg_markup, NpmAdapterContext, ZustandActionUpdate,
-    ZustandStoreDef,
+    normalize_package_name, react_icon_svg_markup, AxiosInstanceConfig, NpmAdapterContext,
+    RhfFormDef, RhfRule, ZustandActionUpdate, ZustandStoreDef,
 };
 use crate::ir::{
     offset_expr_slots, ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, EffectIr, EventHandlerIr,
     ExprIr, HandlerActionIr, JsxNodeIr, JsxRepeatIr, JsxVirtualIr, LodashOpKind, ObjectEntryIr,
     RefHookIr, RouterPropKind, StateHookIr, StringMethodKind, TextSegmentIr,
 };
+use crate::js_aot::{JsCompilerSession, JsExportTarget};
 use crate::lexer::{tokenize, CompileError, Token, TokenKind};
 
 pub fn compile_tsx(src: &str) -> Result<ComponentIr, CompileError> {
@@ -132,6 +133,12 @@ fn compile_tsx_impl(
         imported_components: imports.components,
         imported_hooks: imports.hooks,
         npm_ctx: NpmAdapterContext::default(),
+        js_session: JsCompilerSession::new(entry_file),
+        js_fn_vars: HashMap::new(),
+        js_const_vars: HashMap::new(),
+        js_ns_vars: HashMap::new(),
+        icon_import_sources: HashMap::new(),
+        rhf_pending_submits: HashMap::new(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),
@@ -180,6 +187,12 @@ struct Parser<'a> {
     imported_components: HashMap<String, LoadedComponent>,
     imported_hooks: HashMap<String, LoadedHook>,
     npm_ctx: NpmAdapterContext,
+    js_session: JsCompilerSession,
+    js_fn_vars: HashMap<String, usize>,
+    js_const_vars: HashMap<String, StateValue>,
+    js_ns_vars: HashMap<String, BTreeMap<String, JsExportTarget>>,
+    icon_import_sources: HashMap<String, String>,
+    rhf_pending_submits: HashMap<u32, Vec<HandlerActionIr>>,
     active_form_submit: Option<u32>,
     event_param: Option<String>,
     states: Vec<StateHookIr>,
@@ -396,6 +409,8 @@ impl<'a> Parser<'a> {
                 if self.peek().kind == TokenKind::Semicolon {
                     self.bump();
                 }
+            } else if self.try_skip_npm_side_effect_stmt() {
+                // Handled axios.interceptors.*.use(...) / useStore.subscribe(...) / console.*
             } else {
                 let desc = match &self.peek().kind {
                     TokenKind::Ident(id) => format!("`{id}`"),
@@ -408,6 +423,12 @@ impl<'a> Parser<'a> {
             }
         }
 
+        if self.npm_ctx.razorpay_vars.contains("__SECRET_LEAK__") {
+            return Err(self.err_code(
+                "PING-E1306",
+                "Security violation: Razorpay `key_secret` must never be placed in client TSX; sign orders on the Next.js backend `/api/razorpay` route.",
+            ));
+        }
         let root = root.ok_or_else(|| self.err("Component has no JSX `return` statement"))?;
         Ok(ComponentIr {
             name,
@@ -415,6 +436,7 @@ impl<'a> Parser<'a> {
             refs: self.refs.clone(),
             effects: self.effects.clone(),
             events: self.events.clone(),
+            js_bundle: self.js_session.bundle.clone(),
             root,
         })
     }
@@ -789,6 +811,12 @@ impl<'a> Parser<'a> {
             imported_components: self.imported_components.clone(),
             imported_hooks: self.imported_hooks.clone(),
             npm_ctx: self.npm_ctx.clone(),
+            js_session: self.js_session.clone(),
+            js_fn_vars: self.js_fn_vars.clone(),
+            js_const_vars: self.js_const_vars.clone(),
+            js_ns_vars: self.js_ns_vars.clone(),
+            icon_import_sources: self.icon_import_sources.clone(),
+            rhf_pending_submits: self.rhf_pending_submits.clone(),
             active_form_submit: self.active_form_submit,
             event_param: self.event_param.clone(),
             states: self.states.clone(),
@@ -1018,6 +1046,12 @@ impl<'a> Parser<'a> {
             imported_components: self.imported_components.clone(),
             imported_hooks: self.imported_hooks.clone(),
             npm_ctx: self.npm_ctx.clone(),
+            js_session: self.js_session.clone(),
+            js_fn_vars: self.js_fn_vars.clone(),
+            js_const_vars: self.js_const_vars.clone(),
+            js_ns_vars: self.js_ns_vars.clone(),
+            icon_import_sources: self.icon_import_sources.clone(),
+            rhf_pending_submits: self.rhf_pending_submits.clone(),
             active_form_submit: self.active_form_submit,
             event_param: None,
             states: std::mem::take(&mut self.states),
@@ -1073,6 +1107,7 @@ impl<'a> Parser<'a> {
         self.refs = sub.refs;
         self.effects = sub.effects;
         self.events = sub.events;
+        self.js_session = sub.js_session;
         self.next_node_id = sub.next_node_id;
         self.next_event_id = sub.next_event_id;
 
@@ -1293,11 +1328,44 @@ impl<'a> Parser<'a> {
         let mut virt_section_var: Option<String> = None;
         let mut virt_section_header: Option<JsxNodeIr> = None;
 
+        let mut motion_init_op: Option<f64> = None;
+        let mut motion_anim_op: Option<f64> = None;
+        let mut motion_init_y: Option<f64> = None;
+        let mut motion_anim_y: Option<f64> = None;
+        let mut motion_dur_ms: u32 = 300;
+        let mut rhf_bound_rule: Option<(String, Option<usize>, Option<usize>, RhfRule)> = None;
+
         while self.peek().kind != TokenKind::RAngle
             && !(self.peek().kind == TokenKind::Slash && self.peek_n(1).kind == TokenKind::RAngle)
         {
             if self.peek().kind == TokenKind::Eof {
                 return Err(self.err("Unexpected EOF inside JSX opening tag"));
+            }
+            // Support `{...register("field", { required: true, minLength: 3 })}` spread attributes
+            if self.peek().kind == TokenKind::LBrace && self.peek_n(1).kind == TokenKind::DotDotDot
+            {
+                self.bump(); // {
+                self.bump(); // ...
+                if let TokenKind::Ident(reg_fn) = self.peek().kind.clone() {
+                    if let Some((field, val_slot, err_slot, rule)) =
+                        self.try_parse_rhf_register_call(&reg_fn)
+                    {
+                        input_value = Some(ExprIr::StateRef(val_slot));
+                        let ev_id = self.next_event_id;
+                        self.next_event_id += 1;
+                        self.events.push(EventHandlerIr {
+                            id: ev_id,
+                            actions: vec![HandlerActionIr::SetState {
+                                slot: val_slot,
+                                value: ExprIr::EventValue,
+                            }],
+                        });
+                        on_change = Some(ev_id);
+                        rhf_bound_rule = Some((field, Some(val_slot), Some(err_slot), rule));
+                    }
+                }
+                let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                continue;
             }
             let attr_name = self.parse_jsx_attr_name()?;
             if self.peek().kind == TokenKind::Equal {
@@ -1726,6 +1794,37 @@ impl<'a> Parser<'a> {
                             }
                             self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
                             continue;
+                        } else if raw_tag.starts_with("motion.")
+                            && matches!(attr_name.as_str(), "initial" | "animate" | "transition")
+                        {
+                            if let Ok(ExprIr::ObjectLit(entries)) = self.parse_expr() {
+                                for ent in entries {
+                                    if let ObjectEntryIr::Prop(k, ExprIr::Literal(v)) = ent {
+                                        match (attr_name.as_str(), k.as_str()) {
+                                            ("initial", "opacity") => {
+                                                motion_init_op = Some(v.as_f64());
+                                            }
+                                            ("animate", "opacity") => {
+                                                motion_anim_op = Some(v.as_f64());
+                                            }
+                                            ("initial", "y") => {
+                                                motion_init_y = Some(v.as_f64());
+                                            }
+                                            ("animate", "y") => {
+                                                motion_anim_y = Some(v.as_f64());
+                                            }
+                                            ("transition", "duration") => {
+                                                let secs = v.as_f64();
+                                                motion_dur_ms =
+                                                    (secs * 1000.0).clamp(16.0, 10_000.0) as u32;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
+                            continue;
                         } else {
                             self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace)?;
                             continue;
@@ -1744,6 +1843,91 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+
+        if motion_init_op.is_some()
+            || motion_anim_op.is_some()
+            || motion_init_y.is_some()
+            || motion_anim_y.is_some()
+        {
+            let mslot = self.states.len();
+            self.states.push(StateHookIr {
+                slot: mslot,
+                var_name: format!("__motion_p_{mslot}"),
+                setter_name: format!("__motion_set_{mslot}"),
+                initial: StateValue::Int(0),
+                initial_expr: None,
+            });
+            let eslot = self.effects.len();
+            self.effects.push(EffectIr {
+                slot: eslot,
+                deps: Some(Vec::new()),
+                actions: vec![HandlerActionIr::NativeCall {
+                    module: "motion".into(),
+                    method: "start".into(),
+                    arg: ExprIr::Literal(StateValue::Text(format!("{mslot},{motion_dur_ms}"))),
+                }],
+                cleanup: Vec::new(),
+            });
+
+            if class_segments.is_empty() && !class_name.trim().is_empty() {
+                class_segments.push(TextSegmentIr::Literal(format!("{class_name} ")));
+            } else if !class_segments.is_empty() {
+                class_segments.push(TextSegmentIr::Literal(" ".into()));
+            }
+            if motion_init_op.is_some() || motion_anim_op.is_some() {
+                let op0 = motion_init_op.unwrap_or(1.0);
+                let op1 = motion_anim_op.unwrap_or(1.0);
+                let op_mid = (op0 + op1) * 0.5;
+                let op_expr = ExprIr::Ternary {
+                    cond: Box::new(ExprIr::Binary {
+                        op: BinOp::Eq,
+                        left: Box::new(ExprIr::StateRef(mslot)),
+                        right: Box::new(ExprIr::Literal(StateValue::Int(0))),
+                    }),
+                    then_expr: Box::new(ExprIr::Literal(StateValue::Text(format_style_num(op0)))),
+                    else_expr: Box::new(ExprIr::Ternary {
+                        cond: Box::new(ExprIr::Binary {
+                            op: BinOp::Lt,
+                            left: Box::new(ExprIr::StateRef(mslot)),
+                            right: Box::new(ExprIr::Literal(StateValue::Int(100))),
+                        }),
+                        then_expr: Box::new(ExprIr::Literal(StateValue::Text(format_style_num(
+                            op_mid,
+                        )))),
+                        else_expr: Box::new(ExprIr::Literal(StateValue::Text(format_style_num(
+                            op1,
+                        )))),
+                    }),
+                };
+                class_segments.push(TextSegmentIr::Literal("opacity-[".into()));
+                class_segments.push(TextSegmentIr::Expr(op_expr));
+                class_segments.push(TextSegmentIr::Literal("]".into()));
+            }
+            if motion_init_y.is_some() || motion_anim_y.is_some() {
+                let y0 = motion_init_y.unwrap_or(0.0).round() as i64;
+                let y1 = motion_anim_y.unwrap_or(0.0).round() as i64;
+                let y_expr = ExprIr::Binary {
+                    op: BinOp::Add,
+                    left: Box::new(ExprIr::Literal(StateValue::Int(y0))),
+                    right: Box::new(ExprIr::Binary {
+                        op: BinOp::Div,
+                        left: Box::new(ExprIr::Binary {
+                            op: BinOp::Mul,
+                            left: Box::new(ExprIr::Literal(StateValue::Int(y1 - y0))),
+                            right: Box::new(ExprIr::StateRef(mslot)),
+                        }),
+                        right: Box::new(ExprIr::Literal(StateValue::Int(100))),
+                    }),
+                };
+                if !class_segments.is_empty() {
+                    class_segments.push(TextSegmentIr::Literal(" ".into()));
+                }
+                class_segments.push(TextSegmentIr::Literal("mt-[".into()));
+                class_segments.push(TextSegmentIr::Expr(y_expr));
+                class_segments.push(TextSegmentIr::Literal("px]".into()));
+            }
+        }
+        let _ = rhf_bound_rule;
 
         if class_segments.is_empty() {
             let mut merged = Vec::new();
@@ -1858,6 +2042,16 @@ impl<'a> Parser<'a> {
         loop {
             if self.peek().kind == TokenKind::Eof {
                 self.active_form_submit = prev_form_submit;
+                if raw_tag == "form" {
+                    if let Some(sub_ev_id) = form_submit_handler {
+                        if let Some(on_valid) = self.rhf_pending_submits.remove(&sub_ev_id) {
+                            let finalized = self.build_rhf_submit_actions(on_valid);
+                            if let Some(ev) = self.events.iter_mut().find(|e| e.id == sub_ev_id) {
+                                ev.actions = finalized;
+                            }
+                        }
+                    }
+                }
                 return Err(self.err(format!("Unclosed JSX tag <{raw_tag}>")));
             }
 
@@ -1875,6 +2069,19 @@ impl<'a> Parser<'a> {
                     }
                     if !raw_tag.is_empty() && close_tag != raw_tag {
                         self.active_form_submit = prev_form_submit;
+                        if raw_tag == "form" {
+                            if let Some(sub_ev_id) = form_submit_handler {
+                                if let Some(on_valid) = self.rhf_pending_submits.remove(&sub_ev_id)
+                                {
+                                    let finalized = self.build_rhf_submit_actions(on_valid);
+                                    if let Some(ev) =
+                                        self.events.iter_mut().find(|e| e.id == sub_ev_id)
+                                    {
+                                        ev.actions = finalized;
+                                    }
+                                }
+                            }
+                        }
                         return Err(self.err(format!(
                             "Mismatched closing tag </{close_tag}> for <{raw_tag}>"
                         )));
@@ -1883,6 +2090,17 @@ impl<'a> Parser<'a> {
                 let close_gt = self.bump();
                 if close_gt.kind != TokenKind::RAngle {
                     self.active_form_submit = prev_form_submit;
+                    if raw_tag == "form" {
+                        if let Some(sub_ev_id) = form_submit_handler {
+                            if let Some(on_valid) = self.rhf_pending_submits.remove(&sub_ev_id) {
+                                let finalized = self.build_rhf_submit_actions(on_valid);
+                                if let Some(ev) = self.events.iter_mut().find(|e| e.id == sub_ev_id)
+                                {
+                                    ev.actions = finalized;
+                                }
+                            }
+                        }
+                    }
                     return Err(self.err("Expected `>` in closing JSX tag"));
                 }
                 break;
@@ -1977,6 +2195,16 @@ impl<'a> Parser<'a> {
         }
 
         self.active_form_submit = prev_form_submit;
+        if raw_tag == "form" {
+            if let Some(sub_ev_id) = form_submit_handler {
+                if let Some(on_valid) = self.rhf_pending_submits.remove(&sub_ev_id) {
+                    let finalized = self.build_rhf_submit_actions(on_valid);
+                    if let Some(ev) = self.events.iter_mut().find(|e| e.id == sub_ev_id) {
+                        ev.actions = finalized;
+                    }
+                }
+            }
+        }
         if let Some((cname, old_val)) = prev_ctx_val {
             match old_val {
                 Some(v) => {
@@ -3084,7 +3312,22 @@ impl<'a> Parser<'a> {
                 self.bump();
                 if self.peek().kind == TokenKind::Colon {
                     self.bump();
-                    if let TokenKind::Ident(alias) = self.peek().kind.clone() {
+                    if self.peek().kind == TokenKind::LBrace {
+                        self.bump();
+                        while self.peek().kind != TokenKind::RBrace
+                            && self.peek().kind != TokenKind::Eof
+                        {
+                            if let TokenKind::Ident(inner) = self.peek().kind.clone() {
+                                self.bump();
+                                names.push((inner.clone(), format!("{prop}.{inner}")));
+                            } else {
+                                self.bump();
+                            }
+                        }
+                        if self.peek().kind == TokenKind::RBrace {
+                            self.bump();
+                        }
+                    } else if let TokenKind::Ident(alias) = self.peek().kind.clone() {
                         self.bump();
                         names.push((alias, prop));
                     }
@@ -3142,6 +3385,78 @@ impl<'a> Parser<'a> {
                             self.bump();
                         }
                         self.bind_zustand_destructure(&hook_name, &names);
+                        return;
+                    }
+                    if self.npm_ctx.rhf_use_form_vars.contains(&hook_name) {
+                        self.bump(); // useForm
+                        let mut _hint = false;
+                        self.skip_generic_angle_brackets(&mut _hint);
+                        let mut form_def = RhfFormDef::default();
+                        if self.peek().kind == TokenKind::LParen {
+                            self.bump();
+                            if let Ok(ExprIr::ObjectLit(entries)) = self.parse_expr() {
+                                for ent in entries {
+                                    if let ObjectEntryIr::Prop(k, ExprIr::ObjectLit(defs)) = ent {
+                                        if k == "defaultValues" {
+                                            for df in defs {
+                                                if let ObjectEntryIr::Prop(
+                                                    fk,
+                                                    ExprIr::Literal(fv),
+                                                ) = df
+                                                {
+                                                    form_def
+                                                        .default_values
+                                                        .insert(fk, fv.display());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                        }
+                        if self.peek().kind == TokenKind::Semicolon {
+                            self.bump();
+                        }
+                        for (alias, prop) in &names {
+                            match prop.as_str() {
+                                "register" => form_def.register_var = Some(alias.clone()),
+                                "handleSubmit" => form_def.handle_submit_var = Some(alias.clone()),
+                                "watch" => form_def.watch_var = Some(alias.clone()),
+                                "formState.errors" | "errors" => {
+                                    form_def.errors_var = Some(alias.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Pre-allocate slots for declared defaultValues
+                        let keys: Vec<String> = form_def.default_values.keys().cloned().collect();
+                        for fk in keys {
+                            let def_val = form_def
+                                .default_values
+                                .get(&fk)
+                                .cloned()
+                                .unwrap_or_default();
+                            let vslot = self.states.len();
+                            self.states.push(StateHookIr {
+                                slot: vslot,
+                                var_name: format!("__rhf_{fk}"),
+                                setter_name: format!("__rhf_set_{fk}"),
+                                initial: StateValue::Text(def_val),
+                                initial_expr: None,
+                            });
+                            let eslot = self.states.len();
+                            self.states.push(StateHookIr {
+                                slot: eslot,
+                                var_name: format!("__rhf_err_{fk}"),
+                                setter_name: format!("__rhf_set_err_{fk}"),
+                                initial: StateValue::Text(String::new()),
+                                initial_expr: None,
+                            });
+                            form_def.field_slots.insert(fk.clone(), vslot);
+                            form_def.error_slots.insert(fk, eslot);
+                        }
+                        self.npm_ctx.rhf_forms.push(form_def);
                         return;
                     }
                 }
@@ -3272,7 +3587,14 @@ impl<'a> Parser<'a> {
             }
         }
         if self.peek().kind != TokenKind::LBrace {
-            self.skip_statement();
+            if let Ok(act) = self.parse_setter_call() {
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                self.local_handlers.insert(fn_name, vec![act]);
+            } else {
+                self.skip_statement();
+            }
             return Ok(());
         }
         let actions = self.parse_handler_block()?;
@@ -4222,6 +4544,41 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_event_handler_attr(&mut self) -> Result<u32, CompileError> {
+        if let TokenKind::Ident(hs_name) = self.peek().kind.clone() {
+            if self
+                .npm_ctx
+                .rhf_forms
+                .iter()
+                .any(|f| f.handle_submit_var.as_deref() == Some(hs_name.as_str()))
+                && self.peek_n(1).kind == TokenKind::LParen
+            {
+                self.bump(); // handleSubmit
+                self.bump(); // (
+                let on_valid_actions = if let TokenKind::Ident(cb) = self.peek().kind.clone() {
+                    self.bump();
+                    self.local_handlers.get(&cb).cloned().unwrap_or_default()
+                } else {
+                    self.parse_lambda_params().ok();
+                    if self.peek().kind == TokenKind::Arrow {
+                        self.bump();
+                        if self.peek().kind == TokenKind::LBrace {
+                            self.parse_handler_block().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                let actions = self.build_rhf_submit_actions(on_valid_actions.clone());
+                let id = self.next_event_id;
+                self.next_event_id += 1;
+                self.rhf_pending_submits.insert(id, on_valid_actions);
+                self.events.push(EventHandlerIr { id, actions });
+                return Ok(id);
+            }
+        }
         if let TokenKind::Ident(fn_name) = self.peek().kind.clone() {
             if self.peek_n(1).kind == TokenKind::RBrace {
                 self.bump();
@@ -5196,7 +5553,36 @@ impl<'a> Parser<'a> {
         match top {
             "axios" => {
                 if let Some(d) = default_name {
-                    self.npm_ctx.axios_vars.insert(d, None);
+                    self.npm_ctx
+                        .axios_vars
+                        .insert(d, AxiosInstanceConfig::default());
+                }
+            }
+            "firebase" => {
+                if spec == "firebase-admin" || spec.starts_with("firebase-admin/") {
+                    return Err(self.err_code(
+                        "PING-E1306",
+                        "Admin SDK `firebase-admin` must stay on Next.js server routes; client TSX can use modular `firebase/app`, `firebase/auth`, `firebase/firestore`.",
+                    ));
+                }
+                for (orig, alias) in named {
+                    if matches!(
+                        orig.as_str(),
+                        "initializeApp"
+                            | "getAuth"
+                            | "getFirestore"
+                            | "signInWithEmailAndPassword"
+                            | "getDoc"
+                            | "getDocs"
+                            | "addDoc"
+                    ) {
+                        self.npm_ctx.firebase_vars.insert(alias);
+                    }
+                }
+            }
+            "razorpay" => {
+                if let Some(d) = default_name {
+                    self.npm_ctx.razorpay_vars.insert(d);
                 }
             }
             "zod" => {
@@ -5229,7 +5615,8 @@ impl<'a> Parser<'a> {
             }
             "react-icons" | "lucide-react" => {
                 for (_, alias) in named {
-                    self.npm_ctx.react_icon_vars.insert(alias);
+                    self.npm_ctx.react_icon_vars.insert(alias.clone());
+                    self.icon_import_sources.insert(alias, spec.clone());
                 }
             }
             "react-hook-form" => {
@@ -5256,6 +5643,51 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            _ if !matches!(top, "react" | "react-dom" | "next" | "@pingnative/core") => {
+                let already_tsx_loaded = default_name.as_ref().is_some_and(|d| {
+                    self.imported_components.contains_key(d) || self.imported_hooks.contains_key(d)
+                }) || named.iter().any(|(_, a)| {
+                    self.imported_components.contains_key(a) || self.imported_hooks.contains_key(a)
+                });
+                if !already_tsx_loaded {
+                    if let Some(entry_fp) = self.file_path.clone() {
+                        if let Some(loaded) =
+                            self.js_session.load_import(Path::new(&entry_fp), &spec)?
+                        {
+                            if let Some(d) = default_name {
+                                if let Some(tgt) = loaded.exports.get("default") {
+                                    match tgt {
+                                        JsExportTarget::Function(id)
+                                        | JsExportTarget::ClassCtor(id) => {
+                                            self.js_fn_vars.insert(d, *id);
+                                        }
+                                        JsExportTarget::Const(v) => {
+                                            self.js_const_vars.insert(d, v.clone());
+                                        }
+                                        _ => {}
+                                    }
+                                } else {
+                                    self.js_ns_vars.insert(d, loaded.exports.clone());
+                                }
+                            }
+                            for (orig, alias) in named {
+                                if let Some(tgt) = loaded.exports.get(&orig) {
+                                    match tgt {
+                                        JsExportTarget::Function(id)
+                                        | JsExportTarget::ClassCtor(id) => {
+                                            self.js_fn_vars.insert(alias, *id);
+                                        }
+                                        JsExportTarget::Const(v) => {
+                                            self.js_const_vars.insert(alias, v.clone());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -5263,6 +5695,14 @@ impl<'a> Parser<'a> {
 
     fn check_server_only_import(&self, spec: &str) -> Result<(), CompileError> {
         let top = normalize_package_name(spec);
+        if top == "firebase-admin" {
+            return Err(self.err_code(
+                "PING-E1306",
+                format!(
+                    "Admin SDK `{spec}` contains server privileges and cannot be compiled into client Native UI; keep it in Next.js `/api/*` routes."
+                ),
+            ));
+        }
         if matches!(
             top,
             "prisma"
@@ -5312,7 +5752,7 @@ impl<'a> Parser<'a> {
             return false;
         };
 
-        // `const api = axios.create({ baseURL: "https://..." })`
+        // `const api = axios.create({ baseURL: "https://...", headers: {...}, timeout: 5000 })`
         if self.npm_ctx.axios_vars.contains_key(&callee)
             && self.peek_n(1).kind == TokenKind::Dot
             && matches!(&self.peek_n(2).kind, TokenKind::Ident(m) if m == "create")
@@ -5322,12 +5762,25 @@ impl<'a> Parser<'a> {
             self.bump(); // .
             self.bump(); // create
             self.bump(); // (
-            let mut base_url = None;
+            let mut inst = AxiosInstanceConfig::default();
             if let Ok(ExprIr::ObjectLit(entries)) = self.parse_expr() {
                 for ent in entries {
-                    if let ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Text(v))) = ent {
-                        if k == "baseURL" {
-                            base_url = Some(v);
+                    if let ObjectEntryIr::Prop(k, val) = ent {
+                        match (k.as_str(), val) {
+                            ("baseURL", ExprIr::Literal(StateValue::Text(v))) => {
+                                inst.base_url = Some(v);
+                            }
+                            ("timeout", ExprIr::Literal(StateValue::Int(ms))) => {
+                                inst.timeout_ms = Some(ms);
+                            }
+                            ("headers", ExprIr::ObjectLit(hdrs)) => {
+                                for h in hdrs {
+                                    if let ObjectEntryIr::Prop(hk, ExprIr::Literal(hv)) = h {
+                                        inst.default_headers.push((hk, hv.display()));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -5336,8 +5789,35 @@ impl<'a> Parser<'a> {
             if self.peek().kind == TokenKind::Semicolon {
                 self.bump();
             }
-            self.npm_ctx.axios_vars.insert(var_name, base_url);
+            self.npm_ctx.axios_vars.insert(var_name, inst);
             return true;
+        }
+
+        // Security guard: forbid Razorpay server `key_secret` in client TSX (`new Razorpay(...)`)
+        let is_new_razorpay = callee == "new"
+            && matches!(&self.peek_n(1).kind, TokenKind::Ident(c) if self.npm_ctx.razorpay_vars.contains(c) || c == "Razorpay");
+        if is_new_razorpay || self.npm_ctx.razorpay_vars.contains(&callee) || callee == "Razorpay" {
+            if is_new_razorpay {
+                self.bump(); // new
+            }
+            self.bump(); // Razorpay
+            if self.peek().kind == TokenKind::LParen {
+                self.bump();
+                if let Ok(ExprIr::ObjectLit(entries)) = self.parse_expr() {
+                    for ent in entries {
+                        if let ObjectEntryIr::Prop(k, _) = ent {
+                            if k == "key_secret" {
+                                self.npm_ctx.razorpay_vars.insert("__SECRET_LEAK__".into());
+                            }
+                        }
+                    }
+                }
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                return true;
+            }
         }
 
         // `const schema = z.object({ ... })` / `z.string()...`
@@ -5463,7 +5943,7 @@ impl<'a> Parser<'a> {
                                         is_delta: false,
                                     }),
                                     ExprIr::Binary {
-                                        op: BinOp::Add | BinOp::Sub,
+                                        op: op @ (BinOp::Add | BinOp::Sub),
                                         left,
                                         right,
                                     } => {
@@ -5474,7 +5954,7 @@ impl<'a> Parser<'a> {
                                             ) if matches!(&*target, ExprIr::LocalVar(v) if v == &state_param)
                                                 && prop == field =>
                                             {
-                                                Some(n)
+                                                Some(if op == BinOp::Sub { -n } else { n })
                                             }
                                             _ => None,
                                         };
@@ -5596,7 +6076,7 @@ impl<'a> Parser<'a> {
         let TokenKind::Ident(axios_var) = self.peek().kind.clone() else {
             return None;
         };
-        let base_opt = self.npm_ctx.axios_vars.get(&axios_var)?.clone();
+        let inst_cfg = self.npm_ctx.axios_vars.get(&axios_var)?.clone();
         if self.peek_n(1).kind != TokenKind::Dot {
             return None;
         }
@@ -5618,7 +6098,7 @@ impl<'a> Parser<'a> {
         let raw_url_expr = self
             .parse_expr()
             .unwrap_or_else(|_| ExprIr::Literal(StateValue::Text(String::new())));
-        let url_expr = match (base_opt, &raw_url_expr) {
+        let url_expr = match (inst_cfg.base_url, &raw_url_expr) {
             (Some(base), ExprIr::Literal(StateValue::Text(path))) if path.starts_with('/') => {
                 ExprIr::Literal(StateValue::Text(format!(
                     "{}{path}",
@@ -5632,6 +6112,54 @@ impl<'a> Parser<'a> {
             (None, _) => raw_url_expr,
         };
 
+        let mut header_entries: Vec<ObjectEntryIr> = inst_cfg
+            .default_headers
+            .into_iter()
+            .map(|(k, v)| ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Text(v))))
+            .collect();
+        let mut timeout_override = inst_cfg.timeout_ms;
+        let mut body_expr: Option<ExprIr> = None;
+
+        if self.peek().kind == TokenKind::Comma {
+            self.bump();
+            if let Ok(arg2) = self.parse_expr() {
+                if matches!(method_raw.as_str(), "post" | "put" | "patch") {
+                    body_expr = Some(ExprIr::JsonStringify(Box::new(arg2)));
+                    if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                        if let Ok(ExprIr::ObjectLit(cfg_entries)) = self.parse_expr() {
+                            for ent in cfg_entries {
+                                if let ObjectEntryIr::Prop(k, v) = ent {
+                                    if k == "headers" {
+                                        if let ExprIr::ObjectLit(hs) = v {
+                                            header_entries.extend(hs);
+                                        }
+                                    } else if k == "timeout" {
+                                        if let ExprIr::Literal(StateValue::Int(ms)) = v {
+                                            timeout_override = Some(ms);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let ExprIr::ObjectLit(cfg_entries) = arg2 {
+                    for ent in cfg_entries {
+                        if let ObjectEntryIr::Prop(k, v) = ent {
+                            if k == "headers" {
+                                if let ExprIr::ObjectLit(hs) = v {
+                                    header_entries.extend(hs);
+                                }
+                            } else if k == "timeout" {
+                                if let ExprIr::Literal(StateValue::Int(ms)) = v {
+                                    timeout_override = Some(ms);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut entries = vec![
             ObjectEntryIr::Prop("url".into(), url_expr),
             ObjectEntryIr::Prop(
@@ -5639,24 +6167,20 @@ impl<'a> Parser<'a> {
                 ExprIr::Literal(StateValue::Text(method_raw.to_ascii_uppercase())),
             ),
         ];
-        if self.peek().kind == TokenKind::Comma {
-            self.bump();
-            if let Ok(arg2) = self.parse_expr() {
-                if matches!(method_raw.as_str(), "post" | "put" | "patch") {
-                    entries.push(ObjectEntryIr::Prop(
-                        "body".into(),
-                        ExprIr::JsonStringify(Box::new(arg2)),
-                    ));
-                } else if let ExprIr::ObjectLit(cfg_entries) = arg2 {
-                    for ent in cfg_entries {
-                        if let ObjectEntryIr::Prop(k, v) = ent {
-                            if k == "headers" {
-                                entries.push(ObjectEntryIr::Prop("headers".into(), v));
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(b) = body_expr {
+            entries.push(ObjectEntryIr::Prop("body".into(), b));
+        }
+        if !header_entries.is_empty() {
+            entries.push(ObjectEntryIr::Prop(
+                "headers".into(),
+                ExprIr::ObjectLit(header_entries),
+            ));
+        }
+        if let Some(ms) = timeout_override {
+            entries.push(ObjectEntryIr::Prop(
+                "timeoutMs".into(),
+                ExprIr::Literal(StateValue::Int(ms)),
+            ));
         }
         let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
         Some(ExprIr::JsonStringify(Box::new(ExprIr::ObjectLit(entries))))
@@ -5679,6 +6203,76 @@ impl<'a> Parser<'a> {
             }
             "boolean" => {
                 map.insert("kind".into(), StateValue::Text("boolean".into()));
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            }
+            "array" => {
+                map.insert("kind".into(), StateValue::Text("array".into()));
+                if matches!(&self.peek().kind, TokenKind::Ident(zv) if self.npm_ctx.zod_vars.contains(zv))
+                {
+                    if let Some(sub_json) = self.try_parse_zod_chain_json() {
+                        if let Ok(sv) = pingnative_runtime::json::parse_json(&sub_json) {
+                            map.insert("items".into(), sv);
+                        }
+                    }
+                }
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            }
+            "enum" => {
+                map.insert("kind".into(), StateValue::Text("enum".into()));
+                let mut vals = Vec::new();
+                if self.peek().kind == TokenKind::LBracket {
+                    self.bump();
+                    while self.peek().kind != TokenKind::RBracket
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        if let TokenKind::StringLit(s) = self.bump().kind {
+                            vals.push(StateValue::Text(s));
+                        }
+                        if self.peek().kind == TokenKind::Comma {
+                            self.bump();
+                        }
+                    }
+                    if self.peek().kind == TokenKind::RBracket {
+                        self.bump();
+                    }
+                }
+                map.insert("values".into(), StateValue::Array(vals));
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            }
+            "literal" => {
+                map.insert("kind".into(), StateValue::Text("literal".into()));
+                if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                    map.insert("value".into(), v);
+                }
+                let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            }
+            "union" => {
+                map.insert("kind".into(), StateValue::Text("union".into()));
+                let mut opts = Vec::new();
+                if self.peek().kind == TokenKind::LBracket {
+                    self.bump();
+                    while self.peek().kind != TokenKind::RBracket
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        if matches!(&self.peek().kind, TokenKind::Ident(zv) if self.npm_ctx.zod_vars.contains(zv))
+                        {
+                            if let Some(sub_json) = self.try_parse_zod_chain_json() {
+                                if let Ok(sv) = pingnative_runtime::json::parse_json(&sub_json) {
+                                    opts.push(sv);
+                                }
+                            }
+                        } else {
+                            self.bump();
+                        }
+                        if self.peek().kind == TokenKind::Comma {
+                            self.bump();
+                        }
+                    }
+                    if self.peek().kind == TokenKind::RBracket {
+                        self.bump();
+                    }
+                }
+                map.insert("options".into(), StateValue::Array(opts));
                 let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
             }
             "object" => {
@@ -5726,7 +6320,7 @@ impl<'a> Parser<'a> {
         while self.peek().kind == TokenKind::Dot {
             if matches!(
                 &self.peek_n(1).kind,
-                TokenKind::Ident(m) if matches!(m.as_str(), "min" | "max" | "email" | "optional")
+                TokenKind::Ident(m) if matches!(m.as_str(), "min" | "max" | "email" | "url" | "uuid" | "regex" | "optional" | "nullable" | "default")
             ) && self.peek_n(2).kind == TokenKind::LParen
             {
                 self.bump(); // .
@@ -5738,11 +6332,19 @@ impl<'a> Parser<'a> {
                             map.insert(mod_name, v);
                         }
                     }
-                    "email" => {
-                        map.insert("email".into(), StateValue::Bool(true));
+                    "default" => {
+                        if let Ok(ExprIr::Literal(v)) = self.parse_expr() {
+                            map.insert("default".into(), v);
+                        }
                     }
-                    "optional" => {
-                        map.insert("optional".into(), StateValue::Bool(true));
+                    "email" | "url" | "uuid" | "optional" | "nullable" => {
+                        map.insert(mod_name, StateValue::Bool(true));
+                    }
+                    "regex" => {
+                        if let TokenKind::StringLit(pat) = self.peek().kind.clone() {
+                            self.bump();
+                            map.insert("regex".into(), StateValue::Text(pat));
+                        }
                     }
                     _ => {}
                 }
@@ -5811,6 +6413,50 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // React Hook Form `watch("field")` & `errors.field`
+        if self
+            .npm_ctx
+            .rhf_forms
+            .iter()
+            .any(|f| f.watch_var.as_deref() == Some(id))
+            && self.peek().kind == TokenKind::LParen
+        {
+            self.bump(); // (
+            let fname = match self.bump().kind {
+                TokenKind::StringLit(s) => s,
+                _ => String::new(),
+            };
+            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            if let Some(slot) = self
+                .npm_ctx
+                .rhf_forms
+                .iter()
+                .find_map(|f| f.field_slots.get(&fname).copied())
+            {
+                return Ok(Some(ExprIr::StateRef(slot)));
+            }
+            return Ok(Some(ExprIr::Literal(StateValue::Text(String::new()))));
+        }
+        if self
+            .npm_ctx
+            .rhf_forms
+            .iter()
+            .any(|f| f.errors_var.as_deref() == Some(id))
+            && self.peek().kind == TokenKind::Dot
+        {
+            self.bump(); // .
+            let fname = self.expect_ident()?;
+            if let Some(eslot) = self
+                .npm_ctx
+                .rhf_forms
+                .iter()
+                .find_map(|f| f.error_slots.get(&fname).copied())
+            {
+                return Ok(Some(ExprIr::StateRef(eslot)));
+            }
+            return Ok(Some(ExprIr::Literal(StateValue::Null)));
+        }
+
         // Lodash namespace `_ .uniq(...)` or named `uniq(...)`
         let lodash_method: Option<String> = if self.npm_ctx.lodash_ns_vars.contains(id)
             && self.peek().kind == TokenKind::Dot
@@ -5833,10 +6479,19 @@ impl<'a> Parser<'a> {
                 "chunk" => LodashOpKind::Chunk,
                 "capitalize" => LodashOpKind::Capitalize,
                 "clamp" => LodashOpKind::Clamp,
+                "camelCase" => LodashOpKind::CamelCase,
+                "kebabCase" => LodashOpKind::KebabCase,
+                "snakeCase" => LodashOpKind::SnakeCase,
+                "truncate" => LodashOpKind::Truncate,
+                "pick" => LodashOpKind::Pick,
+                "omit" => LodashOpKind::Omit,
+                "groupBy" => LodashOpKind::GroupBy,
+                "sortBy" => LodashOpKind::SortBy,
+                "get" => LodashOpKind::Get,
                 _ => {
                     return Err(self.err_code(
                         "PING-E1304",
-                        format!("Lodash method `{m}()` is not yet supported in Native AOT (supported: uniq, compact, flatten, chunk, capitalize, clamp)"),
+                        format!("Lodash method `{m}()` is not yet supported in Native AOT (supported: uniq, compact, flatten, chunk, capitalize, clamp, camelCase, kebabCase, snakeCase, truncate, pick, omit, groupBy, sortBy, get)"),
                     ))
                 }
             };
@@ -5851,7 +6506,257 @@ impl<'a> Parser<'a> {
             return Ok(Some(ExprIr::LodashOp { op, arg, extra }));
         }
 
+        // Compiled JS/TS package function calls & namespace exports (`import { slugify } from "pkg"`, `import * as u from "pkg"`)
+        if let Some(&fn_id) = self.js_fn_vars.get(id) {
+            if self.peek().kind == TokenKind::LParen {
+                self.bump(); // (
+                let mut args = Vec::new();
+                while self.peek().kind != TokenKind::RParen && self.peek().kind != TokenKind::Eof {
+                    args.push(self.parse_expr()?);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect_kind(&TokenKind::RParen)?;
+                return Ok(Some(ExprIr::JsModuleCall { fn_id, args }));
+            }
+        }
+        if let Some(ns_exports) = self.js_ns_vars.get(id).cloned() {
+            if self.peek().kind == TokenKind::Dot {
+                if let TokenKind::Ident(member) = self.peek_n(1).kind.clone() {
+                    if let Some(tgt) = ns_exports.get(&member) {
+                        self.bump(); // .
+                        self.bump(); // member
+                        match tgt {
+                            JsExportTarget::Function(fn_id) | JsExportTarget::ClassCtor(fn_id)
+                                if self.peek().kind == TokenKind::LParen =>
+                            {
+                                self.bump(); // (
+                                let mut args = Vec::new();
+                                while self.peek().kind != TokenKind::RParen
+                                    && self.peek().kind != TokenKind::Eof
+                                {
+                                    args.push(self.parse_expr()?);
+                                    if self.peek().kind == TokenKind::Comma {
+                                        self.bump();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                self.expect_kind(&TokenKind::RParen)?;
+                                return Ok(Some(ExprIr::JsModuleCall {
+                                    fn_id: *fn_id,
+                                    args,
+                                }));
+                            }
+                            JsExportTarget::Const(val) => {
+                                return Ok(Some(ExprIr::Literal(val.clone())));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(val) = self.js_const_vars.get(id).cloned() {
+            return Ok(Some(ExprIr::Literal(val)));
+        }
+
         Ok(None)
+    }
+
+    fn try_skip_npm_side_effect_stmt(&mut self) -> bool {
+        let TokenKind::Ident(id) = self.peek().kind.clone() else {
+            return false;
+        };
+        let is_axios_interceptor = self.npm_ctx.axios_vars.contains_key(&id)
+            && self.peek_n(1).kind == TokenKind::Dot
+            && matches!(&self.peek_n(2).kind, TokenKind::Ident(m) if m == "interceptors" || m == "defaults");
+        let is_zustand_subscribe = self.npm_ctx.zustand_stores.contains_key(&id)
+            && self.peek_n(1).kind == TokenKind::Dot
+            && matches!(&self.peek_n(2).kind, TokenKind::Ident(m) if m == "subscribe");
+        if !is_axios_interceptor && !is_zustand_subscribe {
+            return false;
+        }
+        self.skip_statement();
+        true
+    }
+
+    fn try_parse_rhf_register_call(
+        &mut self,
+        reg_fn: &str,
+    ) -> Option<(String, usize, usize, RhfRule)> {
+        if !self
+            .npm_ctx
+            .rhf_forms
+            .iter()
+            .any(|f| f.register_var.as_deref() == Some(reg_fn))
+        {
+            return None;
+        }
+        self.bump(); // register
+        if self.peek().kind != TokenKind::LParen {
+            return None;
+        }
+        self.bump(); // (
+        let field = match self.bump().kind {
+            TokenKind::StringLit(s) => s,
+            _ => return None,
+        };
+        let mut rule = RhfRule::default();
+        if self.peek().kind == TokenKind::Comma {
+            self.bump();
+            if let Ok(ExprIr::ObjectLit(entries)) = self.parse_expr() {
+                for ent in entries {
+                    if let ObjectEntryIr::Prop(k, ExprIr::Literal(v)) = ent {
+                        match k.as_str() {
+                            "required" => rule.required = v.as_bool() || !v.display().is_empty(),
+                            "minLength" => rule.min_length = Some(v.as_i64().max(1) as usize),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+
+        if self.npm_ctx.rhf_forms.is_empty() {
+            self.npm_ctx.rhf_forms.push(RhfFormDef::default());
+        }
+        let (vslot, eslot) = {
+            let existing_v = self.npm_ctx.rhf_forms[0].field_slots.get(&field).copied();
+            let existing_e = self.npm_ctx.rhf_forms[0].error_slots.get(&field).copied();
+            let vslot = existing_v.unwrap_or_else(|| {
+                let s = self.states.len();
+                let def = self.npm_ctx.rhf_forms[0]
+                    .default_values
+                    .get(&field)
+                    .cloned()
+                    .unwrap_or_default();
+                self.states.push(StateHookIr {
+                    slot: s,
+                    var_name: format!("__rhf_{field}"),
+                    setter_name: format!("__rhf_set_{field}"),
+                    initial: StateValue::Text(def),
+                    initial_expr: None,
+                });
+                self.npm_ctx.rhf_forms[0]
+                    .field_slots
+                    .insert(field.clone(), s);
+                s
+            });
+            let eslot = existing_e.unwrap_or_else(|| {
+                let s = self.states.len();
+                self.states.push(StateHookIr {
+                    slot: s,
+                    var_name: format!("__rhf_err_{field}"),
+                    setter_name: format!("__rhf_set_err_{field}"),
+                    initial: StateValue::Text(String::new()),
+                    initial_expr: None,
+                });
+                self.npm_ctx.rhf_forms[0]
+                    .error_slots
+                    .insert(field.clone(), s);
+                s
+            });
+            self.npm_ctx.rhf_forms[0]
+                .rules
+                .insert(field.clone(), rule.clone());
+            (vslot, eslot)
+        };
+        Some((field, vslot, eslot, rule))
+    }
+
+    fn build_rhf_submit_actions(
+        &self,
+        on_valid_actions: Vec<HandlerActionIr>,
+    ) -> Vec<HandlerActionIr> {
+        let Some(form) = self.npm_ctx.rhf_forms.first() else {
+            return on_valid_actions;
+        };
+        let mut out = Vec::new();
+        let mut all_valid_cond: Option<ExprIr> = None;
+
+        for (field, rule) in &form.rules {
+            let Some(&vslot) = form.field_slots.get(field) else {
+                continue;
+            };
+            let Some(&eslot) = form.error_slots.get(field) else {
+                continue;
+            };
+            let mut field_invalid_cond: Option<ExprIr> = None;
+            let mut err_msg = format!("{field} is invalid");
+
+            if rule.required {
+                let empty_cond = ExprIr::Binary {
+                    op: BinOp::Eq,
+                    left: Box::new(ExprIr::StrLen(Box::new(ExprIr::StringMethod {
+                        target: Box::new(ExprIr::StateRef(vslot)),
+                        kind: StringMethodKind::Trim,
+                        args: Vec::new(),
+                    }))),
+                    right: Box::new(ExprIr::Literal(StateValue::Int(0))),
+                };
+                err_msg = format!("{field} is required");
+                field_invalid_cond = Some(empty_cond);
+            }
+            if let Some(min_len) = rule.min_length {
+                let short_cond = ExprIr::Binary {
+                    op: BinOp::Lt,
+                    left: Box::new(ExprIr::StrLen(Box::new(ExprIr::StateRef(vslot)))),
+                    right: Box::new(ExprIr::Literal(StateValue::Int(min_len as i64))),
+                };
+                if field_invalid_cond.is_none() {
+                    err_msg = format!("{field} must be at least {min_len} chars");
+                }
+                field_invalid_cond = Some(match field_invalid_cond {
+                    Some(prev) => ExprIr::Binary {
+                        op: BinOp::Or,
+                        left: Box::new(prev),
+                        right: Box::new(short_cond),
+                    },
+                    None => short_cond,
+                });
+            }
+
+            if let Some(inv_cond) = field_invalid_cond {
+                out.push(HandlerActionIr::If {
+                    cond: inv_cond.clone(),
+                    then_actions: vec![HandlerActionIr::SetState {
+                        slot: eslot,
+                        value: ExprIr::Literal(StateValue::Text(err_msg)),
+                    }],
+                    else_actions: vec![HandlerActionIr::SetState {
+                        slot: eslot,
+                        value: ExprIr::Literal(StateValue::Text(String::new())),
+                    }],
+                });
+                let valid_field = ExprIr::UnaryNot(Box::new(inv_cond));
+                all_valid_cond = Some(match all_valid_cond {
+                    Some(prev) => ExprIr::Binary {
+                        op: BinOp::And,
+                        left: Box::new(prev),
+                        right: Box::new(valid_field),
+                    },
+                    None => valid_field,
+                });
+            }
+        }
+
+        if let Some(valid_cond) = all_valid_cond {
+            if !on_valid_actions.is_empty() {
+                out.push(HandlerActionIr::If {
+                    cond: valid_cond,
+                    then_actions: on_valid_actions,
+                    else_actions: Vec::new(),
+                });
+            }
+        } else {
+            out.extend(on_valid_actions);
+        }
+        out
     }
 
     fn parse_react_icon_jsx(&mut self, icon_name: &str) -> Result<JsxNodeIr, CompileError> {
@@ -5913,6 +6818,20 @@ impl<'a> Parser<'a> {
         };
         let id = self.next_node_id;
         self.next_node_id += 1;
+        let svg_markup = self
+            .file_path
+            .as_deref()
+            .and_then(|fp| {
+                self.icon_import_sources
+                    .get(icon_name)
+                    .cloned()
+                    .and_then(|spec| {
+                        self.js_session
+                            .resolve_icon_svg(Path::new(fp), &spec, icon_name, &color)
+                    })
+            })
+            .unwrap_or_else(|| react_icon_svg_markup(icon_name, &color));
+
         Ok(JsxNodeIr {
             id,
             key_expr: None,
@@ -5928,7 +6847,7 @@ impl<'a> Parser<'a> {
             navigate_to: None,
             navigate_href: Vec::new(),
             image_src: Vec::new(),
-            svg_markup: Some(react_icon_svg_markup(icon_name, &color)),
+            svg_markup: Some(svg_markup),
             condition: None,
             repeat: None,
             system_bar: None,
@@ -6035,6 +6954,11 @@ fn substitute_local_var(expr: &mut ExprIr, name: &str, replacement: &ExprIr) {
                 if let TextSegmentIr::Expr(e) = seg {
                     substitute_local_var(e, name, replacement);
                 }
+            }
+        }
+        ExprIr::JsModuleCall { args, .. } => {
+            for a in args {
+                substitute_local_var(a, name, replacement);
             }
         }
     }
@@ -6165,6 +7089,12 @@ fn extract_module_exports(src: &str, tokens: &[Token], out: &mut LoadedImports) 
         imported_components: HashMap::new(),
         imported_hooks: HashMap::new(),
         npm_ctx: NpmAdapterContext::default(),
+        js_session: JsCompilerSession::new(None),
+        js_fn_vars: HashMap::new(),
+        js_const_vars: HashMap::new(),
+        js_ns_vars: HashMap::new(),
+        icon_import_sources: HashMap::new(),
+        rhf_pending_submits: HashMap::new(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),
@@ -6322,6 +7252,12 @@ fn parse_loaded_hook(
         imported_components: HashMap::new(),
         imported_hooks: HashMap::new(),
         npm_ctx: NpmAdapterContext::default(),
+        js_session: JsCompilerSession::new(None),
+        js_fn_vars: HashMap::new(),
+        js_const_vars: HashMap::new(),
+        js_ns_vars: HashMap::new(),
+        icon_import_sources: HashMap::new(),
+        rhf_pending_submits: HashMap::new(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),

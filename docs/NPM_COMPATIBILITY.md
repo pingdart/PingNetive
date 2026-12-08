@@ -1,39 +1,20 @@
-# Standard NPM Compatibility Matrix (`PingNative Phase 13`)
+# Standard NPM Compatibility Matrix (`Phase 13.2`)
 
-Every package below is classified by `pingnative deps check` (`crates/pingnative-compiler/src/adapters.rs` & `resolver.rs`). PingNative preserves original NPM imports without requiring replacement packages like `@pingnative/axios`.
+Developers use standard `npm install <package>` and original imports. Packages fall into one of four classifications managed by `resolver.rs`, `js_aot.rs`, and `adapters.rs`.
 
----
-
-## Classification Categories
-
-| Classification | Meaning |
-| --- | --- |
-| **`aot-compatible`** | Compiles cleanly to Rust AOT IR (`react`, `next`, clean TypeScript/ESM utility packages). |
-| **`native-adapter`** | Mapped automatically at compile/runtime onto PingNative native implementations preserving the package's supported public API. |
-| **`partial`** | Core patterns compile/adapt cleanly, while specific dynamic or platform-coupled APIs produce explicit diagnostics or require guards. |
-| **`web-only`** | Runs in Next.js Web builds; excluded or guarded in zero-JS native binaries (`react-dom`, `@mui/material`). |
-| **`server-only`** | Database/ORM/backend drivers (`prisma`, `@prisma/client`, `pg`, `mongoose`) remain on Next.js `/api/*` server routes; importing them in Native UI yields `PING-E1303`. |
-| **`unsupported`** | Uses dynamic JS evaluation (`eval()`, `new Function()`), runtime `Proxy` reflection, or native Node `.node` binary addons (`PING-E1301` / `PING-E1302`). |
-
----
-
-## Compatibility Summary
-
-| Package | Classification | Compiler / Runtime Verification | Notes |
-| --- | --- | --- | --- |
-| `react` | `aot-compatible` | Verified (25 compiler tests + native builds) | Hooks, JSX, Context compile to `StateStore` / `RenderNode`. |
-| `next` | `aot-compatible` | Verified (`Link`, `Image`, `useRouter`, `useParams`, `useSearchParams`, `usePathname`) | `/api/*` Route Handlers stay on Web server. |
-| `axios` | `native-adapter` | Compiler + Runtime envelope (`axios.get`/`post`/`put`/`patch`/`delete`, `axios.create({ baseURL })`, `res.data`, `res.status`) verified | Live HTTP calls route through OS-native TLS client (`PingRuntime`). |
-| `lodash` / `lodash-es` | `native-adapter` | Verified in `interpreter`, `codegen`, and Windows/Linux native builds (`uniq`, `compact`, `flatten`, `chunk`, `capitalize`, `clamp`) | Pure Rust collection & string helpers; `template`/`mixin` unsupported (`PING-E1304`). |
-| `zod` | `native-adapter` | Verified in `interpreter`, `codegen`, and native builds (`z.object`, `z.string().min().max().email()`, `z.number().min().max()`, `z.boolean()`, `.optional()`, `.safeParse`, `.parse`) | Arbitrary JS `superRefine`/`z.custom` predicates require expansion. |
-| `zustand` | `native-adapter` | Verified (`create((set) => ...)`, `useStore()`, `useStore((s) => ...)`, `set(...)` literal & delta updates mutate `StateStore` slots) | Vanilla external subscriptions & prototype middlewares unsupported. |
-| `react-icons` / `lucide-react` | `native-adapter` | Verified (`<FaHome size={20} color="#2563EB" />` lowers directly to `<svg>` `DrawSvg` primitives) | Full icon glyph set expansion tracked in `DEPENDENCY_TASKS.md`. |
-| `react-hook-form` | `partial` | Registered + resolver/scanner tracked (`useForm`, `register`, `handleSubmit`, `watch`) | Full JSX spread `{...register(...)}` wiring queued in Phase 13.2. |
-| `socket.io-client` | `partial` | Engine.IO v4 / Socket.IO v4 packet codec (`SocketIoPacket`) tested in `pingnative-runtime` | Live async `io()` connection & event loop hooks queued in Phase 13.2. |
-| `firebase` | `partial` | Registered (`firebase/app`, `firebase/auth`, `firebase/firestore`) + Android/iOS bridges | Modular `initializeApp` / Firestore AOT call lowering queued in Phase 13.2. |
-| `razorpay` | `partial` | Registered (`PingBridge::Payments` + Next.js checkout API parity in `examples/my-app`) | Native Android/iOS checkout sheet handoff queued alongside server verification. |
-| `framer-motion` | `partial` | Verified `<motion.div>` structural lowering in AOT compiler + Windows build | Animation keyframe interpolation & spring physics partial. |
-| `@mui/material` | `web-only` | Classified as `web-only` in `deps check` | Emotion DOM runtime CSS injection unsupported without WebView. |
-| `prisma` / `@prisma/client` / `pg` / `mongoose` | `server-only` | Classified `server-only`; UI import rejected with `PING-E1303` | Database drivers must execute on Next.js server routes. |
-
-> **Honest Scope:** Universal 100% compatibility with every arbitrary NPM package on npmjs.org is **not** claimed. Packages relying on `eval()`, `new Function()`, dynamic CommonJS `require(expr)`, full browser DOM mutation, or Node `.node` native addons are rejected explicitly rather than hidden behind an embedded JavaScript engine.
+| Package | Execution Path | Implemented Native Scope | Notes / Boundaries |
+|---|---|---|---|
+| `react` / `next` | Core Compiler & Runtime | Component IR, `useState`, `useEffect`, `useMemo`, `useRef`, `useRouter`, `<Link>`, `<img>` | Unsupported dynamic patterns rejected at compile time |
+| `axios` | Native HTTP Adapter | `get`/`post`/`put`/`patch`/`delete`, custom instances, headers, interceptors, 4xx/5xx `AxiosError` (`ERR_BAD_REQUEST`/`ERR_BAD_RESPONSE`), cancellation (`ERR_CANCELED`) | Backed by `HttpResponseDetails` / `http_fetch_detailed` |
+| `zustand` | Native State Adapter | Shared reactive stores, partial `set` merge, selectors, `subscribe`, updater arithmetic (`BinOp::Sub`) | Persisted in `StateStore` |
+| `zod` | Validation Runtime + AOT | `string`, `number`, `boolean`, `object`, `array`, `enum`, `literal`, `union`, `nullable`, `default`, `min`/`max`, `email`/`url`/`uuid`/`regex`, `safeParse`, `error.issues` | Uses pure-Rust `RegExp` in `web_apis.rs` |
+| `lodash` / `lodash-es` | Native Adapter + Direct AOT | `camelCase`, `kebabCase`, `snakeCase`, `truncate`, `pick`, `omit`, `groupBy`, `sortBy`, `get`, collection/string utilities | Custom lodash-style helpers also AOT-compiled |
+| `react-icons` / `lucide-react` | `node_modules` SVG Extraction | `extract_icon_svg_from_file` reads real `GenIcon` / `createLucideIcon` SVG definitions from installed files | No static icon limit for standard packages |
+| `react-hook-form` | Compiler + Runtime Adapter | `useForm`, `{...register(...)}` spread, `watch`, `formState.errors`, deferred `<form>` `handleSubmit` | Form fields synchronized into native inputs |
+| `framer-motion` | Renderer Transition Engine | `ActiveMotion` frame-scheduled `initial` -> `animate` transitions (`advance_animations`) | Non-layout CSS transitions scheduled per frame |
+| `socket.io-client` | Native Protocol Client | `SocketIoClient`: RFC-6455 WebSocket + Engine.IO v4 open/ping-pong heartbeat, namespaces, auth, ACKs, exponential backoff reconnect, `disconnect()` | TCP + Linux OpenSSL TLS (`pn_linux_tls_*`) |
+| `firebase` | Native Auth/HTTP Bridge | Modular auth/firestore client configuration & REST/SDK bridging | `firebase-admin` blocked in client builds (`PING-E1306`) |
+| `razorpay` | External Checkout Adapter | Client checkout options/session flow | Server `new Razorpay({ key_secret })` blocked in client builds (`PING-E1306`) |
+| Pure JS/TS / CJS Libraries | Direct Package AOT (`js_aot.rs`) | Functions, closures, classes, loops/`switch`, `Map`/`Set`, pure-Rust `RegExp`, `Math`/`Object`/`Array`, transitive/circular modules | Differential parity tested vs `node` |
+| `prisma`, `mongoose`, `pg`, `firebase-admin` | Server-Only | Explicitly rejected in native client UI (`PING-E1306` / server-only diagnostic) | Stays on Next.js backend API routes |
+| DOM-only / `eval` Packages | `WebOnly` / Rejected | Classified by `resolver.rs`; unsupported browser DOM APIs report clear compile-time diagnostics | Zero hidden WebView fallback |

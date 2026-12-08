@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <netdb.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,6 +49,14 @@ typedef struct {
     const char *name;
     int32_t flags;
     PnSecretAttribute attributes[32];
+    int32_t reserved;
+    void *reserved1;
+    void *reserved2;
+    void *reserved3;
+    void *reserved4;
+    void *reserved5;
+    void *reserved6;
+    void *reserved7;
 } PnSecretSchema;
 
 typedef struct {
@@ -64,7 +73,15 @@ static const PnSecretSchema *pn_secret_schema(void) {
             {"service", 0}, /* SECRET_SCHEMA_ATTRIBUTE_STRING */
             {"account", 0},
             {NULL, 0}
-        }
+        },
+        0,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        NULL
     };
     return &schema;
 }
@@ -88,8 +105,9 @@ typedef struct {
 } PnLibSecret;
 
 static PnLibSecret g_secret = {0};
+static pthread_mutex_t g_secret_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static int pn_ensure_libsecret(char **err_out) {
+static int pn_ensure_libsecret_locked(char **err_out) {
     if (!g_secret.attempted) {
         g_secret.attempted = 1;
         g_secret.collection = "default";
@@ -118,7 +136,11 @@ int32_t pn_linux_secret_set(const char *service, const char *account, const char
         pn_set_err(err_out, "INVALID_ARGUMENT: Secret Service key must not be empty");
         return -1;
     }
-    if (pn_ensure_libsecret(err_out) != 0) return -1;
+    pthread_mutex_lock(&g_secret_mu);
+    if (pn_ensure_libsecret_locked(err_out) != 0) {
+        pthread_mutex_unlock(&g_secret_mu);
+        return -1;
+    }
 
     PnGError *gerr = NULL;
     char label[256];
@@ -140,8 +162,10 @@ int32_t pn_linux_secret_set(const char *service, const char *account, const char
                  (gerr && gerr->message) ? gerr->message : "keyring unavailable");
         pn_set_err(err_out, buf);
         if (gerr && g_secret.g_error_free) g_secret.g_error_free(gerr);
+        pthread_mutex_unlock(&g_secret_mu);
         return -1;
     }
+    pthread_mutex_unlock(&g_secret_mu);
     return 0;
 }
 
@@ -151,7 +175,11 @@ char *pn_linux_secret_get(const char *service, const char *account, int32_t *out
         pn_set_err(err_out, "INVALID_ARGUMENT: Secret Service key must not be empty");
         return NULL;
     }
-    if (pn_ensure_libsecret(err_out) != 0) return NULL;
+    pthread_mutex_lock(&g_secret_mu);
+    if (pn_ensure_libsecret_locked(err_out) != 0) {
+        pthread_mutex_unlock(&g_secret_mu);
+        return NULL;
+    }
 
     PnGError *gerr = NULL;
     char *val = g_secret.lookup_sync(
@@ -169,20 +197,27 @@ char *pn_linux_secret_get(const char *service, const char *account, int32_t *out
         pn_set_err(err_out, buf);
         if (g_secret.g_error_free) g_secret.g_error_free(gerr);
         if (val) g_secret.password_free(val);
+        pthread_mutex_unlock(&g_secret_mu);
         return NULL;
     }
     if (!val) {
+        pthread_mutex_unlock(&g_secret_mu);
         return NULL;
     }
     if (out_found) *out_found = 1;
     char *dup = pn_strdup(val);
     g_secret.password_free(val);
+    pthread_mutex_unlock(&g_secret_mu);
     return dup;
 }
 
 int32_t pn_linux_secret_remove(const char *service, const char *account, char **err_out) {
     if (!service || !account || !service[0] || !account[0]) return 0;
-    if (pn_ensure_libsecret(err_out) != 0) return -1;
+    pthread_mutex_lock(&g_secret_mu);
+    if (pn_ensure_libsecret_locked(err_out) != 0) {
+        pthread_mutex_unlock(&g_secret_mu);
+        return -1;
+    }
 
     PnGError *gerr = NULL;
     g_secret.clear_sync(
@@ -199,14 +234,20 @@ int32_t pn_linux_secret_remove(const char *service, const char *account, char **
                  gerr->message ? gerr->message : "keyring error");
         pn_set_err(err_out, buf);
         if (g_secret.g_error_free) g_secret.g_error_free(gerr);
+        pthread_mutex_unlock(&g_secret_mu);
         return -1;
     }
+    pthread_mutex_unlock(&g_secret_mu);
     return 0;
 }
 
 int32_t pn_linux_secret_clear_service(const char *service, char **err_out) {
     if (!service || !service[0]) return 0;
-    if (pn_ensure_libsecret(err_out) != 0) return -1;
+    pthread_mutex_lock(&g_secret_mu);
+    if (pn_ensure_libsecret_locked(err_out) != 0) {
+        pthread_mutex_unlock(&g_secret_mu);
+        return -1;
+    }
 
     PnGError *gerr = NULL;
     g_secret.clear_sync(
@@ -222,8 +263,10 @@ int32_t pn_linux_secret_clear_service(const char *service, char **err_out) {
                  gerr->message ? gerr->message : "keyring error");
         pn_set_err(err_out, buf);
         if (g_secret.g_error_free) g_secret.g_error_free(gerr);
+        pthread_mutex_unlock(&g_secret_mu);
         return -1;
     }
+    pthread_mutex_unlock(&g_secret_mu);
     return 0;
 }
 
@@ -267,8 +310,10 @@ typedef struct {
 } PnOpenSsl;
 
 static PnOpenSsl g_ssl = {0};
+static pthread_mutex_t g_ssl_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int pn_ensure_openssl(char **err_out) {
+    pthread_mutex_lock(&g_ssl_mu);
     if (!g_ssl.attempted) {
         g_ssl.attempted = 1;
         void *lib = dlopen("libssl.so.3", RTLD_LAZY | RTLD_LOCAL);
@@ -298,11 +343,132 @@ static int pn_ensure_openssl(char **err_out) {
             }
         }
     }
-    if (!g_ssl.available) {
+    int avail = g_ssl.available;
+    pthread_mutex_unlock(&g_ssl_mu);
+    if (!avail) {
         pn_set_err(err_out, "UNAVAILABLE: OpenSSL (libssl.so.3 / libssl.so.1.1) not installed for HTTPS TLS");
         return -1;
     }
     return 0;
+}
+
+typedef struct {
+    int fd;
+    void *ctx;
+    void *ssl;
+} PnTlsStream;
+
+void *pn_linux_tls_connect(const char *host, uint16_t port, uint64_t timeout_ms, char **err_out) {
+    if (!host || !host[0]) {
+        pn_set_err(err_out, "INVALID_ARGUMENT: Missing TLS host");
+        return NULL;
+    }
+    if (pn_ensure_openssl(err_out) != 0) return NULL;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(host, port_str, &hints, &res);
+    if (gai != 0 || !res) {
+        pn_set_err(err_out, "HARDWARE_ERROR: TLS DNS lookup failed");
+        return NULL;
+    }
+    int fd = -1;
+    for (struct addrinfo *it = res; it; it = it->ai_next) {
+        fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval tv;
+        uint64_t t = timeout_ms < 100 ? 100 : timeout_ms;
+        tv.tv_sec = (time_t)(t / 1000);
+        tv.tv_usec = (suseconds_t)((t % 1000) * 1000);
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, it->ai_addr, it->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        pn_set_err(err_out, "TIMEOUT: TLS TCP connect failed");
+        return NULL;
+    }
+    void *ctx = g_ssl.ctx_new(g_ssl.tls_client_method());
+    if (!ctx || g_ssl.set_default_verify(ctx) != 1) {
+        if (ctx) g_ssl.ctx_free(ctx);
+        close(fd);
+        pn_set_err(err_out, "HARDWARE_ERROR: Failed initializing TLS context");
+        return NULL;
+    }
+    g_ssl.set_verify(ctx, 1, NULL);
+    void *ssl = g_ssl.ssl_new(ctx);
+    if (!ssl) {
+        g_ssl.ctx_free(ctx);
+        close(fd);
+        return NULL;
+    }
+    g_ssl.set_fd(ssl, fd);
+    if (g_ssl.ctrl) g_ssl.ctrl(ssl, 55, 0, (void *)host);
+    if (g_ssl.set1_host && g_ssl.set1_host(ssl, host) != 1) {
+        g_ssl.ssl_free(ssl);
+        g_ssl.ctx_free(ctx);
+        close(fd);
+        pn_set_err(err_out, "HARDWARE_ERROR: TLS hostname verify setup failed");
+        return NULL;
+    }
+    if (g_ssl.connect(ssl) != 1) {
+        g_ssl.ssl_free(ssl);
+        g_ssl.ctx_free(ctx);
+        close(fd);
+        pn_set_err(err_out, "HARDWARE_ERROR: TLS handshake/certificate validation failed");
+        return NULL;
+    }
+    PnTlsStream *st = (PnTlsStream *)malloc(sizeof(PnTlsStream));
+    if (!st) {
+        g_ssl.ssl_free(ssl);
+        g_ssl.ctx_free(ctx);
+        close(fd);
+        return NULL;
+    }
+    st->fd = fd;
+    st->ctx = ctx;
+    st->ssl = ssl;
+    return st;
+}
+
+int32_t pn_linux_tls_write(void *handle, const uint8_t *buf, size_t len) {
+    PnTlsStream *st = (PnTlsStream *)handle;
+    if (!st || !st->ssl) return -1;
+    size_t sent = 0;
+    while (sent < len) {
+        int chunk = (int)((len - sent) > 16384 ? 16384 : (len - sent));
+        int n = g_ssl.write(st->ssl, buf + sent, chunk);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return (int32_t)sent;
+}
+
+int32_t pn_linux_tls_read(void *handle, uint8_t *buf, size_t len) {
+    PnTlsStream *st = (PnTlsStream *)handle;
+    if (!st || !st->ssl) return -1;
+    int r = g_ssl.read(st->ssl, buf, (int)len);
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
+    return r;
+}
+
+void pn_linux_tls_close(void *handle) {
+    PnTlsStream *st = (PnTlsStream *)handle;
+    if (!st) return;
+    if (st->ssl) {
+        if (g_ssl.shutdown) g_ssl.shutdown(st->ssl);
+        g_ssl.ssl_free(st->ssl);
+    }
+    if (st->ctx) g_ssl.ctx_free(st->ctx);
+    if (st->fd >= 0) close(st->fd);
+    free(st);
 }
 
 uint8_t *pn_linux_https_exchange(

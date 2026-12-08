@@ -1925,6 +1925,7 @@ mod tests {
 
     #[test]
     fn renders_layout_and_handles_button_hit_test() {
+        let _guard = crate::layout_test_guard();
         let mut engine = PingEngine::new(CounterApp, 800.0, 600.0);
         let btn_rect = engine.layout().unwrap().children[1].rect;
         assert!(btn_rect.width > 50.0);
@@ -2048,6 +2049,7 @@ mod tests {
 
     #[test]
     fn renders_responsive_grid_mx_auto_per_edge_borders_and_dividers() {
+        let _guard = crate::layout_test_guard();
         struct DashboardTestApp;
         impl NativeApp for DashboardTestApp {
             fn init_state(&self, _state: &mut StateStore) {}
@@ -2631,6 +2633,7 @@ mod tests {
 
     #[test]
     fn virtualization_100k_filter_sort_remove_variable_heights_and_focus() {
+        let _guard = crate::layout_test_guard();
         use pingnative_runtime::{
             NativeApp, StateStore, StateValue, VirtualItemBuilder, VirtualKind, VirtualSpec,
         };
@@ -2809,6 +2812,7 @@ mod tests {
 
     #[test]
     fn enterprise_crm_email_chat_hrm_workloads_and_memory_stability() {
+        let _guard = crate::layout_test_guard();
         use crate::c_abi::ErasedEngine;
         use pingnative_runtime::{
             EventId, NativeApp, RenderNode, StateStore, StateValue, VirtualItemBuilder,

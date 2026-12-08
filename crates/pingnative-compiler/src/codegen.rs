@@ -151,6 +151,11 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
     }
     let _ = writeln!(out, "}}");
 
+    if !ir.js_bundle.functions.is_empty() {
+        let _ = writeln!(out);
+        out.push_str(&crate::js_aot::emit_rust_js_bundle(&ir.js_bundle));
+    }
+
     let state_value_import = if out[body_start..].contains("StateValue") {
         ", StateValue"
     } else {
@@ -1651,6 +1656,82 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
                     emit_expr_value(arg, ir)
                 )
             }
+            LodashOpKind::CamelCase => format!(
+                "StateValue::Text(pingnative_runtime::web_apis::lodash_camel_case(&({}).to_string()))",
+                emit_expr_display(arg, ir)
+            ),
+            LodashOpKind::KebabCase => format!(
+                "StateValue::Text(pingnative_runtime::web_apis::lodash_kebab_case(&({}).to_string()))",
+                emit_expr_display(arg, ir)
+            ),
+            LodashOpKind::SnakeCase => format!(
+                "StateValue::Text(pingnative_runtime::web_apis::lodash_snake_case(&({}).to_string()))",
+                emit_expr_display(arg, ir)
+            ),
+            LodashOpKind::Truncate => {
+                let n = extra
+                    .first()
+                    .map(|e| emit_int_or_bool_expr_top(e, ir))
+                    .unwrap_or_else(|| "30".into());
+                format!(
+                    "StateValue::Text(pingnative_runtime::web_apis::lodash_truncate(&({}).to_string(), ({n}).max(0) as usize))",
+                    emit_expr_display(arg, ir)
+                )
+            }
+            LodashOpKind::Pick => {
+                let k = extra
+                    .first()
+                    .map(|e| emit_expr_value(e, ir))
+                    .unwrap_or_else(|| "StateValue::Null".into());
+                format!(
+                    "pingnative_runtime::web_apis::lodash_pick(&({}), &({k}))",
+                    emit_expr_value(arg, ir)
+                )
+            }
+            LodashOpKind::Omit => {
+                let k = extra
+                    .first()
+                    .map(|e| emit_expr_value(e, ir))
+                    .unwrap_or_else(|| "StateValue::Null".into());
+                format!(
+                    "pingnative_runtime::web_apis::lodash_omit(&({}), &({k}))",
+                    emit_expr_value(arg, ir)
+                )
+            }
+            LodashOpKind::GroupBy => {
+                let k = extra
+                    .first()
+                    .map(|e| emit_expr_display(e, ir))
+                    .unwrap_or_else(|| "\"\"".into());
+                format!(
+                    "pingnative_runtime::web_apis::lodash_group_by(&({}), &({k}).to_string())",
+                    emit_expr_value(arg, ir)
+                )
+            }
+            LodashOpKind::SortBy => {
+                let k = extra
+                    .first()
+                    .map(|e| emit_expr_display(e, ir))
+                    .unwrap_or_else(|| "\"\"".into());
+                format!(
+                    "pingnative_runtime::web_apis::lodash_sort_by(&({}), &({k}).to_string())",
+                    emit_expr_value(arg, ir)
+                )
+            }
+            LodashOpKind::Get => {
+                let p = extra
+                    .first()
+                    .map(|e| emit_expr_display(e, ir))
+                    .unwrap_or_else(|| "\"\"".into());
+                let d = extra
+                    .get(1)
+                    .map(|e| emit_expr_value(e, ir))
+                    .unwrap_or_else(|| "StateValue::Null".into());
+                format!(
+                    "pingnative_runtime::web_apis::lodash_get(&({}), &({p}).to_string(), {d})",
+                    emit_expr_value(arg, ir)
+                )
+            }
         },
         ExprIr::ZodSafeParse {
             schema_json,
@@ -1697,6 +1778,10 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
         }
         ExprIr::RandomUuid => "StateValue::Text(pingnative_runtime::web_apis::random_uuid_v4())".into(),
         ExprIr::EventValue => "state.event_value()".into(),
+        ExprIr::JsModuleCall { fn_id, args } => {
+            let arg_rs: Vec<String> = args.iter().map(|a| emit_expr_value(a, ir)).collect();
+            format!("__ping_js_fn_{fn_id}(&[{}])", arg_rs.join(", "))
+        }
         _ => format!("StateValue::Int({})", emit_int_or_bool_expr_top(expr, ir)),
     }
 }

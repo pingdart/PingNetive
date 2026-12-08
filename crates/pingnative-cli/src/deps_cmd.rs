@@ -37,10 +37,12 @@ pub fn run_deps_command(app_dir: &Path, sub_args: &[String], json: bool) -> Resu
                     })
                     .collect();
                 println!(
-                    "{{\"appDir\":{},\"tsAliases\":{},\"circularCycles\":{},\"summary\":{{\"aotCompatible\":{},\"nativeAdapter\":{},\"partial\":{},\"webOnly\":{},\"serverOnly\":{},\"unsupported\":{}}},\"packages\":[{}]}}",
+                    "{{\"appDir\":{},\"lockfile\":{},\"tsAliases\":{},\"circularCycles\":{},\"multiVersionPackages\":[{}],\"summary\":{{\"aotCompatible\":{},\"nativeAdapter\":{},\"partial\":{},\"webOnly\":{},\"serverOnly\":{},\"unsupported\":{}}},\"packages\":[{}]}}",
                     esc_json(&app_dir.display().to_string()),
+                    audit.lockfile.as_deref().map(esc_json).unwrap_or_else(|| "null".into()),
                     audit.ts_aliases_loaded,
                     audit.circular_chains.len(),
+                    audit.multi_version_packages.iter().map(|s| esc_json(s)).collect::<Vec<_>>().join(","),
                     audit.count_by(DepCompatClass::AotCompatible),
                     audit.count_by(DepCompatClass::NativeAdapter),
                     audit.count_by(DepCompatClass::PartiallyCompatible),
@@ -64,9 +66,11 @@ pub fn run_deps_command(app_dir: &Path, sub_args: &[String], json: bool) -> Resu
                     audit.count_by(DepCompatClass::Unsupported),
                 );
                 println!(
-                    "  TS Path Aliases: {} | Circular Cycles: {}",
+                    "  Lockfile: {} | TS Path Aliases: {} | Circular Cycles: {} | Multi-version: {}",
+                    audit.lockfile.as_deref().unwrap_or("none"),
                     audit.ts_aliases_loaded,
-                    audit.circular_chains.len()
+                    audit.circular_chains.len(),
+                    audit.multi_version_packages.len()
                 );
                 if audit.packages.is_empty() {
                     println!("  No external NPM dependencies declared or imported.");

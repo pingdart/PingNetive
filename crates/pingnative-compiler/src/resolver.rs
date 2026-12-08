@@ -49,6 +49,8 @@ pub struct DependencyAudit {
     pub packages: Vec<ResolvedPackage>,
     pub circular_chains: Vec<Vec<String>>,
     pub ts_aliases_loaded: usize,
+    pub lockfile: Option<String>,
+    pub multi_version_packages: Vec<String>,
 }
 
 impl DependencyAudit {
@@ -135,6 +137,50 @@ pub fn resolve_ts_alias(
         }
     }
     None
+}
+
+/// Walks upwards from `start_dir` to find the nearest app root directory containing `package.json` or `tsconfig.json`.
+pub fn find_app_root(start_dir: &Path) -> PathBuf {
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        if dir.join("package.json").is_file() || dir.join("tsconfig.json").is_file() {
+            return dir.to_path_buf();
+        }
+        cur = dir.parent();
+    }
+    start_dir.to_path_buf()
+}
+
+/// Resolves any relative path, TypeScript `@/*` alias, or `node_modules` package/subpath import
+/// using Node ESM/CJS `package.json` `exports`, `module`, `browser`, and `main` rules.
+pub fn resolve_module_specifier(
+    from_dir: &Path,
+    app_dir: &Path,
+    specifier: &str,
+    ts_paths: &TsPathConfig,
+) -> Option<(PathBuf, ModuleFormat)> {
+    if specifier.starts_with('.') {
+        let cand = from_dir.join(specifier);
+        let hit = probe_source_file(&cand)?;
+        let fmt = infer_format(&hit, &BTreeMap::new());
+        return Some((hit, fmt));
+    }
+    if let Some(hit) = resolve_ts_alias(app_dir, specifier, ts_paths) {
+        return Some((hit, ModuleFormat::TypeScript));
+    }
+    let pkg_name = normalize_package_name(specifier);
+    let sub = specifier
+        .strip_prefix(pkg_name)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_else(|| ".".to_string());
+    let pkg_dir = find_package_dir(from_dir, app_dir, pkg_name)?;
+    let raw = fs::read_to_string(pkg_dir.join("package.json")).ok()?;
+    let StateValue::Object(manifest) = parse_json(&raw).ok()? else {
+        return None;
+    };
+    let (ep, fmt) = resolve_pkg_entrypoint(&pkg_dir, &sub, &manifest);
+    ep.map(|p| (p, fmt))
 }
 
 fn probe_source_file(base: &Path) -> Option<PathBuf> {
@@ -509,6 +555,15 @@ pub fn audit_project_dependencies(app_dir: &Path) -> DependencyAudit {
 
         graph.insert(name.clone(), dependencies.clone());
 
+        let dom_only = entrypoint
+            .as_ref()
+            .and_then(|ep| fs::read_to_string(ep).ok())
+            .is_some_and(|src| {
+                src.contains("document.createElement")
+                    || src.contains("window.addEventListener")
+                    || src.contains("XMLHttpRequest")
+            });
+
         let (compat_class, adapter_engine, notes) = if let Some(spec) = lookup_native_adapter(&name)
         {
             if !hazards.is_empty() && spec.compat_class == DepCompatClass::AotCompatible {
@@ -530,17 +585,27 @@ pub fn audit_project_dependencies(app_dir: &Path) -> DependencyAudit {
                 None,
                 format!("Unsupported dynamic JS constructs: {}", hazards.join(", ")),
             )
-        } else if format == ModuleFormat::Esm || format == ModuleFormat::TypeScript {
+        } else if dom_only {
+            (
+                DepCompatClass::WebOnly,
+                None,
+                "Uses browser DOM APIs (document/window/XHR); runs on Web or requires native adapter.".to_string(),
+            )
+        } else if format == ModuleFormat::Esm
+            || format == ModuleFormat::TypeScript
+            || format == ModuleFormat::CommonJs
+        {
             (
                 DepCompatClass::AotCompatible,
                 Some("PingJS AOT Module Resolver".to_string()),
-                "Clean ESM/TypeScript package without dynamic eval hazards.".to_string(),
+                "Clean ESM/CommonJS/TypeScript package compiled via PingJS AOT.".to_string(),
             )
         } else if pkg_dir.is_some() {
             (
                 DepCompatClass::WebOnly,
                 None,
-                "CommonJS / DOM package with no registered native adapter; runs on Web or requires adapter.".to_string(),
+                "Browser DOM / unknown module format; runs on Web or requires native adapter."
+                    .to_string(),
             )
         } else {
             (
@@ -575,11 +640,68 @@ pub fn audit_project_dependencies(app_dir: &Path) -> DependencyAudit {
         });
     }
 
+    let lockfile = ["pnpm-lock.yaml", "package-lock.json", "yarn.lock"]
+        .into_iter()
+        .find(|f| app_dir.join(f).is_file())
+        .map(str::to_string);
+    let multi_version_packages = detect_nested_node_modules_versions(app_dir);
     let circular_chains = detect_cycles(&graph);
     DependencyAudit {
         packages: resolved,
         circular_chains,
         ts_aliases_loaded: ts_paths.paths.len(),
+        lockfile,
+        multi_version_packages,
+    }
+}
+
+fn detect_nested_node_modules_versions(app_dir: &Path) -> Vec<String> {
+    let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let nm_root = app_dir.join("node_modules");
+    if nm_root.is_dir() {
+        scan_nm_versions(&nm_root, &mut versions, 0);
+    }
+    versions
+        .into_iter()
+        .filter(|(_, vs)| vs.len() > 1)
+        .map(|(pkg, vs)| format!("{pkg} ({})", vs.into_iter().collect::<Vec<_>>().join(", ")))
+        .collect()
+}
+
+fn scan_nm_versions(nm_dir: &Path, out: &mut BTreeMap<String, BTreeSet<String>>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(nm_dir) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if name.starts_with('@') {
+            scan_nm_versions(&p, out, depth);
+            continue;
+        }
+        let pkg_json = p.join("package.json");
+        if pkg_json.is_file() {
+            if let Ok(raw) = fs::read_to_string(&pkg_json) {
+                if let Ok(StateValue::Object(m)) = parse_json(&raw) {
+                    if let (Some(n), Some(v)) = (m.get("name"), m.get("version")) {
+                        out.entry(n.display()).or_default().insert(v.display());
+                    }
+                }
+            }
+        }
+        let nested_nm = p.join("node_modules");
+        if nested_nm.is_dir() {
+            scan_nm_versions(&nested_nm, out, depth + 1);
+        }
     }
 }
 

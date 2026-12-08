@@ -1,39 +1,20 @@
-# Native Adapters Specification (`PingBridge`)
+# Native Adapters & Security Guarantees (`Phase 13.2`)
 
-This document describes how supported NPM public APIs map onto PingNative's native engine internals (`crates/pingnative-compiler/src/adapters.rs`, `parser.rs`, and `crates/pingnative-runtime/src/web_apis.rs`).
+`PingBridge` (`crates/pingnative-compiler/src/adapters.rs`, `crates/pingnative-runtime/src/lib.rs`, `web_apis.rs`, `native.rs`, `socketio.rs`) binds standard NPM package APIs to native Rust implementations without any embedded JavaScript runtime.
 
----
+## Adapter Implementation Summary
 
-## 1. `axios` -> Native HTTP Client
+- **HTTP (`axios`)**: `http_fetch_detailed` + `HttpResponseDetails` in `native.rs`, wired through `resolve_async_full` and `StateStore::native_call_async_chained`, populate response `headers`, support request/response interceptors, map HTTP 4xx/5xx statuses to `AxiosError` (`ERR_BAD_REQUEST`, `ERR_BAD_RESPONSE`), and surface aborted requests as `ERR_CANCELED`. Verified by `axios_preserves_headers_and_4xx_error_semantics`.
+- **State (`zustand`)**: Supports shared store identity, partial object merging in `set`, selectors, `subscribe` notifications, and binary delta updates (`BinOp::Sub`).
+- **Validation (`zod`)**: `web_apis.rs` validates nested objects, `array`, `enum`, `literal`, `union`, `nullable`, `default`, `url`, `uuid`, and `regex` backed by pure-Rust `js_regex_test` / `js_regex_match`, producing structured `error.issues` arrays.
+- **Forms (`react-hook-form`)**: `parser.rs` & runtime support `useForm`, `{...register(name, rules)}` attribute spreading, `watch`, validation `formState.errors`, and deferred `<form>` `handleSubmit`.
+- **Utilities (`lodash` / `lodash-es`)**: Native helpers cover `camelCase`, `kebabCase`, `snakeCase`, `truncate`, `pick`, `omit`, `groupBy`, `sortBy`, `get`, alongside direct AOT compilation of pure JS/TS helpers.
+- **Icons (`react-icons` / `lucide-react`)**: `extract_icon_svg_from_file` extracts authentic SVG paths/shapes from installed `GenIcon` and `createLucideIcon` sources in `node_modules`.
+- **Animations (`framer-motion`)**: `ActiveMotion` + `advance_animations` drive real `initial` -> `animate` frame transitions on native UI elements.
+- **Real-Time (`socket.io-client`)**: `crates/pingnative-runtime/src/socketio.rs` implements a persistent pure-Rust `SocketIoClient` (RFC-6455 WebSocket + Engine.IO v4 handshake, ping/pong heartbeat, namespace/auth connection, ACK roundtrips, outbox gating on `st.connected`, exponential backoff reconnect, and clean `disconnect()`). Verified by `live_socketio_handshake_heartbeat_events_ack_and_reconnect` and `rfc6455_accept_key_matches_standard_vector`.
 
-* **Developer code preserved:** `import axios from "axios";` or `const api = axios.create({ baseURL: "https://api.example.com" });`
-* **Lowered operations:** `axios.get`, `axios.post`, `axios.put`, `axios.patch`, `axios.delete`, plus relative endpoint calls on `api.*` instances with `baseURL`.
-* **Runtime envelope (`web_apis::axios_response_object`):** Wraps decoded responses as `{ status, statusText, ok, headers, data }` so `response.data` and `response.status` behave consistently across Web and Native AOT (`resolve_async_full` + `native_call_async_chained`).
-* **Engine path:** OS-native HTTPS TLS (`WinHTTP` on Windows, `NSURLSession` on Apple, `libssl` TLS on Linux, `HttpURLConnection` on Android).
+## Security & OS Integration
 
-## 2. `zod` -> Zero-JS Schema Validation
-
-* **Developer code preserved:** `import { z } from "zod";` and `const schema = z.object({ ... });`
-* **Supported chain modifiers:** `z.string().min(n).max(n).email().optional()`, `z.number().min(n).max(n).optional()`, `z.boolean().optional()`, `z.object({ ... })`, `.safeParse(value)`, and `.parse(value)`.
-* **Runtime engine (`web_apis::zod_safe_parse_json_spec`):** Evaluates JSON-compiled schema descriptors directly in Rust, returning `{ success, data, error }`.
-
-## 3. `zustand` -> Native Reactive `StateStore`
-
-* **Developer code preserved:** `import { create } from "zustand";` and `const useStore = create((set) => ({ ... }));`
-* **Consumption:** Both `const { count, inc } = useStore()` destructuring and selector calls (`useStore((s) => s.count)`, `useStore((s) => s.inc)`) bind fields directly to `StateHookIr` slots and actions (`set((s) => ({ ... }))`, `set({ ... })`) directly to `HandlerActionIr::SetState` event handlers.
-
-## 4. `lodash` / `lodash-es` -> Rust Collection & String Helpers
-
-* **Developer code preserved:** `import _ from "lodash";` or named imports (`import { uniq, capitalize } from "lodash-es";`).
-* **Lowered methods:** `uniq`, `compact`, `flatten`, `chunk`, `capitalize`, `clamp` compile directly to `ExprIr::LodashOp` backed by `pingnative_runtime::web_apis::lodash_*`. Unsupported dynamic methods (`_.template`, `_.mixin`) emit `PING-E1304`.
-
-## 5. `react-icons/*` & `lucide-react` -> `DrawSvg` Vector Primitives
-
-* **Developer code preserved:** `import { FaHome } from "react-icons/fa";` and `<FaHome size={20} color="#2563EB" />`.
-* **Lowered output (`adapters::react_icon_svg_markup`):** Emits native `JsxNodeIr { tag: "svg", svg_markup }` rendered natively via Direct2D, CoreGraphics, Cairo, and Android Canvas with zero JS bundle or icon-font runtime dependency.
-
-## 6. `framer-motion` (`partial`), `react-hook-form` (`partial`), `socket.io-client` (`partial`), `firebase` (`partial`), `razorpay` (`partial`)
-
-* **`framer-motion`:** `<motion.div>` / `<motion.button>` structural elements lower directly to native containers while animation interpolation parity is expanded incrementally.
-* **`socket.io-client`:** Engine.IO v4 / Socket.IO v4 packet codec (`SocketIoPacket::encode_event` / `decode`) is verified in `pingnative-runtime`; persistent background `io()` connection loops are slated for Phase 13.2.
-* **`react-hook-form`, `firebase`, `razorpay`:** Registered in `ADAPTER_REGISTRY` with explicit `pingnative deps inspect <pkg>` metadata and Next.js server vs native client separation.
+- **OS CSPRNG (`crypto.randomUUID()`)**: `fill_os_csprng_bytes` in `web_apis.rs` calls `BCryptGenRandom` (`bcrypt.dll`, `BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x0000_0002`) on Windows and reads `/dev/urandom` on Unix.
+- **Client Secret Protection (`PING-E1306`)**: Importing `firebase-admin` or passing `key_secret` into `new Razorpay({ key_secret })` in client-compiled bundles emits diagnostic `PING-E1306` so server credentials never compile into native binaries.
+- **Linux Keyring & TLS**: `crates/pingnative-runtime/src/linux_services.c` fixes `PnSecretSchema` (`reserved` + `reserved1..7` fields) and exports `pn_linux_tls_connect`/`write`/`read`/`close` using OpenSSL for `wss://` Socket.IO connections.

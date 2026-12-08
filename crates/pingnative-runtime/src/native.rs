@@ -440,11 +440,15 @@ impl NativeRuntime {
             );
             self.last_error = Some(err_msg.clone());
             self.last_status = format!("{}.{}:error", entry.module, entry.method);
-            Some((
-                entry.target_slot,
-                entry.on_reject_event,
-                StateValue::Text(err_msg),
-            ))
+            let final_err_val = if entry.module == "fetch"
+                && entry.method == "axios"
+                && matches!(&value, StateValue::Object(m) if m.contains_key("isAxiosError"))
+            {
+                value
+            } else {
+                StateValue::Text(err_msg)
+            };
+            Some((entry.target_slot, entry.on_reject_event, final_err_val))
         }
     }
 
@@ -2560,6 +2564,15 @@ pub fn parse_http_request_arg(arg: &str) -> HttpRequestSpec {
     }
 }
 
+/// Detailed HTTP response carrying status code, headers map, and body bytes (`axios` / `fetch`).
+#[derive(Debug, Clone)]
+pub struct HttpResponseDetails {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: std::collections::BTreeMap<String, StateValue>,
+    pub body: Vec<u8>,
+}
+
 /// Executes an HTTP/HTTPS request and returns response UTF-8 text.
 /// Uses WinHTTP (OS certificate store + TLS) for HTTPS on Windows and std TCP HTTP/1.1 for local/plain HTTP.
 pub fn http_fetch_arg(arg: &str) -> Result<String, String> {
@@ -2567,13 +2580,27 @@ pub fn http_fetch_arg(arg: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Executes an HTTP/HTTPS request and returns raw response bytes (shared by `fetch` and image caching).
+/// Executes an HTTP/HTTPS request and returns raw response bytes (rejects 4xx/5xx as Err).
 pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
+    let resp = http_fetch_detailed(arg)?;
+    if resp.status >= 400 {
+        let redacted =
+            crate::security::redact_sensitive_for_log(String::from_utf8_lossy(&resp.body).trim());
+        return Err(format!("HTTP {}: {redacted}", resp.status));
+    }
+    Ok(resp.body)
+}
+
+/// Executes an HTTP/HTTPS request and preserves full status, headers map, and body (even on 4xx/5xx).
+pub fn http_fetch_detailed(arg: &str) -> Result<HttpResponseDetails, String> {
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
 
     let spec = parse_http_request_arg(arg);
+    if spec.url.trim().is_empty() {
+        return Err("CANCELLED: Empty URL or aborted request".into());
+    }
     let url = spec.url.as_str();
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
@@ -2599,18 +2626,24 @@ pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
     if https {
         #[cfg(target_os = "windows")]
         {
-            return win32::winhttp_fetch_bytes(&spec, host, port, &path, true);
+            return win32::winhttp_fetch_detailed(&spec, host, port, &path, true);
         }
         #[cfg(target_os = "macos")]
         {
             let _ = (host, port, path);
-            return macos::urlsession_fetch(&spec);
+            let body = macos::urlsession_fetch(&spec)?;
+            return Ok(HttpResponseDetails {
+                status: 200,
+                status_text: "OK".into(),
+                headers: BTreeMap::new(),
+                body,
+            });
         }
         #[cfg(target_os = "linux")]
         {
             let raw_req = build_raw_http_request(&spec, host_port, &path);
             let raw_resp = linux::https_exchange(host, port, raw_req.as_bytes(), spec.timeout_ms)?;
-            return parse_raw_http_response(&raw_resp);
+            return parse_raw_http_response_detailed(&raw_resp);
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
@@ -2645,7 +2678,7 @@ pub fn http_fetch_bytes(arg: &str) -> Result<Vec<u8>, String> {
         }
     })?;
 
-    parse_raw_http_response(&raw)
+    parse_raw_http_response_detailed(&raw)
 }
 
 fn build_raw_http_request(spec: &HttpRequestSpec, host_port: &str, path: &str) -> String {
@@ -2675,7 +2708,7 @@ fn build_raw_http_request(spec: &HttpRequestSpec, host_port: &str, path: &str) -
     req
 }
 
-fn parse_raw_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
+fn parse_raw_http_response_detailed(raw: &[u8]) -> Result<HttpResponseDetails, String> {
     let split_pos = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -2695,18 +2728,48 @@ fn parse_raw_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
     }) {
         body = decode_chunked_body(&body);
     }
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(500);
-    if status >= 400 {
-        let redacted =
-            crate::security::redact_sensitive_for_log(String::from_utf8_lossy(&body).trim());
-        return Err(format!("HTTP {status}: {redacted}"));
+    let status_text = status_line
+        .split_whitespace()
+        .skip(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut headers = std::collections::BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(
+                k.trim().to_ascii_lowercase(),
+                StateValue::Text(v.trim().to_string()),
+            );
+        }
     }
-    Ok(body)
+    Ok(HttpResponseDetails {
+        status,
+        status_text: if status_text.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            status_text
+        },
+        headers,
+        body,
+    })
+}
+
+#[cfg(test)]
+fn parse_raw_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let resp = parse_raw_http_response_detailed(raw)?;
+    if resp.status >= 400 {
+        let redacted =
+            crate::security::redact_sensitive_for_log(String::from_utf8_lossy(&resp.body).trim());
+        return Err(format!("HTTP {}: {redacted}", resp.status));
+    }
+    Ok(resp.body)
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
@@ -3461,13 +3524,13 @@ mod win32 {
         Ok(bytes)
     }
 
-    pub fn winhttp_fetch_bytes(
+    pub fn winhttp_fetch_detailed(
         spec: &super::HttpRequestSpec,
         host: &str,
         port: u16,
         path: &str,
         https: bool,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<super::HttpResponseDetails, String> {
         let method = spec.method.as_str();
         let req_body = spec.body.as_str();
         let timeout_ms = spec.timeout_ms.min(i32::MAX as u64) as i32;
@@ -3685,12 +3748,16 @@ mod win32 {
             let _ = close_handle(conn);
             let _ = close_handle(session);
 
-            if status >= 400 {
-                let body =
-                    crate::security::redact_sensitive_for_log(String::from_utf8_lossy(&out).trim());
-                return Err(format!("HTTP {status}: {body}"));
-            }
-            Ok(out)
+            Ok(super::HttpResponseDetails {
+                status: status as u16,
+                status_text: if (200..300).contains(&status) {
+                    "OK".into()
+                } else {
+                    format!("HTTP {status}")
+                },
+                headers: std::collections::BTreeMap::new(),
+                body: out,
+            })
         }
     }
 
@@ -5449,6 +5516,80 @@ mod tests {
         assert!(err.starts_with("HTTP 401:"));
         assert!(!err.contains("my.secret.jwt"));
         assert!(!err.contains("topsecret"));
+    }
+
+    #[test]
+    fn axios_preserves_headers_and_4xx_error_semantics() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+        let port = listener.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /ok") {
+                    assert!(req.contains("x-api-key: key-99"));
+                    let resp = "HTTP/1.1 200 OK\r\nX-Trace-Id: trace-77\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true,\"user\":\"Ravindra\"}";
+                    s.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"missing\"}";
+                    s.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let mut store = crate::StateStore::new();
+        store.init_slot(0, StateValue::Null);
+        let ok_arg = format!(
+            "{{\"url\":\"http://127.0.0.1:{port}/ok\",\"method\":\"GET\",\"headers\":{{\"x-api-key\":\"key-99\"}}}}"
+        );
+        store.native_call_async_chained("fetch", "axios", &ok_arg, 0, None, Some(99));
+        let ok_res = store.get(0);
+        assert_eq!(ok_res.get_prop("status"), StateValue::Int(200));
+        assert_eq!(
+            ok_res.get_prop("headers").get_prop("x-trace-id"),
+            StateValue::Text("trace-77".into())
+        );
+        assert_eq!(
+            ok_res.get_prop("data").get_prop("user"),
+            StateValue::Text("Ravindra".into())
+        );
+
+        let err_arg = format!("{{\"url\":\"http://127.0.0.1:{port}/missing\",\"method\":\"GET\"}}");
+        store.native_call_async_chained("fetch", "axios", &err_arg, 0, None, Some(99));
+        let err_res = store.get(0);
+        assert_eq!(err_res.get_prop("isAxiosError"), StateValue::Bool(true));
+        assert_eq!(err_res.get_prop("status"), StateValue::Int(404));
+        assert_eq!(
+            err_res.get_prop("code"),
+            StateValue::Text("ERR_BAD_REQUEST".into())
+        );
+        assert_eq!(
+            err_res
+                .get_prop("response")
+                .get_prop("data")
+                .get_prop("error"),
+            StateValue::Text("missing".into())
+        );
+
+        store.native_call_async_chained(
+            "fetch",
+            "axios",
+            r#"{"url":"http://127.0.0.1:1/cancelled","cancelled":true}"#,
+            0,
+            None,
+            Some(99),
+        );
+        assert_eq!(
+            store.get(0).get_prop("code"),
+            StateValue::Text("ERR_CANCELED".into())
+        );
+
+        h.join().unwrap();
     }
 
     #[cfg(target_os = "linux")]

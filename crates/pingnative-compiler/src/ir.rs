@@ -44,6 +44,15 @@ pub enum LodashOpKind {
     Chunk,
     Capitalize,
     Clamp,
+    CamelCase,
+    KebabCase,
+    SnakeCase,
+    Truncate,
+    Pick,
+    Omit,
+    GroupBy,
+    SortBy,
+    Get,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +147,10 @@ pub enum ExprIr {
     RandomUuid,
     RouterProp(RouterPropKind),
     EventValue,
+    JsModuleCall {
+        fn_id: usize,
+        args: Vec<ExprIr>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +316,7 @@ pub struct ComponentIr {
     pub refs: Vec<RefHookIr>,
     pub effects: Vec<EffectIr>,
     pub events: Vec<EventHandlerIr>,
+    pub js_bundle: crate::js_aot::JsAotBundle,
     pub root: JsxNodeIr,
 }
 
@@ -600,6 +614,11 @@ pub fn offset_expr_slots(expr: &mut ExprIr, offset: usize) {
                 if let TextSegmentIr::Expr(e) = seg {
                     offset_expr_slots(e, offset);
                 }
+            }
+        }
+        ExprIr::JsModuleCall { args, .. } => {
+            for a in args {
+                offset_expr_slots(a, offset);
             }
         }
     }

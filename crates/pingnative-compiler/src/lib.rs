@@ -4,6 +4,7 @@ pub mod adapters;
 pub mod codegen;
 pub mod interpreter;
 pub mod ir;
+pub mod js_aot;
 pub mod lexer;
 pub mod parser;
 pub mod resolver;
@@ -1340,5 +1341,338 @@ export default function BadServer() {
 "#;
         let err_prisma = compile_tsx(prisma_tsx).unwrap_err();
         assert_eq!(err_prisma.code, "PING-E1303");
+
+        let fb_admin_tsx = r#"
+import admin from "firebase-admin";
+export default function BadAdmin() {
+  return <div>bad</div>;
+}
+"#;
+        let err_fb = compile_tsx(fb_admin_tsx).unwrap_err();
+        assert_eq!(err_fb.code, "PING-E1306");
+
+        let rzp_secret_tsx = r#"
+import Razorpay from "razorpay";
+export default function BadRzp() {
+  const client = new Razorpay({ key_id: "rzp_test_1", key_secret: "secret_123" });
+  return <div>bad</div>;
+}
+"#;
+        let err_rzp = compile_tsx(rzp_secret_tsx).unwrap_err();
+        assert_eq!(err_rzp.code, "PING-E1306");
+    }
+
+    #[test]
+    fn compiles_arbitrary_node_modules_js_and_cjs_packages_with_node_parity() {
+        let tmp =
+            std::env::temp_dir().join(format!("pingnative_js_aot_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("app")).unwrap();
+        std::fs::create_dir_all(tmp.join("node_modules/acme-slugify")).unwrap();
+        std::fs::create_dir_all(tmp.join("node_modules/billing-calc")).unwrap();
+        std::fs::create_dir_all(tmp.join("node_modules/react-icons/fa")).unwrap();
+        std::fs::create_dir_all(tmp.join("node_modules/lucide-react/dist/esm/icons")).unwrap();
+
+        std::fs::write(
+            tmp.join("package.json"),
+            r#"{"name":"parity-app","dependencies":{"acme-slugify":"1.0.0","billing-calc":"2.1.0","react-icons":"5.0.0","lucide-react":"0.400.0"}}"#,
+        )
+        .unwrap();
+
+        // Arbitrary ESM package with transitive re-export, RegExp literal, switch, for..of, closures
+        std::fs::write(
+            tmp.join("node_modules/acme-slugify/package.json"),
+            r#"{"name":"acme-slugify","version":"1.0.0","type":"module","exports":{".":{"import":"./index.mjs"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("node_modules/acme-slugify/rules.mjs"),
+            r#"
+export function cleanSep(mode) {
+  switch (mode) {
+    case "snake": return "_";
+    case "dot": return ".";
+    default: return "-";
+  }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("node_modules/acme-slugify/index.mjs"),
+            r#"
+import { cleanSep } from "./rules.mjs";
+export function slugify(text, { mode = "dash" } = {}) {
+  const sep = cleanSep(mode);
+  const words = text.trim().toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ");
+  let out = [];
+  for (const w of words) {
+    if (w.length > 0) out.push(w);
+  }
+  return out.join(sep);
+}
+"#,
+        )
+        .unwrap();
+
+        // Arbitrary CommonJS package with require("./tax.cjs"), loops, Map/Set, Math, Object.entries
+        std::fs::write(
+            tmp.join("node_modules/billing-calc/package.json"),
+            r#"{"name":"billing-calc","version":"2.1.0","main":"./index.cjs"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("node_modules/billing-calc/tax.cjs"),
+            r#"
+module.exports.computeTax = function(subtotal, ratePct = 18) {
+  return Math.round((subtotal * ratePct) / 100);
+};
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("node_modules/billing-calc/index.cjs"),
+            r#"
+const { computeTax } = require("./tax.cjs");
+module.exports.invoiceTotal = function(prices) {
+  const seen = new Set(prices);
+  let sub = 0;
+  for (let i = 0; i < prices.length; i++) {
+    sub += prices[i];
+  }
+  const tax = computeTax(sub, 10);
+  return `${sub + tax}:${seen.size}`;
+};
+"#,
+        )
+        .unwrap();
+
+        // Real node_modules icon geometry for react-icons & lucide-react
+        std::fs::write(
+            tmp.join("node_modules/react-icons/package.json"),
+            r#"{"name":"react-icons","version":"5.0.0","main":"./lib/index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("node_modules/react-icons/fa/package.json"),
+            r#"{"name":"react-icons/fa","sideEffects":false,"module":"./index.mjs"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("node_modules/react-icons/fa/index.mjs"),
+            r#"
+export function FaRocket(props) {
+  return GenIcon({"tag":"svg","attr":{"viewBox":"0 0 512 512"},"child":[{"tag":"path","attr":{"d":"M42 42 L256 12 Z"}}]})(props);
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("node_modules/lucide-react/package.json"),
+            r#"{"name":"lucide-react","version":"0.400.0","module":"./dist/esm/lucide-react.js"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.join("node_modules/lucide-react/dist/esm")).unwrap();
+        std::fs::write(
+            tmp.join("node_modules/lucide-react/dist/esm/lucide-react.js"),
+            r#"export * from "./icons/camera.js";"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("node_modules/lucide-react/dist/esm/icons/camera.js"),
+            r#"const __iconNode = [["path", { d: "M2 7 L12 3 L22 7 Z", key: "k1" }], ["circle", { cx: "12", cy: "13", r: "3", key: "k2" }]];
+export const Camera = createLucideIcon("Camera", __iconNode);"#,
+        )
+        .unwrap();
+
+        let page_path = tmp.join("app/page.tsx");
+        std::fs::write(
+            &page_path,
+            r##"
+import { slugify } from "acme-slugify";
+import { invoiceTotal } from "billing-calc";
+import { FaRocket } from "react-icons/fa";
+import { Camera } from "lucide-react";
+
+export default function ParityPage() {
+  const s = slugify("  Hello PingNative 2026! ", { mode: "snake" });
+  const inv = invoiceTotal([100, 100, 50]);
+  return (
+    <div className="p-4 flex flex-col gap-2">
+      <p>Slug: {s}</p>
+      <p>Inv: {inv}</p>
+      <FaRocket size={24} color="#E11D48" />
+      <Camera size={24} color="#0F172A" />
+    </div>
+  );
+}
+"##,
+        )
+        .unwrap();
+
+        let ir =
+            compile_tsx_file_for_target(&page_path, pingnative_runtime::CompileTarget::Windows)
+                .expect("arbitrary node_modules packages should compile cleanly");
+        assert!(
+            !ir.js_bundle.functions.is_empty(),
+            "JS AOT bundle should contain compiled package functions"
+        );
+        let rust_code = emit_rust_module(&ir);
+        assert!(rust_code.contains("__ping_js_fn_"));
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let tree = host.tree();
+        let native_slug = tree.children[0].text.as_deref().unwrap_or("");
+        let native_inv = tree.children[1].text.as_deref().unwrap_or("");
+        assert_eq!(native_slug, "Slug: hello_pingnative_2026");
+        assert_eq!(native_inv, "Inv: 275:2");
+
+        // Verify authentic node_modules SVG trees were compiled rather than generic placeholders
+        let rocket_svg = tree.children[2].svg_markup.as_deref().unwrap_or("");
+        let cam_svg = tree.children[3].svg_markup.as_deref().unwrap_or("");
+        assert!(rocket_svg.contains("M42 42 L256 12 Z"));
+        assert!(rocket_svg.contains("0 0 512 512"));
+        assert!(cam_svg.contains("M2 7 L12 3 L22 7 Z"));
+        assert!(cam_svg.contains(r#"circle cx="12""#) || cam_svg.contains("cx=\"12\""));
+
+        // Differential Node.js execution check against the exact same node_modules files
+        if let Ok(out) = std::process::Command::new("node")
+            .current_dir(&tmp)
+            .args([
+                "--input-type=module",
+                "-e",
+                r#"
+import { createRequire } from 'module';
+const require = createRequire(import.meta.url);
+import { slugify } from './node_modules/acme-slugify/index.mjs';
+const { invoiceTotal } = require('./node_modules/billing-calc/index.cjs');
+console.log(JSON.stringify({
+  slug: 'Slug: ' + slugify('  Hello PingNative 2026! ', { mode: 'snake' }),
+  inv: 'Inv: ' + invoiceTotal([100, 100, 50]),
+}));
+"#,
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let parsed = pingnative_runtime::json::parse_json(stdout.trim()).unwrap();
+                assert_eq!(parsed.get_prop("slug").display(), native_slug);
+                assert_eq!(parsed.get_prop("inv").display(), native_inv);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verifies_expanded_zod_rhf_motion_and_axios_http_semantics() {
+        let tsx = r#"
+import { useState } from "react";
+import { useForm } from "react-hook-form";
+import { z } from "zod";
+import { motion } from "framer-motion";
+import _ from "lodash";
+
+const schema = z.object({
+  role: z.enum(["admin", "user"]),
+  tags: z.array(z.string().min(2)),
+  nickname: z.string().default("anon"),
+});
+
+export default function ExpandedAdaptersScreen() {
+  const [submitted, setSubmitted] = useState("no");
+  const { register, handleSubmit, watch, formState: { errors } } = useForm({
+    defaultValues: { email: "" },
+  });
+  const onValid = () => setSubmitted("yes");
+  const emailWatch = watch("email");
+  const zOk = schema.safeParse({ role: "admin", tags: ["rust", "aot"] });
+  const zErr = schema.safeParse({ role: "guest", tags: ["x"] });
+  const kebab = _.kebabCase("PingNativeEngine");
+
+  return (
+    <motion.div
+      className="p-4 flex flex-col gap-2"
+      initial={{ opacity: 0, y: 20 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.2 }}
+    >
+      <p>Kebab: {kebab}</p>
+      <p>ZodOk: {zOk.data.nickname} | ErrIssues: {zErr.error.issues.length}</p>
+      <form onSubmit={handleSubmit(onValid)}>
+        <input {...register("email", { required: true, minLength: 5 })} />
+        <p>Err: {errors.email}</p>
+        <p>Watch: {emailWatch} | Submitted: {submitted}</p>
+        <button type="submit">Submit</button>
+      </form>
+    </motion.div>
+  );
+}
+"#;
+        let ir = compile_tsx_for_target(tsx, pingnative_runtime::CompileTarget::Windows)
+            .expect("expanded adapters TSX should compile");
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+
+        // Initial render: Framer Motion should start at opacity 0.0 and margin.top 20.0
+        {
+            let t0 = host.tree();
+            assert!((t0.style.opacity - 0.0).abs() < 0.05);
+            assert!((t0.style.margin.top - 20.0).abs() < 0.5);
+            assert_eq!(
+                t0.children[0].text.as_deref(),
+                Some("Kebab: ping-native-engine")
+            );
+            assert_eq!(
+                t0.children[1].text.as_deref(),
+                Some("ZodOk: anon | ErrIssues: 2")
+            );
+        }
+
+        // Advance Framer Motion halfway (100ms of 200ms) -> interpolates opacity & margin.top
+        assert!(host.advance_animations(100));
+        {
+            let t_mid = host.tree();
+            assert!(t_mid.style.opacity > 0.2 && t_mid.style.opacity < 0.8);
+            assert!((t_mid.style.margin.top - 10.0).abs() < 0.5);
+        }
+
+        // Complete animation (remaining 100ms) -> reaches final animate styles
+        assert!(host.advance_animations(100));
+        {
+            let t_end = host.tree();
+            assert!((t_end.style.opacity - 1.0).abs() < 0.05);
+            assert!((t_end.style.margin.top - 0.0).abs() < 0.5);
+        }
+
+        // Submit empty RHF form -> fails validation & populates errors.email
+        let submit_ev = host.tree().children[2].children[3]
+            .on_click
+            .expect("submit button event");
+        assert!(host.trigger(submit_ev));
+        assert_eq!(
+            host.tree().children[2].children[1].text.as_deref(),
+            Some("Err: email is required")
+        );
+        assert_eq!(
+            host.tree().children[2].children[2].text.as_deref(),
+            Some("Watch:  | Submitted: no")
+        );
+
+        // Populate email input and submit -> clears error & runs onValid
+        let change_ev = host.tree().children[2].children[0]
+            .on_change
+            .expect("input change");
+        host.state.event_text = "dev@pingnative.dev".into();
+        assert!(host.trigger(change_ev));
+        assert!(host.trigger(submit_ev));
+        assert_eq!(
+            host.tree().children[2].children[1].text.as_deref(),
+            Some("Err: ")
+        );
+        assert_eq!(
+            host.tree().children[2].children[2].text.as_deref(),
+            Some("Watch: dev@pingnative.dev | Submitted: yes")
+        );
     }
 }

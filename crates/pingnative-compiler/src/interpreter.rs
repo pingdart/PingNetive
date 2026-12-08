@@ -29,7 +29,7 @@ impl IrNativeApp {
         route_paths: &[String],
         active_route: Option<&str>,
     ) -> RenderNode {
-        let mut env = EvalEnv::default();
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
         build_render_node(
             &self.ir.root,
             state,
@@ -43,9 +43,17 @@ impl IrNativeApp {
 #[derive(Default)]
 struct EvalEnv {
     bindings: Vec<(String, StateValue)>,
+    js_bundle: Option<std::sync::Arc<crate::js_aot::JsAotBundle>>,
 }
 
 impl EvalEnv {
+    fn with_bundle(bundle: &crate::js_aot::JsAotBundle) -> Self {
+        Self {
+            bindings: Vec::new(),
+            js_bundle: Some(std::sync::Arc::new(bundle.clone())),
+        }
+    }
+
     fn get(&self, name: &str) -> Option<&StateValue> {
         self.bindings
             .iter()
@@ -65,7 +73,7 @@ impl EvalEnv {
 
 impl NativeApp for IrNativeApp {
     fn init_state(&self, state: &mut StateStore) {
-        let mut env = EvalEnv::default();
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
         for r in &self.ir.refs {
             let init_val = match &r.initial_expr {
                 Some(expr) => eval_expr_env(expr, state, &mut env),
@@ -83,7 +91,7 @@ impl NativeApp for IrNativeApp {
     }
 
     fn render(&self, state: &StateStore) -> RenderNode {
-        let mut env = EvalEnv::default();
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
         build_render_node(&self.ir.root, state, &mut env, None, None)
     }
 
@@ -95,13 +103,13 @@ impl NativeApp for IrNativeApp {
             .find(|e| e.id == event.0)
             .map(|e| e.actions.clone())
         {
-            let mut env = EvalEnv::default();
+            let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
             exec_actions(&actions, state, &mut env);
         }
     }
 
     fn sync_effects(&mut self, state: &mut StateStore) {
-        let mut env = EvalEnv::default();
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
         for eff in &self.ir.effects {
             let evaluated_deps = eff.deps.as_ref().map(|list| {
                 list.iter()
@@ -119,7 +127,7 @@ impl NativeApp for IrNativeApp {
     }
 
     fn unmount_effects(&mut self, state: &mut StateStore) {
-        let mut env = EvalEnv::default();
+        let mut env = EvalEnv::with_bundle(&self.ir.js_bundle);
         for eff in &self.ir.effects {
             if state.mark_effect_unmounted(eff.slot) && !eff.cleanup.is_empty() {
                 exec_actions(&eff.cleanup, state, &mut env);
@@ -798,6 +806,64 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
                         .unwrap_or(0);
                     StateValue::Int(val.as_i64().clamp(lo, hi))
                 }
+                LodashOpKind::CamelCase => StateValue::Text(
+                    pingnative_runtime::web_apis::lodash_camel_case(&val.display()),
+                ),
+                LodashOpKind::KebabCase => StateValue::Text(
+                    pingnative_runtime::web_apis::lodash_kebab_case(&val.display()),
+                ),
+                LodashOpKind::SnakeCase => StateValue::Text(
+                    pingnative_runtime::web_apis::lodash_snake_case(&val.display()),
+                ),
+                LodashOpKind::Truncate => {
+                    let max_len = extra
+                        .first()
+                        .map(|e| eval_expr_env(e, state, env).as_i64().max(0) as usize)
+                        .unwrap_or(30);
+                    StateValue::Text(pingnative_runtime::web_apis::lodash_truncate(
+                        &val.display(),
+                        max_len,
+                    ))
+                }
+                LodashOpKind::Pick => {
+                    let keys = extra
+                        .first()
+                        .map(|e| eval_expr_env(e, state, env))
+                        .unwrap_or(StateValue::Null);
+                    pingnative_runtime::web_apis::lodash_pick(&val, &keys)
+                }
+                LodashOpKind::Omit => {
+                    let keys = extra
+                        .first()
+                        .map(|e| eval_expr_env(e, state, env))
+                        .unwrap_or(StateValue::Null);
+                    pingnative_runtime::web_apis::lodash_omit(&val, &keys)
+                }
+                LodashOpKind::GroupBy => {
+                    let key = extra
+                        .first()
+                        .map(|e| eval_expr_env(e, state, env).display())
+                        .unwrap_or_default();
+                    pingnative_runtime::web_apis::lodash_group_by(&val, &key)
+                }
+                LodashOpKind::SortBy => {
+                    let key = extra
+                        .first()
+                        .map(|e| eval_expr_env(e, state, env).display())
+                        .unwrap_or_default();
+                    pingnative_runtime::web_apis::lodash_sort_by(&val, &key)
+                }
+                LodashOpKind::Get => {
+                    let path = extra
+                        .first()
+                        .map(|e| eval_expr_env(e, state, env).display())
+                        .unwrap_or_default();
+                    let def = extra
+                        .get(1)
+                        .map(|e| eval_expr_env(e, state, env))
+                        .unwrap_or(StateValue::Null);
+                    pingnative_runtime::web_apis::lodash_get(&val, &path, def)
+                }
             }
         }
         ExprIr::ZodSafeParse {
@@ -844,6 +910,15 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
         }
         ExprIr::RandomUuid => StateValue::Text(pingnative_runtime::web_apis::random_uuid_v4()),
         ExprIr::EventValue => state.event_value(),
+        ExprIr::JsModuleCall { fn_id, args } => {
+            let eval_args: Vec<StateValue> =
+                args.iter().map(|a| eval_expr_env(a, state, env)).collect();
+            if let Some(bundle) = &env.js_bundle {
+                crate::js_aot::eval_compiled_js_fn(bundle, *fn_id, &eval_args)
+            } else {
+                StateValue::Null
+            }
+        }
         ExprIr::Binary { op, left, right } => {
             if *op == BinOp::And {
                 let l = eval_expr_env(left, state, env);

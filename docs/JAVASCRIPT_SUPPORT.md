@@ -1,34 +1,17 @@
-# JavaScript & TypeScript AOT Support (`PingJS` / `PingDOM` / `PingNode`)
+# JavaScript & TypeScript AOT Support (`Phase 13.2`)
 
-> PingNative compiles a deterministic subset of JavaScript, TypeScript, JSX, React, and standard Web/Node APIs ahead-of-time into Rust and LLVM machine code without bundling a JavaScript interpreter or WebView.
+PingNative compiles application code and installed third-party `node_modules` libraries directly to Rust source and native machine code without embedding V8, Hermes, JavaScriptCore, or a WebView.
 
----
+## Supported Features in `crates/pingnative-compiler/src/js_aot.rs`
 
-## Supported Language & Standard Library Surface
+- **Module Resolution**: `find_app_root` and `resolve_module_specifier` (`resolver.rs`) resolve relative files, TypeScript sources, ESM `import`/`export`, CJS `module.exports`/`exports`/`require()` (including destructuring), package entrypoints, transitive dependencies, and circular imports.
+- **Control Flow & Data Structures**: Functions, closures, classes, `if`/`else`, `for`/`while`/`switch`, template literals, arrays, objects, `Map`, and `Set`.
+- **Standard Library & Pure-Rust RegExp**: `web_apis.rs` provides pure-Rust `js_regex_test`, `js_regex_replace`, `js_regex_match`, `js_math_call`, `js_object_call`, `js_array_from`, `js_typeof`, `URL`/`URLSearchParams`, and OS-CSPRNG `crypto.randomUUID()`.
+- **Rust Code Generation**: `emit_rust_js_bundle` lowers parsed functions into standalone `__ping_js_fn_{id}` Rust functions referenced from `ExprIr::JsModuleCall` in `ir.rs`, `interpreter.rs`, and `codegen.rs`.
+- **React & TSX Integration**: `parser.rs` preserves child component `js_session` state and skips TSX component/hook files already lowered natively via `imported_components`/`imported_hooks`.
+- **Differential Verification**: `compiles_arbitrary_node_modules_js_and_cjs_packages_with_node_parity` compiles real ESM & CJS `node_modules` packages and verifies native AOT output against live `node` execution on both Windows and Linux.
 
-### 1. JavaScript & TypeScript Constructs (`pingnative-compiler`)
-* **React & Hooks:** `useState`, `useEffect` (with dependency arrays & cleanups), `useRef`, `useReducer`, `useMemo`, `useCallback`, `createContext` / `useContext`, custom hooks, multifile component/constant/model imports.
-* **Next.js App Router:** File-based routes, layouts, dynamic `[id]` routes, `Link`, `Image`, `useRouter`, `useParams`, `useSearchParams`, `usePathname`.
-* **Expressions & Data:** Objects (with spread), arrays (with spread, `.map`, `.filter`, `.find`, `.some`, `.every`, `.reduce`, `.includes`, `.join`), strings (`.trim`, `.toLowerCase`, `.toUpperCase`, `.includes`, `.startsWith`, `.split`), template literals, ternaries, nullish coalescing `??`, logical `&&` / `||`, `JSON.parse`, `JSON.stringify`, `async`/`await`/`try`/`catch`/`finally`/`throw`.
-* **NPM Resolver Features (`resolver.rs`):** ESM `import`, CommonJS `require("...")` static scanning, `package.json` `exports` (conditional `pingnative` / `react-native` / `browser` / `import` / `default`) & `#imports`, `tsconfig.json` `baseUrl` + `paths` aliases, transitive graph & cycle detection.
+## Explicit Non-Goals (Compile-Time Rejected)
 
-### 2. Browser & Node Compatibility (`crates/pingnative-runtime/src/web_apis.rs`)
-* **`URL` (`WebUrl`):** `new URL(str)` + `.href`, `.protocol`, `.hostname`, `.port`, `.host`, `.origin`, `.pathname`, `.search`, `.hash`, `.searchParams.get(key)`.
-* **`URLSearchParams`:** `.get`, `.getAll`, `.has`, `.set`, `.append`, `.delete`, `.serialize`.
-* **Encoding & Buffers:** `TextEncoder.encode`, `TextDecoder.decode`, `NodeBuffer` (`utf8`, `base64`, `hex`).
-* **Events & IDs:** `EventEmitter` (`on`, `emit`, `listener_count`, `remove_all`), `crypto.randomUUID()` (RFC-4122 v4), SHA-256 (`security::sha256_hex`).
-* **Realtime Framing:** `SocketIoPacket` Engine.IO v4 / Socket.IO v4 codec.
-
----
-
-## Explicit Unsupported Diagnostics
-
-| Code | Trigger | Actionable Guidance |
-| --- | --- | --- |
-| `PING-E1002` | `switch` statement | Rewrite using `if / else if / else`. |
-| `PING-E1003` | Imperative `for` / `while` / `do` loops | Rewrite using `.map()`, `.filter()`, `.reduce()`, or `VirtualList` / `VirtualGrid`. |
-| `PING-E1007` | Dynamic `class` / generator `yield` in Native UI component | Use functional React components and declarative hooks/adapters. |
-| `PING-E1301` | `eval(...)` or `new Function(...)` | Dynamic runtime JS evaluation is disallowed in zero-JS Native AOT. |
-| `PING-E1302` | `new Proxy(...)` runtime reflection | Use explicit immutable state or Zustand stores instead. |
-| `PING-E1303` | Server-only NPM package (`prisma`, `@prisma/client`, `pg`, `mongoose`, `fs`, `child_process`) imported in Native UI | Move DB/server logic to Next.js `/api/*` routes and call via `axios` or `fetch`. |
-| `PING-E1304` | Unsupported Lodash helper in AOT | Use supported Lodash helpers or standard array/string methods. |
+- Dynamic `eval()`, `new Function()`, arbitrary `Proxy` / prototype mutation, and dynamic runtime `require(variable)`.
+- Direct unshimmed browser DOM manipulation (`document.createElement`, direct layout/mutation) and Node-only native C++ addons.

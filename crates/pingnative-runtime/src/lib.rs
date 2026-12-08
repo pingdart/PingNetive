@@ -4,6 +4,7 @@ pub mod json;
 pub mod native;
 pub mod os;
 pub mod security;
+pub mod socketio;
 pub mod stor;
 pub mod web_apis;
 
@@ -210,11 +211,19 @@ pub struct EffectSlotState {
     pub last_deps: Option<Vec<StateValue>>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveMotion {
+    pub slot: usize,
+    pub duration_ms: u32,
+    pub elapsed_ms: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct StateStore {
     slots: Vec<StateValue>,
     refs: Vec<StateValue>,
     effects: Vec<EffectSlotState>,
+    motions: Vec<ActiveMotion>,
     dirty: bool,
     batch_depth: usize,
     pending_dirty: bool,
@@ -242,6 +251,7 @@ impl Default for StateStore {
             slots: Vec::new(),
             refs: Vec::new(),
             effects: Vec::new(),
+            motions: Vec::new(),
             dirty: false,
             batch_depth: 0,
             pending_dirty: false,
@@ -268,6 +278,7 @@ impl StateStore {
             slots: self.slots.clone(),
             refs: self.refs.clone(),
             effects: Vec::new(),
+            motions: Vec::new(),
             dirty: false,
             batch_depth: 0,
             pending_dirty: false,
@@ -317,9 +328,53 @@ impl StateStore {
     }
 
     pub fn native_call(&mut self, module: &str, method: &str, arg: &str) -> StateValue {
+        if module == "motion" && method == "start" {
+            let mut parts = arg.split(',');
+            if let (Some(Ok(slot)), Some(Ok(dur))) = (
+                parts.next().map(|s| s.trim().parse::<usize>()),
+                parts.next().map(|s| s.trim().parse::<u32>()),
+            ) {
+                let dur = dur.max(16);
+                if let Some(m) = self.motions.iter_mut().find(|m| m.slot == slot) {
+                    m.duration_ms = dur;
+                    m.elapsed_ms = 0;
+                } else {
+                    self.motions.push(ActiveMotion {
+                        slot,
+                        duration_ms: dur,
+                        elapsed_ms: 0,
+                    });
+                }
+                return StateValue::Bool(true);
+            }
+        }
         let val = self.native.call_module(&self.os, module, method, arg);
         self.dirty = true;
         val
+    }
+
+    /// Advances all active `framer-motion` UI transitions by `dt_ms` milliseconds, updating progress slots (0..=100).
+    pub fn advance_animations(&mut self, dt_ms: u32) -> bool {
+        if self.motions.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let mut next_motions = Vec::with_capacity(self.motions.len());
+        let current = std::mem::take(&mut self.motions);
+        for mut m in current {
+            m.elapsed_ms = m.elapsed_ms.saturating_add(dt_ms);
+            let pct =
+                ((u64::from(m.elapsed_ms) * 100) / u64::from(m.duration_ms.max(1))).min(100) as i64;
+            if self.get_i64(m.slot) != pct {
+                self.set(m.slot, StateValue::Int(pct));
+                changed = true;
+            }
+            if pct < 100 {
+                next_motions.push(m);
+            }
+        }
+        self.motions = next_motions;
+        changed
     }
 
     pub fn native_available(&self, module: &str) -> bool {
@@ -386,32 +441,112 @@ impl StateStore {
             CompileTarget::Windows | CompileTarget::MacOS | CompileTarget::Linux
         ) {
             if module == "fetch" {
-                match http_fetch_arg(arg) {
-                    Ok(body) => {
-                        let parsed = if method == "axios" {
-                            crate::web_apis::axios_response_object(200, &body)
-                        } else {
-                            json::parse_json(&body).unwrap_or(StateValue::Text(body))
-                        };
-                        if let Some((Some(slot), _, val)) =
-                            self.native.resolve_async_full(req_id, true, parsed, None)
-                        {
-                            self.set(slot, val);
-                        }
-                    }
-                    Err(e) => {
+                if method == "axios" {
+                    let cancelled = json::parse_json(arg)
+                        .ok()
+                        .and_then(|v| {
+                            if v.get_prop("cancelled").as_bool() {
+                                Some(())
+                            } else {
+                                None
+                            }
+                        })
+                        .is_some();
+                    if cancelled {
+                        let err_obj = crate::web_apis::axios_error_object(
+                            0,
+                            "",
+                            "Request aborted by AbortController / CancelToken",
+                        );
                         if let Some((Some(slot), Some(rej_ev), val)) =
                             self.native.resolve_async_full(
                                 req_id,
                                 false,
-                                StateValue::Text(String::new()),
-                                Some(e.clone()),
+                                err_obj,
+                                Some("ERR_CANCELED: aborted".into()),
                             )
                         {
                             self.set(slot, val);
                             self.native.push_deferred_event(rej_ev);
-                        } else {
-                            self.native.last_error = Some(e);
+                        }
+                        self.dirty = true;
+                        return req_id;
+                    }
+                    match native::http_fetch_detailed(arg) {
+                        Ok(resp) => {
+                            let body_text = String::from_utf8_lossy(&resp.body).into_owned();
+                            if resp.status >= 400 {
+                                let msg =
+                                    format!("Request failed with status code {}", resp.status);
+                                let err_obj = crate::web_apis::axios_error_object(
+                                    resp.status as i64,
+                                    &body_text,
+                                    &msg,
+                                );
+                                if let Some((Some(slot), rej_ev, val)) = self
+                                    .native
+                                    .resolve_async_full(req_id, false, err_obj, Some(msg.clone()))
+                                {
+                                    self.set(slot, val);
+                                    if let Some(rev) = rej_ev {
+                                        self.native.push_deferred_event(rev);
+                                    }
+                                } else {
+                                    self.native.last_error = Some(msg);
+                                }
+                            } else {
+                                let parsed = crate::web_apis::axios_response_with_headers(
+                                    resp.status as i64,
+                                    &body_text,
+                                    resp.headers,
+                                );
+                                if let Some((Some(slot), res_ev, val)) =
+                                    self.native.resolve_async_full(req_id, true, parsed, None)
+                                {
+                                    self.set(slot, val);
+                                    if let Some(ev) = res_ev {
+                                        self.native.push_deferred_event(ev);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let err_obj = crate::web_apis::axios_error_object(0, "", &e);
+                            if let Some((Some(slot), Some(rej_ev), val)) = self
+                                .native
+                                .resolve_async_full(req_id, false, err_obj, Some(e.clone()))
+                            {
+                                self.set(slot, val);
+                                self.native.push_deferred_event(rej_ev);
+                            } else {
+                                self.native.last_error = Some(e);
+                            }
+                        }
+                    }
+                } else {
+                    match http_fetch_arg(arg) {
+                        Ok(body) => {
+                            let parsed = json::parse_json(&body).unwrap_or(StateValue::Text(body));
+                            if let Some((Some(slot), _, val)) =
+                                self.native.resolve_async_full(req_id, true, parsed, None)
+                            {
+                                self.set(slot, val);
+                            }
+                        }
+                        Err(e) => {
+                            if let Some((Some(slot), Some(rej_ev), val)) =
+                                self.native.resolve_async_full(
+                                    req_id,
+                                    false,
+                                    StateValue::Text(String::new()),
+                                    Some(e.clone()),
+                                )
+                            {
+                                self.set(slot, val);
+                                self.native.push_deferred_event(rej_ev);
+                            } else {
+                                self.native.last_error = Some(e);
+                            }
                         }
                     }
                 }
@@ -960,8 +1095,17 @@ impl<A: NativeApp> RuntimeHost<A> {
         self.state.end_batch()
     }
 
+    pub fn advance_animations(&mut self, dt_ms: u32) -> bool {
+        if self.state.advance_animations(dt_ms) {
+            self.cached_tree = None;
+            return true;
+        }
+        false
+    }
+
     pub fn poll_reload(&mut self) -> bool {
-        if self.app.poll_reload(&mut self.state) {
+        let anim_changed = self.state.advance_animations(16);
+        if self.app.poll_reload(&mut self.state) || anim_changed {
             self.cached_tree = None;
             return true;
         }
