@@ -26,6 +26,7 @@ struct PnMacHostCallbacks {
 }
 
 extern "C" {
+    fn pn_macos_set_default_icon_png(bytes: *const u8, len: usize);
     fn pn_macos_run_window(
         title: *const c_char,
         width: i32,
@@ -567,6 +568,10 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
     };
 
     unsafe {
+        pn_macos_set_default_icon_png(
+            crate::icon_assets::DEFAULT_ICON_PNG.as_ptr(),
+            crate::icon_assets::DEFAULT_ICON_PNG.len(),
+        );
         pn_macos_run_window(title_c.as_ptr(), width, height, smoke_exit_ms, callbacks);
     }
 }

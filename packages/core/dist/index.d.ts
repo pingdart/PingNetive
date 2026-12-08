@@ -10,11 +10,11 @@ export type SafeAreaIconStyle = "dark" | "light" | "auto";
 export interface AppIconConfig {
     /** Path relative to project root to a custom app icon PNG/WebP (e.g. "./assets/icon.png"). */
     src?: string;
-    /** Background hex color used for adaptive/default PingNative icon (default "#2563EB"). */
+    /** Background hex color used for Android adaptive icon background when customized (defaults to corner color of the default icon). */
     backgroundColor?: string;
-    /** Foreground monogram color when generating the default PingNative icon (default "#FFFFFF"). */
+    /** Optional foreground tint metadata (retained for backwards config compatibility). */
     foregroundColor?: string;
-    /** Optional 1-2 character monogram override for generated default icon (default "PN" or app initials). */
+    /** Optional legacy monogram metadata (retained for backwards config compatibility). */
     text?: string;
     /** Generate Android 8+ adaptive launcher icon layers (default true). */
     adaptive?: boolean;
@@ -65,7 +65,7 @@ export interface PingNativeConfig {
     bundleId?: string;
     version?: string;
     versionCode?: number;
-    /** App launcher icon: path string ("./assets/icon.png") or icon options. Defaults to auto-generated PingNative icon. */
+    /** App launcher icon: path string ("./assets/icon.png") or icon options. Defaults to the official PingNative logo PNG (`docs/icon.png`). */
     icon?: string | AppIconConfig;
     /** Custom fonts configuration. Defaults to auto-discovering `.ttf`/`.otf` files in `./public/fonts`. */
     fonts?: AppFontsConfig;

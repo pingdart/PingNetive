@@ -1045,6 +1045,14 @@ static void pn_build_app_menu(NSString *appName) {
     [winMenuItem setSubmenu:winMenu];
 }
 
+static const uint8_t *g_pn_default_icon_png = NULL;
+static size_t g_pn_default_icon_png_len = 0;
+
+void pn_macos_set_default_icon_png(const uint8_t *bytes, size_t len) {
+    g_pn_default_icon_png = bytes;
+    g_pn_default_icon_png_len = len;
+}
+
 void pn_macos_run_window(
     const char *title_c,
     int32_t width,
@@ -1076,6 +1084,14 @@ void pn_macos_run_window(
                     dockIcon = [[NSImage alloc] initWithContentsOfFile:cand];
                     if (dockIcon) break;
                 }
+            }
+        }
+        if (!dockIcon && g_pn_default_icon_png && g_pn_default_icon_png_len > 0) {
+            NSData *iconData = [NSData dataWithBytesNoCopy:(void *)g_pn_default_icon_png
+                                                    length:g_pn_default_icon_png_len
+                                              freeWhenDone:NO];
+            if (iconData) {
+                dockIcon = [[NSImage alloc] initWithData:iconData];
             }
         }
         if (dockIcon) {

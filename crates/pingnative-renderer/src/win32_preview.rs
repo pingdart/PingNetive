@@ -1957,7 +1957,7 @@ unsafe fn load_or_create_window_icons(
         }
     }
 
-    // 3. Built-in PingNative default vector-rendered icon (guarantees non-blank `HICON` everywhere).
+    // 3. Embedded PingNative default logo (`docs/icon.png`), resized cleanly for big & small HICONs.
     let big = create_default_pn_hicon(big_px as u32);
     let small = create_default_pn_hicon(small_px as u32);
     (big, if !small.is_null() { small } else { big })
@@ -1965,9 +1965,10 @@ unsafe fn load_or_create_window_icons(
 
 unsafe fn create_default_pn_hicon(size: u32) -> HICON {
     let w = size.clamp(16, 128) as usize;
-    let sf = w as f32;
-    let cx = sf * 0.5;
-    let cy = sf * 0.5;
+    let Some(rgba_pixels) = crate::icon_assets::default_icon_rgba_resized(w as u32, w as u32)
+    else {
+        return null_mut();
+    };
     let and_stride = w.div_ceil(32) * 4;
     let mut dib = Vec::with_capacity(40 + w * w * 4 + and_stride * w);
     dib.extend_from_slice(&40u32.to_le_bytes());
@@ -1978,75 +1979,6 @@ unsafe fn create_default_pn_hicon(size: u32) -> HICON {
     dib.extend_from_slice(&0u32.to_le_bytes());
     dib.extend_from_slice(&((w * w * 4 + and_stride * w) as u32).to_le_bytes());
     dib.extend_from_slice(&[0u8; 16]);
-
-    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
-        let vx = bx - ax;
-        let vy = by - ay;
-        let len2 = vx * vx + vy * vy;
-        let t = if len2 > 0.0 {
-            (((px - ax) * vx + (py - ay) * vy) / len2).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let dx = px - (ax + t * vx);
-        let dy = py - (ay + t * vy);
-        (dx * dx + dy * dy).sqrt()
-    };
-
-    let mut rgba_pixels = vec![0u8; w * w * 4];
-    for py in 0..w {
-        for px in 0..w {
-            let x = px as f32 + 0.5;
-            let y = py as f32 + 0.5;
-            let t = ((x + y) / (2.0 * sf)).clamp(0.0, 1.0);
-            let margin = sf * 0.05;
-            let rad = sf * 0.22;
-            let half = sf * 0.5 - margin - rad;
-            let dx = (x - cx).abs() - half;
-            let dy = (y - cy).abs() - half;
-            let sd = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - rad;
-            let bg_a = (1.0 - sd).clamp(0.0, 1.0);
-            if bg_a <= 0.0 {
-                continue;
-            }
-            let boost = 1.08 - t * 0.20;
-            let mut r = (37.0 * boost).clamp(0.0, 255.0);
-            let mut g = (99.0 * boost).clamp(0.0, 255.0);
-            let mut b = (235.0 * boost).clamp(0.0, 255.0);
-
-            // White 'PN' monogram + subtle ping arc
-            let scale = sf * 0.78;
-            let nx = (x - cx) / scale + 0.02;
-            let ny = (y - cy) / scale + 0.03;
-            let gx_p = (nx + 0.155) / 0.105;
-            let gy = ny / 0.175;
-            let p_d = seg_dist(gx_p, gy, -0.8, -1.0, -0.8, 1.0)
-                .min(seg_dist(gx_p, gy, -0.8, -1.0, 0.25, -1.0))
-                .min(seg_dist(gx_p, gy, -0.8, 0.05, 0.25, 0.05))
-                .min(if gx_p >= 0.25 {
-                    ((gx_p - 0.25).hypot(gy + 0.475) - 0.525).abs()
-                } else {
-                    9.0
-                });
-            let gx_n = (nx - 0.145) / 0.105;
-            let n_d = seg_dist(gx_n, gy, -0.8, -1.0, -0.8, 1.0)
-                .min(seg_dist(gx_n, gy, -0.8, -1.0, 0.8, 1.0))
-                .min(seg_dist(gx_n, gy, 0.8, -1.0, 0.8, 1.0));
-            let aa = (1.15 / scale).max(0.01) / 0.105;
-            let stroke = 0.036 / 0.105;
-            let fg_cov = (1.0 - (p_d.min(n_d) - stroke) / aa).clamp(0.0, 1.0);
-            if fg_cov > 0.0 {
-                r = r + (255.0 - r) * fg_cov;
-                g = g + (255.0 - g) * fg_cov;
-                b = b + (255.0 - b) * fg_cov;
-            }
-            let idx = (py * w + px) * 4;
-            rgba_pixels[idx] = r.round() as u8;
-            rgba_pixels[idx + 1] = g.round() as u8;
-            rgba_pixels[idx + 2] = b.round() as u8;
-            rgba_pixels[idx + 3] = (bg_a * 255.0).round() as u8;
-        }
-    }
 
     for y in (0..w).rev() {
         for x in 0..w {

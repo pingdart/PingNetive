@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 export interface NextConfigLike {
@@ -305,177 +306,205 @@ function loadWebIconConfig(projectDir: string): ParsedIconConfig {
   return cfg;
 }
 
-function parseHexRgba(hex: string, fallback: [number, number, number, number]): [number, number, number, number] {
-  const h = hex.trim().replace(/^#/, "");
-  if (h.length === 6 || h.length === 8) {
-    const r = Number.parseInt(h.slice(0, 2), 16);
-    const g = Number.parseInt(h.slice(2, 4), 16);
-    const b = Number.parseInt(h.slice(4, 6), 16);
-    const a = h.length === 8 ? Number.parseInt(h.slice(6, 8), 16) : 255;
-    if ([r, g, b, a].every((n) => Number.isFinite(n))) {
-      return [r, g, b, a];
+function loadDefaultIconPng(): Buffer | null {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, "..", "assets", "default-icon.png"),
+    path.resolve(here, "..", "..", "..", "docs", "icon.png"),
+  ];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+      return fs.readFileSync(cand);
     }
   }
-  return fallback;
+  return null;
 }
 
-function iconMonogram(cfg: ParsedIconConfig): string {
-  if (cfg.text && cfg.text.trim()) {
-    return Array.from(cfg.text.trim()).slice(0, 2).join("").toUpperCase();
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  return pb <= pc ? b : c;
+}
+
+function decodePngRgba(data: Buffer): { width: number; height: number; rgba: Uint8Array } | null {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (data.length < 33 || !data.subarray(0, 8).equals(sig)) return null;
+
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let seenIhdr = false;
+  const plteParts: Buffer[] = [];
+  const trnsParts: Buffer[] = [];
+  const idatParts: Buffer[] = [];
+
+  while (pos + 12 <= data.length) {
+    const len = data.readUInt32BE(pos);
+    const kind = data.subarray(pos + 4, pos + 8).toString("ascii");
+    const payloadStart = pos + 8;
+    const payloadEnd = payloadStart + len;
+    if (payloadEnd + 4 > data.length) return null;
+    const payload = data.subarray(payloadStart, payloadEnd);
+    pos = payloadEnd + 4;
+
+    if (kind === "IHDR") {
+      if (payload.length !== 13) return null;
+      width = payload.readUInt32BE(0);
+      height = payload.readUInt32BE(4);
+      bitDepth = payload[8];
+      colorType = payload[9];
+      if (!width || !height || bitDepth !== 8 || payload[10] !== 0 || payload[11] !== 0 || payload[12] !== 0) {
+        return null;
+      }
+      seenIhdr = true;
+    } else if (kind === "PLTE") {
+      plteParts.push(payload);
+    } else if (kind === "tRNS") {
+      trnsParts.push(payload);
+    } else if (kind === "IDAT") {
+      idatParts.push(payload);
+    } else if (kind === "IEND") {
+      break;
+    }
   }
-  if (cfg.appName.toLowerCase() === "pingnative") return "PN";
-  const words = cfg.appName.trim().split(/\s+/).filter(Boolean);
-  if (words.length >= 2) {
-    return ((words[0][0] ?? "P") + (words[1][0] ?? "N")).toUpperCase();
+
+  if (!seenIhdr || idatParts.length === 0) return null;
+  const bppMap: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+  const bpp = bppMap[colorType];
+  if (!bpp) return null;
+
+  const raw = zlib.inflateSync(Buffer.concat(idatParts));
+  const stride = width * bpp;
+  if (raw.length < height * (stride + 1)) return null;
+
+  const unfiltered = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * (stride + 1);
+    const filter = raw[rowStart];
+    const dstOff = y * stride;
+    const prevOff = (y - 1) * stride;
+    for (let i = 0; i < stride; i += 1) {
+      const x = raw[rowStart + 1 + i];
+      const a = i >= bpp ? unfiltered[dstOff + i - bpp] : 0;
+      const b = y > 0 ? unfiltered[prevOff + i] : 0;
+      const c = y > 0 && i >= bpp ? unfiltered[prevOff + i - bpp] : 0;
+      let val = x;
+      if (filter === 1) val = (x + a) & 0xff;
+      else if (filter === 2) val = (x + b) & 0xff;
+      else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) val = (x + paethPredictor(a, b, c)) & 0xff;
+      else if (filter !== 0) return null;
+      unfiltered[dstOff + i] = val;
+    }
   }
-  const letters = cfg.appName.replace(/[^a-zA-Z0-9]/g, "").slice(0, 2).toUpperCase();
-  return letters || "PN";
+
+  const rgba = new Uint8Array(width * height * 4);
+  if (colorType === 6) {
+    rgba.set(unfiltered);
+  } else if (colorType === 2) {
+    for (let i = 0; i < width * height; i += 1) {
+      rgba[i * 4] = unfiltered[i * 3];
+      rgba[i * 4 + 1] = unfiltered[i * 3 + 1];
+      rgba[i * 4 + 2] = unfiltered[i * 3 + 2];
+      rgba[i * 4 + 3] = 255;
+    }
+  } else if (colorType === 0) {
+    for (let i = 0; i < width * height; i += 1) {
+      const g = unfiltered[i];
+      rgba[i * 4] = g;
+      rgba[i * 4 + 1] = g;
+      rgba[i * 4 + 2] = g;
+      rgba[i * 4 + 3] = 255;
+    }
+  } else if (colorType === 4) {
+    for (let i = 0; i < width * height; i += 1) {
+      const g = unfiltered[i * 2];
+      rgba[i * 4] = g;
+      rgba[i * 4 + 1] = g;
+      rgba[i * 4 + 2] = g;
+      rgba[i * 4 + 3] = unfiltered[i * 2 + 1];
+    }
+  } else if (colorType === 3) {
+    const plte = Buffer.concat(plteParts);
+    const trns = Buffer.concat(trnsParts);
+    for (let i = 0; i < width * height; i += 1) {
+      const pi = unfiltered[i];
+      if (pi * 3 + 2 >= plte.length) return null;
+      rgba[i * 4] = plte[pi * 3];
+      rgba[i * 4 + 1] = plte[pi * 3 + 1];
+      rgba[i * 4 + 2] = plte[pi * 3 + 2];
+      rgba[i * 4 + 3] = pi < trns.length ? trns[pi] : 255;
+    }
+  }
+  return { width, height, rgba };
 }
 
-function segDist(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
-  const vx = bx - ax;
-  const vy = by - ay;
-  const len2 = vx * vx + vy * vy;
-  const t = len2 > 0 ? Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / len2)) : 0;
-  return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+function resizeRgbaBox(src: Uint8Array, sw: number, sh: number, dw: number, dh: number): Uint8Array {
+  const out = new Uint8Array(dw * dh * 4);
+  if (dw === sw && dh === sh) {
+    out.set(src.subarray(0, dw * dh * 4));
+    return out;
+  }
+  const scaleX = sw / dw;
+  const scaleY = sh / dh;
+  for (let dy = 0; dy < dh; dy += 1) {
+    const sy0 = dy * scaleY;
+    const sy1 = (dy + 1) * scaleY;
+    const iy0 = Math.min(sh - 1, Math.floor(sy0));
+    const iy1 = Math.min(sh - 1, Math.max(iy0, Math.ceil(sy1) - 1));
+    for (let dx = 0; dx < dw; dx += 1) {
+      const sx0 = dx * scaleX;
+      const sx1 = (dx + 1) * scaleX;
+      const ix0 = Math.min(sw - 1, Math.floor(sx0));
+      const ix1 = Math.min(sw - 1, Math.max(ix0, Math.ceil(sx1) - 1));
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let sa = 0;
+      let tw = 0;
+      for (let sy = iy0; sy <= iy1; sy += 1) {
+        const wy = Math.max(0, Math.min(sy1, sy + 1) - Math.max(sy0, sy));
+        for (let sx = ix0; sx <= ix1; sx += 1) {
+          const wx = Math.max(0, Math.min(sx1, sx + 1) - Math.max(sx0, sx));
+          const w = wx * wy;
+          const p = (sy * sw + sx) * 4;
+          const a = src[p + 3] / 255;
+          sr += src[p] * a * w;
+          sg += src[p + 1] * a * w;
+          sb += src[p + 2] * a * w;
+          sa += src[p + 3] * w;
+          tw += w;
+        }
+      }
+      const di = (dy * dw + dx) * 4;
+      if (tw > 0 && sa > 0) {
+        const an = sa / 255;
+        out[di] = Math.min(255, Math.max(0, Math.round(sr / an)));
+        out[di + 1] = Math.min(255, Math.max(0, Math.round(sg / an)));
+        out[di + 2] = Math.min(255, Math.max(0, Math.round(sb / an)));
+        out[di + 3] = Math.min(255, Math.max(0, Math.round(sa / tw)));
+      }
+    }
+  }
+  return out;
 }
 
-const BITMAP_5X7: Record<string, number[]> = {
-  A: [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-  B: [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-  C: [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-  D: [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
-  E: [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-  F: [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-  G: [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-  H: [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-  I: [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-  J: [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-  K: [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-  L: [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-  M: [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-  O: [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-  Q: [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-  R: [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-  S: [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-  T: [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-  U: [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-  V: [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-  W: [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-  X: [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-  Y: [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-  Z: [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-};
-
-function renderDefaultPng(
-  size: number,
-  bg: [number, number, number, number],
-  fg: [number, number, number, number],
-  label: string
-): Buffer {
-  const rowBytes = size * 4 + 1;
-  const raw = Buffer.alloc(rowBytes * size);
-  const cx = size * 0.5;
-  const cy = size * 0.5;
-  const glyphScale = 0.78;
-  const chars = Array.from(label).slice(0, 2);
-
-  for (let py = 0; py < size; py += 1) {
+function encodePngRgba(width: number, height: number, rgba: Uint8Array): Buffer {
+  const rowBytes = width * 4 + 1;
+  const raw = Buffer.alloc(rowBytes * height);
+  for (let py = 0; py < height; py += 1) {
     const rowOff = py * rowBytes;
     raw[rowOff] = 0;
-    for (let px = 0; px < size; px += 1) {
-      const x = px + 0.5;
-      const y = py + 0.5;
-      const t = Math.max(0, Math.min(1, (x + y) / (2 * size)));
-      const margin = size * 0.05;
-      const rad = size * 0.22;
-      const half = size * 0.5 - margin - rad;
-      const dx = Math.abs(x - cx) - half;
-      const dy = Math.abs(y - cy) - half;
-      const d = Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0) - rad;
-      const bgAlpha = Math.max(0, Math.min(1, 1 - d));
-      if (bgAlpha <= 0) continue;
-
-      const boost = 1.08 - t * 0.2;
-      let r = Math.max(0, Math.min(255, bg[0] * boost));
-      let g = Math.max(0, Math.min(255, bg[1] * boost));
-      let b = Math.max(0, Math.min(255, bg[2] * boost));
-      const a = Math.round(bgAlpha * 255);
-
-      const nx = (x - cx) / (size * glyphScale);
-      const ny = (y - cy) / (size * glyphScale);
-      let waveCov = 0;
-      const wx = nx - 0.24;
-      const wy = ny + 0.24;
-      if (wx >= -0.02 && wy <= 0.02) {
-        const dist = Math.hypot(wx, wy);
-        const aaW = Math.max(1.1 / (size * glyphScale), 0.008);
-        const c1 = Math.max(0, Math.min(1, 1 - (Math.abs(dist - 0.075) - 0.012) / aaW));
-        const c2 = Math.max(0, Math.min(1, 1 - (Math.abs(dist - 0.145) - 0.012) / aaW)) * 0.65;
-        waveCov = Math.max(c1, c2);
-      }
-      if (waveCov > 0) {
-        const wa = (waveCov * 175) / 255;
-        r = fg[0] * wa + r * (1 - wa);
-        g = fg[1] * wa + g * (1 - wa);
-        b = fg[2] * wa + b * (1 - wa);
-      }
-
-      const tx = nx + 0.02;
-      const ty = ny + 0.03;
-      const aa = Math.max(1.15 / (size * glyphScale), 0.009) / 0.105;
-      const stroke = 0.036 / 0.105;
-      let textCov = 0;
-      for (let idx = 0; idx < chars.length; idx += 1) {
-        const ch = chars[idx].toUpperCase();
-        const cxOff = chars.length === 1 ? 0 : idx === 0 ? -0.155 : 0.145;
-        const gx = (tx - cxOff) / 0.105;
-        const gy = ty / 0.175;
-        let gd = 9;
-        if (ch === "P") {
-          const arc = gx >= 0.25 ? Math.abs(Math.hypot(gx - 0.25, gy + 0.475) - 0.525) : 9;
-          gd = Math.min(
-            segDist(gx, gy, -0.8, -1, -0.8, 1),
-            segDist(gx, gy, -0.8, -1, 0.25, -1),
-            segDist(gx, gy, -0.8, 0.05, 0.25, 0.05),
-            arc
-          );
-        } else if (ch === "N") {
-          gd = Math.min(
-            segDist(gx, gy, -0.8, -1, -0.8, 1),
-            segDist(gx, gy, -0.8, -1, 0.8, 1),
-            segDist(gx, gy, 0.8, -1, 0.8, 1)
-          );
-        } else {
-          const rows = BITMAP_5X7[ch] ?? [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110];
-          for (let ri = 0; ri < 7; ri += 1) {
-            for (let ci = 0; ci < 5; ci += 1) {
-              if ((rows[ri] >> (4 - ci)) & 1) {
-                gd = Math.min(gd, Math.hypot(gx - (-0.8 + ci * 0.4), gy - (-0.9 + ri * 0.3)) + 0.12);
-              }
-            }
-          }
-        }
-        textCov = Math.max(textCov, Math.max(0, Math.min(1, 1 - (gd - stroke) / aa)));
-      }
-      if (textCov > 0) {
-        const ta = (textCov * fg[3]) / 255;
-        r = fg[0] * ta + r * (1 - ta);
-        g = fg[1] * ta + g * (1 - ta);
-        b = fg[2] * ta + b * (1 - ta);
-      }
-
-      const off = rowOff + 1 + px * 4;
-      raw[off] = Math.round(r);
-      raw[off + 1] = Math.round(g);
-      raw[off + 2] = Math.round(b);
-      raw[off + 3] = a;
-    }
+    raw.set(rgba.subarray(py * width * 4, (py + 1) * width * 4), rowOff + 1);
   }
-
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(size, 0);
-  ihdr.writeUInt32BE(size, 4);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8;
   ihdr[9] = 6;
   const idat = zlib.deflateSync(raw);
@@ -495,6 +524,16 @@ function renderDefaultPng(
     crc("IDAT", idat),
     crc("IEND", Buffer.alloc(0)),
   ]);
+}
+
+function buildIcoFromPng(pngBytes: Buffer): Buffer | null {
+  const decoded = decodePngRgba(pngBytes);
+  if (!decoded) return null;
+  const entries = [16, 32].map((size) => ({
+    size,
+    png: encodePngRgba(size, size, resizeRgbaBox(decoded.rgba, decoded.width, decoded.height, size, size)),
+  }));
+  return encodeWebIco(entries);
 }
 
 function encodeWebIco(entries: Array<{ size: number; png: Buffer }>): Buffer {
@@ -579,6 +618,10 @@ export function syncWebIcons(projectDir: string = process.cwd()): void {
         writeManaged(path.join(appDir, `icon${ext}`), data);
         if (ext === ".png") {
           writeManaged(path.join(appDir, "apple-icon.png"), data);
+          const ico = buildIcoFromPng(data);
+          if (ico) {
+            writeManaged(path.join(projectDir, "public", "favicon.ico"), ico);
+          }
         }
       }
       fs.mkdirSync(outDir, { recursive: true });
@@ -587,17 +630,15 @@ export function syncWebIcons(projectDir: string = process.cwd()): void {
     }
   }
 
-  const bg = parseHexRgba(cfg.backgroundColor, [0x25, 0x63, 0xeb, 0xff]);
-  const fg = parseHexRgba(cfg.foregroundColor, [0xff, 0xff, 0xff, 0xff]);
-  const label = iconMonogram(cfg);
+  const defaultIconPng = loadDefaultIconPng();
+  if (!defaultIconPng) return;
 
-  writeManaged(path.join(appDir, "icon.png"), renderDefaultPng(96, bg, fg, label));
-  writeManaged(path.join(appDir, "apple-icon.png"), renderDefaultPng(180, bg, fg, label));
-  const ico = encodeWebIco([
-    { size: 16, png: renderDefaultPng(16, bg, fg, label) },
-    { size: 32, png: renderDefaultPng(32, bg, fg, label) },
-  ]);
-  writeManaged(path.join(projectDir, "public", "favicon.ico"), ico);
+  writeManaged(path.join(appDir, "icon.png"), defaultIconPng);
+  writeManaged(path.join(appDir, "apple-icon.png"), defaultIconPng);
+  const ico = buildIcoFromPng(defaultIconPng);
+  if (ico) {
+    writeManaged(path.join(projectDir, "public", "favicon.ico"), ico);
+  }
 
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(manifestPath, JSON.stringify({ hashes: managed }, null, 2) + "\n", "utf8");

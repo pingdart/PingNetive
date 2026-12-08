@@ -6,11 +6,9 @@ export default defineConfig({
   bundleId: "dev.pingnative.myapp",
   version: "0.1.0",
   versionCode: 1,
-  // App launcher icon: set a custom path like "./assets/icon.png", or customize colors/text below.
-  // When `src` is omitted, PingNative generates a default launcher icon automatically.
+  // App launcher icon: set a custom path like "./assets/icon.png".
+  // When `src` is omitted, PingNative uses the official default PingNative logo PNG automatically.
   icon: {
-    backgroundColor: "#2563EB",
-    foregroundColor: "#FFFFFF",
     // src: "./assets/icon.png",
   },
   // Custom fonts: auto-discovers `.ttf`/`.otf` in `./public/fonts` by default.

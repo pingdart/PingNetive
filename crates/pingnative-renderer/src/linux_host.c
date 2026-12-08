@@ -1007,13 +1007,22 @@ static void pn_linux_atspi_register(const char *app_name) {
     dlclose(lib);
 }
 
+static uint32_t g_pn_default_icon_argb[48 * 48];
+static int g_pn_default_icon_ready = 0;
+
+void pn_linux_set_default_icon_argb(const uint32_t *argb, int32_t w, int32_t h) {
+    if (!argb || w != 48 || h != 48) return;
+    memcpy(g_pn_default_icon_argb, argb, sizeof(g_pn_default_icon_argb));
+    g_pn_default_icon_ready = 1;
+}
+
 static void pn_x11_set_window_icon(
     void *dpy,
     unsigned long win,
     unsigned long (*XInternAtom)(void *, const char *, int),
     void *xlib
 ) {
-    if (!dpy || !win || !XInternAtom || !xlib) return;
+    if (!dpy || !win || !XInternAtom || !xlib || !g_pn_default_icon_ready) return;
     int (*XChangeProperty)(void *, unsigned long, unsigned long, unsigned long, int, int, const unsigned char *, int) =
         dlsym(xlib, "XChangeProperty");
     if (!XChangeProperty) return;
@@ -1025,39 +1034,8 @@ static void pn_x11_set_window_icon(
     unsigned long data[2 + 48 * 48];
     data[0] = (unsigned long)w;
     data[1] = (unsigned long)h;
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            float fx = (float)x + 0.5f;
-            float fy = (float)y + 0.5f;
-            float dx = fabsf(fx - 24.0f) - 11.0f;
-            float dy = fabsf(fy - 24.0f) - 11.0f;
-            float ox = dx > 0.0f ? dx : 0.0f;
-            float oy = dy > 0.0f ? dy : 0.0f;
-            float sd = sqrtf(ox * ox + oy * oy) + ((dx > dy ? dx : dy) < 0.0f ? (dx > dy ? dx : dy) : 0.0f) - 10.5f;
-            float bg_a = 1.0f - sd;
-            if (bg_a < 0.0f) bg_a = 0.0f;
-            if (bg_a > 1.0f) bg_a = 1.0f;
-            if (bg_a <= 0.0f) {
-                data[2 + y * w + x] = 0;
-                continue;
-            }
-            float t = (fx + fy) / 96.0f;
-            float boost = 1.08f - t * 0.20f;
-            unsigned long r = (unsigned long)(37.0f * boost);
-            unsigned long g = (unsigned long)(99.0f * boost);
-            unsigned long b = (unsigned long)(235.0f * boost);
-            if (r > 255) r = 255;
-            if (g > 255) g = 255;
-            if (b > 255) b = 255;
-            float dist_c = sqrtf((fx - 24.0f) * (fx - 24.0f) + (fy - 24.0f) * (fy - 24.0f));
-            if (dist_c >= 6.0f && dist_c <= 10.5f) {
-                r = 255; g = 255; b = 255;
-            } else if (dist_c <= 3.5f) {
-                r = 255; g = 255; b = 255;
-            }
-            unsigned long a = (unsigned long)(bg_a * 255.0f);
-            data[2 + y * w + x] = (a << 24) | (r << 16) | (g << 8) | b;
-        }
+    for (int i = 0; i < w * h; i++) {
+        data[2 + i] = (unsigned long)g_pn_default_icon_argb[i];
     }
     /* XA_CARDINAL = 6, PropModeReplace = 0 */
     XChangeProperty(dpy, win, net_wm_icon, 6, 32, 0, (const unsigned char *)data, 2 + w * h);

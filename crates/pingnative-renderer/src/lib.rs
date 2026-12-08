@@ -1,6 +1,7 @@
 //! PingRenderer: Flexbox layout solver, GPU display-list builder, C ABI, and desktop previews.
 
 pub mod c_abi;
+pub mod icon_assets;
 pub mod layout;
 pub mod linux_font;
 pub mod linux_preview;

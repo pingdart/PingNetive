@@ -145,6 +145,7 @@ struct PnLinuxHostCallbacks {
 
 #[cfg(target_os = "linux")]
 extern "C" {
+    fn pn_linux_set_default_icon_argb(argb: *const u32, w: i32, h: i32);
     fn pn_linux_run_window(
         title: *const c_char,
         width: i32,
@@ -731,11 +732,59 @@ pub fn run_window<A: NativeApp + 'static>(title: &str, app: A, width: i32, heigh
         on_destroy: cb_destroy,
     };
 
+    if let Some(argb) = load_linux_window_icon_argb_48() {
+        unsafe {
+            pn_linux_set_default_icon_argb(argb.as_ptr(), 48, 48);
+        }
+    }
+
     let rc =
         unsafe { pn_linux_run_window(title_c.as_ptr(), width, height, smoke_exit_ms, callbacks) };
     if rc != 0 {
         std::process::exit(1);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn load_linux_window_icon_argb_48() -> Option<Vec<u32>> {
+    let mut cands = Vec::new();
+    if let Ok(env_icon) = std::env::var("PINGNATIVE_APP_ICON") {
+        let trimmed = env_icon.trim();
+        if !trimmed.is_empty() {
+            cands.push(std::path::PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("app-icon.png"));
+        }
+    }
+    if let Ok(root) = std::env::var("PINGNATIVE_ASSET_ROOT") {
+        cands.push(std::path::PathBuf::from(root).join("app-icon.png"));
+    }
+
+    let rgba_48 = cands
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|bytes| crate::icon_assets::decode_png_rgba(&bytes))
+        .map(|(sw, sh, rgba)| crate::icon_assets::resize_rgba(&rgba, sw, sh, 48, 48))
+        .or_else(|| crate::icon_assets::default_icon_rgba_resized(48, 48))?;
+
+    if rgba_48.len() < 48 * 48 * 4 {
+        return None;
+    }
+    let mut argb = Vec::with_capacity(48 * 48);
+    for i in 0..(48 * 48) {
+        let off = i * 4;
+        argb.push(
+            (u32::from(rgba_48[off + 3]) << 24)
+                | (u32::from(rgba_48[off]) << 16)
+                | (u32::from(rgba_48[off + 1]) << 8)
+                | u32::from(rgba_48[off + 2]),
+        );
+    }
+    Some(argb)
 }
 
 #[cfg(test)]
