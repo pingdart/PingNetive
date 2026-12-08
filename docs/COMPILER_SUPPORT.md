@@ -42,4 +42,5 @@ TS/TSX Source ──► Mandatory TypeScript API Pre-Check (@pingnative/compiler
 | `PING-TS003` | Unguarded browser `document.*` / `window.*` access warning |
 
 ## Explicit Limitations
-- Full React / Next.js parity is **not claimed**: portals, React Suspense / Server Components streaming, mutable DOM refs, arbitrary class instances, and third-party NPM UI libraries mutating browser DOM (`document.createElement`, `getBoundingClientRect`, runtime CSS-in-JS injectors) remain unsupported in Native AOT.
+- Full React / Next.js parity is **not claimed**: true React DOM portals, React Suspense / Server Components streaming, mutable DOM refs, arbitrary class instances, and third-party NPM UI libraries mutating browser DOM (`document.createElement`, `getBoundingClientRect`, runtime CSS-in-JS injectors) remain unsupported in Native AOT. The local Phase 13.5F test only verifies a fixed-overlay `RuntimeHost` placeholder; generated AOT rejects that placeholder with `PING-E1301`.
+- Phase 13.5F `requestAnimationFrame`, observer, media-query, and computed-style shims execute only in `IrNativeApp` preview. Generated native code rejects them with `PING-E1301`; only `performance.now()` currently has a production Rust lowering.

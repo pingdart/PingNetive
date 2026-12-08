@@ -1,14 +1,26 @@
-# Standard NPM Compatibility Matrix (`Phase 13.2`)
+# Standard NPM Compatibility Matrix (Selected API Subsets)
 
 Developers use standard `npm install <package>` and original imports. Packages fall into one of four classifications managed by `resolver.rs`, `js_aot.rs`, and `adapters.rs`.
 
+Resolver classifications and implemented API subsets are not guarantees of complete behavior or generated-binary parity. Treat each package/version/target as verified only when its runtime path is explicitly stated below.
+
 ## Direct AOT execution boundary
 
-`eval_compiled_js_fn` is used by `IrNativeApp` for development/preview execution and compiler tests. Native app generation instead emits each supported package function as Rust source (`__ping_js_fn_*`) for compilation to machine code. The generated app manifest depends on the runtime, renderer, router, and CSS crates; it does not depend on `pingnative-compiler` or its IR evaluator. This is covered by `generated_app_executes_package_aot_without_compiler_interpreter_dependency`.
+`eval_compiled_js_fn` is used by `IrNativeApp` for development/preview execution and compiler tests. Native app generation instead emits package functions as Rust source (`__ping_js_fn_*`) for compilation to machine code. The generated app manifest depends on the runtime, renderer, router, and CSS crates; it does not depend on `pingnative-compiler` or its IR evaluator. `generated_app_executes_package_aot_without_compiler_interpreter_dependency` verifies the generated source and manifest, but does not execute a generated app binary.
 
-This boundary does not imply complete JavaScript semantics: unsupported source must still be rejected or explicitly classified rather than treated as compatible.
+Most checked-in package behavior and Node differential tests use `IrNativeApp`/`RuntimeHost`. Treat their results as development-preview semantics unless a generated native executable is explicitly identified. This distinction does not imply complete JavaScript semantics: unsupported source must be rejected or explicitly classified rather than treated as compatible.
 
-| Package | Execution Path | Implemented Native Scope | Notes / Boundaries |
+## Latest local verification snapshot
+
+On macOS `aarch64`, based on commit `948ad48` with local uncommitted Phase 13.5F and AOT guard changes:
+
+- `cargo test --workspace`: **111 passed, 1 ignored** (the ignored test requires live external HTTPS).
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed with 0 warnings.
+- `npm --workspace=my-app run build`: Next.js `16.5.0`, **11/11 routes**.
+- The Phase 13.5F browser API test runs through `RuntimeHost`; it is not native AOT or six-platform package verification.
+
+| Package | Execution Path | Reported API Subset | Notes / Boundaries |
 |---|---|---|---|
 | `react` / `next` | Core Compiler & Runtime | Component IR, `useState`, `useEffect`, `useMemo`, `useRef`, `useRouter`, `<Link>`, `<img>` | Unsupported dynamic patterns rejected at compile time |
 | `axios` | Native HTTP Adapter | `get`/`post`/`put`/`patch`/`delete`, custom instances, headers, interceptors, 4xx/5xx `AxiosError` (`ERR_BAD_REQUEST`/`ERR_BAD_RESPONSE`), cancellation (`ERR_CANCELED`) | Backed by `HttpResponseDetails` / `http_fetch_detailed` |
@@ -25,9 +37,9 @@ This boundary does not imply complete JavaScript semantics: unsupported source m
 | `prisma`, `mongoose`, `pg`, `firebase-admin` | Server-Only | Explicitly rejected in native client UI (`PING-E1306` / server-only diagnostic) | Stays on Next.js backend API routes |
 | DOM-only / `eval` Packages | `WebOnly` / Rejected | Classified by `resolver.rs` (including transitive `react-dom`/DOM scan); unsupported browser DOM APIs report clear compile-time diagnostics | Zero hidden WebView fallback |
 
-## Phase 13.3 — Empirical 20-Package Pilot Matrix (Pinned Versions)
+## Phase 13.3 — Empirical 20-Package Pilot Matrix (Pinned Versions; Preview Runtime)
 
-Installed unmodified via `npm install --save-exact` and tested against live `node` ground truth on macOS `arm64` (`Next.js 16.5.1` + `React 19.3.1`). Compilation alone is **never** counted as runtime compatibility.
+Installed unmodified via `npm install --save-exact` and compared against live `node` on macOS `arm64` (`Next.js 16.5.1` + `React 19.3.1`). The checked-in `aot_worker` executes `IrNativeApp`/`RuntimeHost`; these comparisons are preview-runtime evidence, not execution of emitted production Rust functions. Compilation alone is **never** counted as runtime compatibility.
 
 | # | Package (`pinned`) | `deps check` Class | Phase 13.3 Empirical Status | Verified Behavior vs `node` & Notes |
 |---|---|---|---|---|
@@ -62,7 +74,7 @@ Installed unmodified via `npm install --save-exact` and tested against live `nod
 
 ## Phase 13.4 — 100-Package Unmodified Baseline Pilot & 120-Package Summary (`macOS arm64`)
 
-Measured against frozen commit `ef26c6a` with zero package-specific adapters or compiler fixes applied during measurement (`Next.js 16.5.1`, `React 19.3.1`, `TypeScript 7.0.2`, `Node v26.13.1`). Full 100-row table, failure clusters, and prioritized Phase 13.5 plan: [docs/PHASE_13_4_BASELINE_REPORT.md](PHASE_13_4_BASELINE_REPORT.md).
+Measured against frozen commit `ef26c6a` with zero package-specific adapters or compiler fixes applied during measurement (`Next.js 16.5.1`, `React 19.3.1`, `TypeScript 7.0.2`, `Node v26.13.1`). Its `aot_worker` also uses `IrNativeApp`; results are a frozen compile/preview baseline, not generated executable package parity. Full 100-row table, failure clusters, and prioritized Phase 13.5 plan: [docs/PHASE_13_4_BASELINE_REPORT.md](PHASE_13_4_BASELINE_REPORT.md).
 
 | Scope | Supported | Partial | WebOnly | ServerOnly | Unsupported | Direct AOT (% Candidates) | Existing Adapters |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -71,4 +83,4 @@ Measured against frozen commit `ef26c6a` with zero package-specific adapters or 
 
 - **TS & Compile vs Runtime Gap (`100` pkgs)**: `99 / 100` passed `tsc --noEmit` and `55 / 100` (`55.0%`) compiled cleanly in AOT, yet only `2 / 100` (`2.0%`) achieved full verified native runtime support — proving compilation alone cannot be counted as compatibility.
 - **Root-Cause Clusters**: `2` `js_aot.rs` stack overflows (`semver`, `@headlessui/react`), `24` `parser.rs` TSX syntax gaps (`const [x]`, hook destructuring, `as Type`), `18` UMD/CJS/barrel `Unknown identifier` misses, `29` pure-JS runtime evaluation mismatches (assignment-in-expr, `for...in`, mutable closure `Map`, `RegExp.exec` groups), plus `30` `WebOnly` DOM/Canvas/RAF libs, `2` unbridged `fetch` clients, `1` `new Proxy()` rejection (`mobx`), and `3` unbridged external React hook wrappers.
-- **Phase 13.5 Status**: Planned (P0–P2 systematic engine fixes in [docs/PHASE_13_4_BASELINE_REPORT.md](PHASE_13_4_BASELINE_REPORT.md)) — **not yet started**, awaiting review of the baseline report. Windows, Linux, Android, and iOS Phase 13.4 runs remain pending.
+- **Phase 13.5 Status**: In progress; commits through 13.5E contain compiler and standard API work. The local, uncommitted Phase 13.5F test exercises `requestAnimationFrame`, observers, media queries, computed style, and a portal placeholder through `RuntimeHost`. These are preview shims only (synchronous callback execution, fixed viewport, synthetic geometry); generated native AOT rejects unsupported preview-only APIs with `PING-E1301`. No real package-version or six-platform parity is claimed from this test. Windows, Linux, Android, and iOS package runs remain pending.

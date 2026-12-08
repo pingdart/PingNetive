@@ -2488,4 +2488,147 @@ export default function Page() {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn phase_13_5f_raf_resize_observer_portal_and_dom_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "pingnative_phase13_5f_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mod_dir = dir.join("node_modules");
+        std::fs::create_dir_all(mod_dir.join("browser-bridge-check")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"p135f","dependencies":{"browser-bridge-check":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mod_dir.join("browser-bridge-check/package.json"),
+            r#"{"name":"browser-bridge-check","main":"index.mjs"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mod_dir.join("browser-bridge-check/index.mjs"),
+            r#"
+import { createPortal } from "react-dom";
+
+export function Portal(props) {
+  return createPortal(props?.children ?? null, null);
+}
+
+export function probeBrowserAbstractions() {
+  let rafTs = 0;
+  let rafCount = 0;
+  function step(ts) {
+    rafTs = ts;
+    rafCount += 1;
+    if (rafCount < 10) {
+      requestAnimationFrame(step);
+    }
+  }
+  const rafId = requestAnimationFrame(step);
+  cancelAnimationFrame(rafId);
+
+  let measuredW = 0;
+  let measuredH = 0;
+  const ro = new ResizeObserver((entries) => {
+    measuredW = entries[0].contentRect.width;
+    measuredH = entries[0].contentRect.height;
+  });
+  ro.observe({ width: 640, height: 360 });
+  ro.disconnect();
+
+  const mqWide = window.matchMedia("(min-width: 1024px)").matches;
+  const mqDark = matchMedia("(prefers-color-scheme: dark)").matches;
+  const cs = getComputedStyle({ style: { color: "rgb(15, 23, 42)" } });
+  const nowOk = performance.now() >= 0;
+
+  return [
+    String(rafId >= 1 && rafTs >= 0 && rafCount >= 1 && rafCount <= 4),
+    measuredW + "x" + measuredH,
+    String(mqWide) + ":" + String(mqDark),
+    cs.getPropertyValue("color") + ":" + window.innerWidth + "x" + window.innerHeight + ":" + String(nowOk)
+  ].join(" | ");
+}
+"#,
+        )
+        .unwrap();
+
+        let app_dir = dir.join("app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let page = app_dir.join("page.tsx");
+        std::fs::write(
+            &page,
+            r#"
+import { Portal, probeBrowserAbstractions } from "browser-bridge-check";
+
+export default function Page() {
+  return (
+    <view>
+      <text>{probeBrowserAbstractions()}</text>
+      <Portal>
+        <text>ModalOverlayContent</text>
+      </Portal>
+    </view>
+  );
+}
+"#,
+        )
+        .unwrap();
+
+        let ir =
+            compile_tsx_file(&page).expect("Phase 13.5F browser abstraction suite must compile");
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let tree = host.tree();
+        assert_eq!(
+            tree.children[0].text.as_deref(),
+            Some("true | 640x360 | true:false | rgb(15, 23, 42):1280x800:true")
+        );
+        // Verify `<Portal>` lowered into native fixed overlay container with portal child rendered
+        assert_eq!(tree.children[1].tag, "div");
+        assert!(tree.children[1].style.position_fixed);
+        assert_eq!(tree.children[1].style.z_index, 50);
+        assert_eq!(
+            tree.children[1].children[0].text.as_deref(),
+            Some("ModalOverlayContent")
+        );
+
+        // Verify DOM/Canvas/document.createElement stays strictly classified `WebOnly`
+        let dom_pkg = mod_dir.join("canvas-dom-pkg");
+        std::fs::create_dir_all(&dom_pkg).unwrap();
+        std::fs::write(
+            dom_pkg.join("package.json"),
+            r#"{"name":"canvas-dom-pkg","main":"index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dom_pkg.join("index.js"),
+            "export function draw() { const c = document.createElement('canvas'); return c.getContext('2d'); }",
+        )
+        .unwrap();
+        let dom_page = app_dir.join("dom_check.tsx");
+        std::fs::write(
+            &dom_page,
+            "import { draw } from \"canvas-dom-pkg\";\nexport default function D() { return <text>{draw()}</text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"p135f","dependencies":{"browser-bridge-check":"1.0.0","canvas-dom-pkg":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let audit = crate::resolver::audit_project_dependencies(&dir);
+        assert!(
+            audit.packages.iter().any(|d| d.name == "canvas-dom-pkg"
+                && d.compat_class == crate::adapters::DepCompatClass::WebOnly),
+            "DOM/Canvas packages must remain classified WebOnly: {:?}",
+            audit.packages
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

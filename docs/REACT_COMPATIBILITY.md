@@ -2,6 +2,8 @@
 
 PingNative compiles a structured **TypeScript / React / Next.js App Router** subset for both **Next.js (Web DOM)** and **Native AOT (`android`, `ios`, `windows`, `macos`, `linux`)**. Complete React / Next.js parity is explicitly **not claimed**.
 
+Feature tests using `RuntimeHost`/`IrNativeApp` cover the development preview, not necessarily generated production binaries or every listed target. The generated-AOT boundary test verifies the compiler dependency boundary only.
+
 ## Web Build
 - Executed by standard Next.js (`next build`, Next.js `16.5.0` verified on `examples/my-app` with `9` routes and on independently scaffolded `.tgz` apps with `5` static outputs; `tsc --noEmit` and `@pingnative/compiler` `validateAppTypeScriptSemantics` pass with `0` errors) using `@pingnative/next` and `@pingnative/core`.
 
@@ -19,4 +21,5 @@ PingNative compiles a structured **TypeScript / React / Next.js App Router** sub
 | **`Link` / `useRouter` / Nested Layouts & Dynamic Routes** | Full | Supported | Multi-level layout stacking (`[app/layout.tsx, app/*/layout.tsx]`), `/customers/[id]`, query params, and history stack verified. |
 | **`<img>` / `next/image` / Inline `<svg>`** | Full | Supported (Linux `GdkPixbuf`/`Cairo` implementation awaiting Ubuntu CI run) | Local `public/` assets, remote HTTPS image caching, and vector SVG shapes across Android, iOS, Windows, macOS, and Linux. |
 | **Native SDK (`native.*`)** | Fallback | Target-specific | Lowercase `native` import from `@pingnative/core` (`native.filesystem.readFile`, `native.secureStorage.set`, `native.fetch.request`, `native.clipboard.write`). |
+| **React DOM `createPortal` / `<Portal>`** | Full | Unsupported (preview placeholder only) | `RuntimeHost` maps the `<Portal>` placeholder to a fixed overlay for a test; generated AOT rejects it with `PING-E1301`. Neither path implements React portal, focus, or lifecycle semantics. |
 | **Server API Routes / Third-Party DOM NPM Libraries** | Web-only | Unsupported in AOT | API route handlers (`route.ts`) remain Web-server-side; NPM UI libraries calling `document.*` require adapters (`pingnative migrate --dry-run`). |

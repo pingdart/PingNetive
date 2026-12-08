@@ -2,6 +2,10 @@
 
 PingNative compiles a structured **TypeScript / React / Next.js App Router** subset into standalone native binaries while running standard **Next.js (`next build`)** for Web. Complete 100% React DOM / Next.js parity is **not claimed** in `v0.1.0-alpha.5`.
 
+## Compatibility evidence boundary
+
+`IrNativeApp`/`eval_compiled_js_fn` provide development-preview and test execution. Generated native apps contain emitted Rust functions and do not depend on `pingnative-compiler`; the AOT boundary regression checks the generated manifest/source but does not execute a generated app for package parity. Node differential tests that use `RuntimeHost` must therefore be read as preview evidence, not production binary evidence.
+
 ## Inspecting & Migrating an Existing Next.js App (`check`, `inspect`, `migrate`)
 
 PingNative includes a non-destructive AST & App Router scanner (`crates/pingnative-cli/src/scanner.rs`) and atomic SHA-256 migration assistant (`--apply --yes` with `.pingnative/migrate-backup/`, conflict detection, and `--revert [--force]`) that inspect any Next.js app **without modifying source files** unless `--apply --yes` is explicitly passed:
@@ -37,5 +41,6 @@ Diagnostics classify every route, hook, package import, browser API, and CSS fea
 - **Imperative loops (`for`, `while`, `do`), `switch`, and `class` in third-party `node_modules` libraries**: Supported inside `crates/pingnative-compiler/src/js_aot.rs` for direct pure JS/TS/CJS package AOT compilation (including Phase 13.3 `Date`, shared mutable closures, `.bind()`, `arguments`, `?.`, `UnaryPlus`, `instanceof`/`in`, and `Ctor.prototype.*`); in TSX render bodies, prefer `.map()` / `.filter()` / `.reduce()` and conditional expressions.
 - Dynamic `eval()`, `new Function()`, arbitrary runtime `require(variable)`, and server-only secret SDKs (`firebase-admin`, `new Razorpay({ key_secret })` -> `PING-E1306`) remain explicitly rejected in client AOT builds.
 - Third-party NPM packages that directly mutate DOM (`document.createElement`, `getBoundingClientRect`, Canvas/WebGL libraries, CSS-in-JS runtime injectors) without native adapters are classified `WebOnly` / rejected with clear diagnostics.
+- The Phase 13.5F browser-API additions (`requestAnimationFrame`, observers, media queries, computed style, and the portal placeholder) are synchronous/fixed-viewport preview shims only. They are not native AOT support; generated code reports `PING-E1301` until matching production lowerings are implemented. `performance.now()` is lowered to the native monotonic clock.
 
 See also [docs/DEPENDENCY_ARCHITECTURE.md](docs/DEPENDENCY_ARCHITECTURE.md), [docs/NPM_COMPATIBILITY.md](docs/NPM_COMPATIBILITY.md), [docs/REACT_COMPATIBILITY.md](docs/REACT_COMPATIBILITY.md), and [docs/COMPILER_SUPPORT.md](docs/COMPILER_SUPPORT.md).

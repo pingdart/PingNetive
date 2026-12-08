@@ -18,8 +18,9 @@ use pingnative_runtime::web_apis::{
     is_js_date_object, js_abort_controller_new, js_array_buffer_is_view, js_array_buffer_new,
     js_array_from, js_buffer_static, js_bytes_method, js_crypto_get_random_values,
     js_data_view_call, js_data_view_new, js_date_call, js_date_new, js_date_now_ms,
-    js_date_parse_ms, js_date_utc_ms, js_fetch_perform, js_headers_call, js_headers_new,
-    js_math_call, js_object_call, js_readable_stream_new, js_reflect_call, js_regex_exec,
+    js_date_parse_ms, js_date_utc_ms, js_fetch_perform, js_get_computed_style, js_headers_call,
+    js_headers_new, js_match_media, js_math_call, js_object_call, js_performance_now_ms,
+    js_readable_stream_new, js_rect_from_bounds, js_reflect_call, js_regex_exec,
     js_regex_find_caps, js_regex_match, js_regex_replace, js_regex_split, js_regex_test,
     js_request_new, js_response_call, js_response_new, js_stream_call, js_transform_stream_new,
     js_typeof, js_uint8_array_new, js_url_parse_value, js_url_search_params_call,
@@ -2247,6 +2248,7 @@ fn synthetic_react_module(spec: &str) -> Option<LoadedJsModule> {
         "createElement",
         "cloneElement",
         "isValidElement",
+        "createPortal",
         "forwardRef",
         "memo",
         "Fragment",
@@ -4711,6 +4713,8 @@ impl<'a> JsParser<'a> {
                         | "WritableStream"
                         | "TransformStream"
                         | "Promise"
+                        | "ResizeObserver"
+                        | "IntersectionObserver"
                         | "Date"
                         | "Error"
                         | "TypeError"
@@ -5321,6 +5325,8 @@ struct EvalFrame {
     hook_ns: usize,
     hook_cursor: std::rc::Rc<std::cell::Cell<usize>>,
     expr_depth: usize,
+    call_depth: usize,
+    raf_depth: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl EvalFrame {
@@ -5337,6 +5343,8 @@ impl EvalFrame {
             hook_ns: 0,
             hook_cursor: std::rc::Rc::new(std::cell::Cell::new(0)),
             expr_depth: 0,
+            call_depth: 0,
+            raf_depth: std::rc::Rc::new(std::cell::Cell::new(0)),
         }
     }
 
@@ -5349,6 +5357,8 @@ impl EvalFrame {
             hook_ns,
             hook_cursor: std::rc::Rc::new(std::cell::Cell::new(0)),
             expr_depth: 0,
+            call_depth: 0,
+            raf_depth: std::rc::Rc::new(std::cell::Cell::new(0)),
         }
     }
 
@@ -5385,6 +5395,8 @@ impl EvalFrame {
             hook_ns: self.hook_ns,
             hook_cursor: self.hook_cursor.clone(),
             expr_depth: self.expr_depth,
+            call_depth: self.call_depth + 1,
+            raf_depth: self.raf_depth.clone(),
         }
     }
 
@@ -5855,6 +5867,24 @@ fn invoke_callable_val(
                         }
                     }
                     "cloneElement" => args.first().cloned().unwrap_or(StateValue::Null),
+                    "createPortal" => {
+                        let children = args.first().cloned().unwrap_or(StateValue::Null);
+                        let mut props = BTreeMap::new();
+                        props.insert(
+                            "className".into(),
+                            StateValue::Text("fixed inset-0 z-50".into()),
+                        );
+                        if let Some(t) = args.get(1) {
+                            props.insert("__portal_target".into(), t.clone());
+                        }
+                        let mut vnode = BTreeMap::new();
+                        vnode.insert("__pn_jsx".into(), StateValue::Bool(true));
+                        vnode.insert("__pn_portal".into(), StateValue::Bool(true));
+                        vnode.insert("type".into(), StateValue::Text("overlay".into()));
+                        vnode.insert("props".into(), StateValue::Object(props));
+                        vnode.insert("children".into(), StateValue::Array(vec![children]));
+                        StateValue::Object(vnode)
+                    }
                     "isValidElement" => StateValue::Bool(
                         matches!(args.first(), Some(StateValue::Object(m)) if m.get("__pn_jsx").is_some_and(StateValue::as_bool)),
                     ),
@@ -6043,7 +6073,60 @@ fn invoke_callable_val(
                     }
                     StateValue::Int(1)
                 }
-                "clearTimeout" | "clearInterval" | "util.inherits" => StateValue::Null,
+                "clearTimeout" | "clearInterval" | "util.inherits" | "cancelAnimationFrame" => {
+                    StateValue::Null
+                }
+                "requestAnimationFrame" => {
+                    static RAF_SEQ: std::sync::atomic::AtomicI64 =
+                        std::sync::atomic::AtomicI64::new(1);
+                    let id = RAF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let cur_raf = frame.raf_depth.get();
+                    if cur_raf < 4 {
+                        frame.raf_depth.set(cur_raf + 1);
+                        if let Some(cb) = args.first().filter(|v| is_callable_val(v)) {
+                            let ts = StateValue::Float(js_performance_now_ms());
+                            let _ = invoke_callable_val(
+                                bundle,
+                                frame,
+                                cb,
+                                StateValue::Null,
+                                &[ts],
+                                depth + 1,
+                            );
+                        }
+                        frame.raf_depth.set(cur_raf);
+                    }
+                    StateValue::Int(id)
+                }
+                "performance.now" => StateValue::Float(js_performance_now_ms()),
+                "matchMedia" => {
+                    let q = args.first().map(StateValue::display).unwrap_or_default();
+                    js_match_media(&q, 1280.0, 800.0)
+                }
+                "getComputedStyle" => {
+                    js_get_computed_style(args.first().unwrap_or(&StateValue::Null))
+                }
+                "ResizeObserver" => {
+                    let mut m = BTreeMap::new();
+                    m.insert("__type".into(), StateValue::Text("ResizeObserver".into()));
+                    if let Some(cb) = args.first() {
+                        m.insert("__cb".into(), cb.clone());
+                    }
+                    m.insert("__observed".into(), StateValue::Array(Vec::new()));
+                    StateValue::Object(m)
+                }
+                "IntersectionObserver" => {
+                    let mut m = BTreeMap::new();
+                    m.insert(
+                        "__type".into(),
+                        StateValue::Text("IntersectionObserver".into()),
+                    );
+                    if let Some(cb) = args.first() {
+                        m.insert("__cb".into(), cb.clone());
+                    }
+                    m.insert("__observed".into(), StateValue::Array(Vec::new()));
+                    StateValue::Object(m)
+                }
                 other => {
                     if let Some(m) = other.strip_prefix("Reflect.") {
                         js_reflect_call(m, args)
@@ -6796,6 +6879,12 @@ fn js_global_this_obj() -> StateValue {
         "TransformStream",
         "EventEmitter",
         "Promise",
+        "ResizeObserver",
+        "IntersectionObserver",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "matchMedia",
+        "getComputedStyle",
         "Function",
         "queueMicrotask",
         "setTimeout",
@@ -6838,12 +6927,29 @@ fn js_global_this_obj() -> StateValue {
         StateValue::Text("__pn_builtin:crypto.getRandomValues".into()),
     );
     g.insert("crypto".into(), StateValue::Object(crypto_ns));
+    let mut perf_ns = BTreeMap::new();
+    perf_ns.insert(
+        "now".into(),
+        StateValue::Text("__pn_builtin:performance.now".into()),
+    );
+    g.insert("performance".into(), StateValue::Object(perf_ns));
+    g.insert("innerWidth".into(), StateValue::Int(1280));
+    g.insert("innerHeight".into(), StateValue::Int(800));
+    g.insert("devicePixelRatio".into(), StateValue::Float(2.0));
     StateValue::Object(g)
 }
 
 fn js_global_var(name: &str) -> StateValue {
     match name {
         "globalThis" | "global" | "self" | "window" => js_global_this_obj(),
+        "performance" => {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "now".into(),
+                StateValue::Text("__pn_builtin:performance.now".into()),
+            );
+            StateValue::Object(m)
+        }
         "Reflect" => {
             let mut m = BTreeMap::new();
             for rm in [
@@ -6874,13 +6980,53 @@ fn js_global_var(name: &str) -> StateValue {
             }
             StateValue::Object(m)
         }
-        "RegExp" | "Object" | "Array" | "String" | "Number" | "Boolean" | "Date" | "Map"
-        | "Set" | "Error" | "TypeError" | "RangeError" | "URL" | "URLSearchParams" | "Headers"
-        | "Request" | "Response" | "AbortController" | "AbortSignal" | "fetch" | "TextEncoder"
-        | "TextDecoder" | "ArrayBuffer" | "Uint8Array" | "DataView" | "Buffer"
-        | "ReadableStream" | "WritableStream" | "TransformStream" | "EventEmitter" | "Promise"
-        | "Function" | "queueMicrotask" | "setTimeout" | "clearTimeout" | "clearInterval"
-        | "encodeURIComponent" | "decodeURIComponent" | "parseInt" | "parseFloat" | "isNaN"
+        "RegExp"
+        | "Object"
+        | "Array"
+        | "String"
+        | "Number"
+        | "Boolean"
+        | "Date"
+        | "Map"
+        | "Set"
+        | "Error"
+        | "TypeError"
+        | "RangeError"
+        | "URL"
+        | "URLSearchParams"
+        | "Headers"
+        | "Request"
+        | "Response"
+        | "AbortController"
+        | "AbortSignal"
+        | "fetch"
+        | "TextEncoder"
+        | "TextDecoder"
+        | "ArrayBuffer"
+        | "Uint8Array"
+        | "DataView"
+        | "Buffer"
+        | "ReadableStream"
+        | "WritableStream"
+        | "TransformStream"
+        | "EventEmitter"
+        | "Promise"
+        | "ResizeObserver"
+        | "IntersectionObserver"
+        | "requestAnimationFrame"
+        | "cancelAnimationFrame"
+        | "matchMedia"
+        | "getComputedStyle"
+        | "Function"
+        | "queueMicrotask"
+        | "setTimeout"
+        | "clearTimeout"
+        | "clearInterval"
+        | "encodeURIComponent"
+        | "decodeURIComponent"
+        | "parseInt"
+        | "parseFloat"
+        | "isNaN"
         | "isFinite" => StateValue::Text(format!("__pn_builtin:{name}")),
         _ => StateValue::Null,
     }
@@ -7534,6 +7680,27 @@ fn eval_js_expr_inner(
                 "ReadableStream" => Ok(js_readable_stream_new(eval_args.first())),
                 "WritableStream" => Ok(js_writable_stream_new(eval_args.first())),
                 "TransformStream" => Ok(js_transform_stream_new()),
+                "ResizeObserver" => {
+                    let mut m = BTreeMap::new();
+                    m.insert("__type".into(), StateValue::Text("ResizeObserver".into()));
+                    if let Some(cb) = eval_args.first() {
+                        m.insert("__cb".into(), cb.clone());
+                    }
+                    m.insert("__observed".into(), StateValue::Array(Vec::new()));
+                    Ok(StateValue::Object(m))
+                }
+                "IntersectionObserver" => {
+                    let mut m = BTreeMap::new();
+                    m.insert(
+                        "__type".into(),
+                        StateValue::Text("IntersectionObserver".into()),
+                    );
+                    if let Some(cb) = eval_args.first() {
+                        m.insert("__cb".into(), cb.clone());
+                    }
+                    m.insert("__observed".into(), StateValue::Array(Vec::new()));
+                    Ok(StateValue::Object(m))
+                }
                 "EventEmitter" => {
                     if let Some(cid) = bundle
                         .classes
@@ -7789,11 +7956,33 @@ fn eval_js_call(
                 let s = args.first().map(StateValue::display).unwrap_or_default();
                 Ok(StateValue::Text(decode_uri_component(&s)))
             }
-            "fetch" | "Request" | "Response" | "Headers" | "AbortController" | "URL"
-            | "URLSearchParams" | "TextEncoder" | "TextDecoder" | "ArrayBuffer" | "Uint8Array"
-            | "DataView" | "Buffer" | "ReadableStream" | "WritableStream" | "TransformStream"
-            | "EventEmitter" | "queueMicrotask" | "setTimeout" | "clearTimeout"
-            | "clearInterval" => {
+            "fetch"
+            | "Request"
+            | "Response"
+            | "Headers"
+            | "AbortController"
+            | "URL"
+            | "URLSearchParams"
+            | "TextEncoder"
+            | "TextDecoder"
+            | "ArrayBuffer"
+            | "Uint8Array"
+            | "DataView"
+            | "Buffer"
+            | "ReadableStream"
+            | "WritableStream"
+            | "TransformStream"
+            | "EventEmitter"
+            | "queueMicrotask"
+            | "setTimeout"
+            | "clearTimeout"
+            | "clearInterval"
+            | "ResizeObserver"
+            | "IntersectionObserver"
+            | "requestAnimationFrame"
+            | "cancelAnimationFrame"
+            | "matchMedia"
+            | "getComputedStyle" => {
                 if name == "AbortController"
                     || name == "URL"
                     || name == "URLSearchParams"
@@ -7815,6 +8004,12 @@ fn eval_js_call(
                     || name == "setTimeout"
                     || name == "clearTimeout"
                     || name == "clearInterval"
+                    || name == "ResizeObserver"
+                    || name == "IntersectionObserver"
+                    || name == "requestAnimationFrame"
+                    || name == "cancelAnimationFrame"
+                    || name == "matchMedia"
+                    || name == "getComputedStyle"
                 {
                     let builtin = StateValue::Text(format!("__pn_builtin:{name}"));
                     return invoke_callable_val(
@@ -7946,6 +8141,26 @@ fn eval_js_call(
                     }
                     ("console", "log" | "warn" | "error" | "info" | "debug") => {
                         return Ok(StateValue::Null);
+                    }
+                    ("performance", "now") => {
+                        return Ok(StateValue::Float(js_performance_now_ms()));
+                    }
+                    ("window" | "globalThis", "matchMedia") => {
+                        let q = args.first().map(StateValue::display).unwrap_or_default();
+                        return Ok(js_match_media(&q, 1280.0, 800.0));
+                    }
+                    ("window" | "globalThis", "requestAnimationFrame") => {
+                        let b = StateValue::Text("__pn_builtin:requestAnimationFrame".into());
+                        return invoke_callable_val(bundle, frame, &b, StateValue::Null, &args, 1)
+                            .map(|(r, _)| r);
+                    }
+                    ("window" | "globalThis", "cancelAnimationFrame") => {
+                        return Ok(StateValue::Null);
+                    }
+                    ("window" | "globalThis", "getComputedStyle") => {
+                        return Ok(js_get_computed_style(
+                            args.first().unwrap_or(&StateValue::Null),
+                        ));
                     }
                     ("String", "fromCharCode") => {
                         let text: String = args
@@ -8112,6 +8327,86 @@ fn eval_js_call(
                             );
                             let next = recv.clone().with_prop("signal", StateValue::Object(sig));
                             assign_target_with_alias(target, next, bundle, frame);
+                            return Ok(StateValue::Null);
+                        }
+                        "ResizeObserver" => {
+                            if prop == "observe" {
+                                let tgt = args.first().cloned().unwrap_or(StateValue::Null);
+                                let w = match tgt.get_prop("width") {
+                                    StateValue::Int(n) => n as f64,
+                                    StateValue::Float(f) => f,
+                                    _ => 1280.0,
+                                };
+                                let h = match tgt.get_prop("height") {
+                                    StateValue::Int(n) => n as f64,
+                                    StateValue::Float(f) => f,
+                                    _ => 800.0,
+                                };
+                                let rect = js_rect_from_bounds(0.0, 0.0, w, h);
+                                let mut entry = BTreeMap::new();
+                                entry.insert("target".into(), tgt.clone());
+                                entry.insert("contentRect".into(), rect);
+                                if let Some(cb) = map.get("__cb").filter(|c| is_callable_val(c)) {
+                                    let _ = invoke_callable_val(
+                                        bundle,
+                                        frame,
+                                        cb,
+                                        recv.clone(),
+                                        &[
+                                            StateValue::Array(vec![StateValue::Object(entry)]),
+                                            recv.clone(),
+                                        ],
+                                        1,
+                                    )?;
+                                }
+                                let next = recv.clone().with_prop(
+                                    "__observed",
+                                    recv.get_prop("__observed").push_item(tgt),
+                                );
+                                assign_target_with_alias(target, next, bundle, frame);
+                            } else if prop == "disconnect" {
+                                let next = recv
+                                    .clone()
+                                    .with_prop("__observed", StateValue::Array(Vec::new()));
+                                assign_target_with_alias(target, next, bundle, frame);
+                            }
+                            return Ok(StateValue::Null);
+                        }
+                        "IntersectionObserver" => {
+                            if prop == "observe" {
+                                let tgt = args.first().cloned().unwrap_or(StateValue::Null);
+                                let rect = js_rect_from_bounds(0.0, 0.0, 1280.0, 800.0);
+                                let mut entry = BTreeMap::new();
+                                entry.insert("target".into(), tgt);
+                                entry.insert("isIntersecting".into(), StateValue::Bool(true));
+                                entry.insert("intersectionRatio".into(), StateValue::Float(1.0));
+                                entry.insert("boundingClientRect".into(), rect);
+                                if let Some(cb) = map.get("__cb").filter(|c| is_callable_val(c)) {
+                                    let _ = invoke_callable_val(
+                                        bundle,
+                                        frame,
+                                        cb,
+                                        recv.clone(),
+                                        &[
+                                            StateValue::Array(vec![StateValue::Object(entry)]),
+                                            recv.clone(),
+                                        ],
+                                        1,
+                                    )?;
+                                }
+                            }
+                            return Ok(StateValue::Null);
+                        }
+                        "CSSStyleDeclaration" if prop == "getPropertyValue" => {
+                            let k = args.first().map(StateValue::display).unwrap_or_default();
+                            return Ok(recv.get_prop(&k));
+                        }
+                        "MediaQueryList"
+                            if prop == "addEventListener"
+                                || prop == "removeEventListener"
+                                || prop == "addListener"
+                                || prop == "removeListener" =>
+                        {
                             return Ok(StateValue::Null);
                         }
                         "Response" => {
@@ -8503,7 +8798,7 @@ fn eval_js_fn_in_frame_wb(
     caller: &EvalFrame,
     depth: usize,
 ) -> Result<(StateValue, StateValue), StateValue> {
-    if depth > 64 {
+    if depth > 64 || caller.call_depth > 96 {
         return Err(StateValue::Text("Maximum recursion depth exceeded".into()));
     }
     let Some(func) = bundle.functions.get(fn_id) else {
@@ -9696,6 +9991,28 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
     }
 }
 
+fn is_preview_only_browser_api(name: &str) -> bool {
+    matches!(
+        name,
+        "requestAnimationFrame"
+            | "cancelAnimationFrame"
+            | "matchMedia"
+            | "getComputedStyle"
+            | "ResizeObserver"
+            | "IntersectionObserver"
+            | "innerWidth"
+            | "innerHeight"
+            | "devicePixelRatio"
+    )
+}
+
+fn emit_preview_only_aot_error(name: &str) -> String {
+    let message = format!(
+        "PING-E1301: `{name}` is available only in the development preview; native AOT lowering is not implemented"
+    );
+    format!("{{ compile_error!({message:?}); StateValue::Null }}")
+}
+
 fn emit_js_expr_rust(expr: &JsExpr) -> String {
     match expr {
         JsExpr::Lit(v) => match v {
@@ -9892,6 +10209,14 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                 if ns == "crypto" && matches!(prop.as_str(), "randomUUID" | "getRandomValues") {
                     return format!("StateValue::Text(\"__pn_builtin:crypto.{prop}\".to_string())");
                 }
+                if ns == "performance" && prop == "now" {
+                    return "StateValue::Text(\"__pn_builtin:performance.now\".into())".into();
+                }
+                if matches!(ns.as_str(), "window" | "globalThis")
+                    && is_preview_only_browser_api(prop)
+                {
+                    return emit_preview_only_aot_error(prop);
+                }
             }
             if prop == "length" {
                 format!(
@@ -9917,6 +10242,8 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             } else if class_name == "Date" {
                 let arg_list: Vec<String> = args.iter().map(emit_js_expr_rust).collect();
                 format!("pingnative_runtime::web_apis::js_date_new(&[{}])", arg_list.join(", "))
+            } else if matches!(class_name.as_str(), "ResizeObserver" | "IntersectionObserver") {
+                emit_preview_only_aot_error(class_name)
             } else if class_name == "Uint8Array" {
                 let n = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Int(0)".into());
                 format!("StateValue::Array(vec![StateValue::Int(0); ({n}).as_i64().clamp(0, 65_536) as usize])")
@@ -9929,6 +10256,11 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             }
         }
         JsExpr::NewExpr { callee, args } => {
+            if let JsExpr::Var(name) = callee.as_ref() {
+                if matches!(name.as_str(), "ResizeObserver" | "IntersectionObserver") {
+                    return emit_preview_only_aot_error(name);
+                }
+            }
             let ce = emit_js_expr_rust(callee);
             let arg_list: Vec<String> = args.iter().map(emit_js_expr_rust).collect();
             let args_arr = format!("[{}]", arg_list.join(", "));
@@ -9941,11 +10273,26 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             let args_arr = format!("[{}]", arg_list.join(", "));
             match callee.as_ref() {
                 JsExpr::FnRef(id) => format!("__ping_js_fn_{id}(&{args_arr})"),
-                JsExpr::Var(name) => format!(
-                    "{{ let __f = __vars.get({name:?}).cloned().unwrap_or(StateValue::Null); if let StateValue::Text(ref t) = __f {{ if let Some(id) = t.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(id, &{args_arr}) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }}"
-                ),
+                JsExpr::Var(name) => {
+                    if is_preview_only_browser_api(name) || name == "createPortal" {
+                        return emit_preview_only_aot_error(name);
+                    }
+                    format!(
+                        "{{ let __f = __vars.get({name:?}).cloned().unwrap_or(StateValue::Null); if let StateValue::Text(ref t) = __f {{ if let Some(id) = t.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(id, &{args_arr}) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }}"
+                    )
+                }
                 JsExpr::Prop { target, prop } => {
                     if let JsExpr::Var(ns) = target.as_ref() {
+                        if ns == "performance" && prop == "now" {
+                            return "StateValue::Float(pingnative_runtime::web_apis::js_performance_now_ms())".into();
+                        }
+                        if (matches!(ns.as_str(), "window" | "globalThis")
+                            && is_preview_only_browser_api(prop))
+                            || (matches!(ns.as_str(), "React" | "ReactDOM")
+                                && prop == "createPortal")
+                        {
+                            return emit_preview_only_aot_error(prop);
+                        }
                         match ns.as_str() {
                             "Math" => return format!("pingnative_runtime::web_apis::js_math_call({prop:?}, &{args_arr})"),
                             "Object" => return format!("pingnative_runtime::web_apis::js_object_call({prop:?}, &{args_arr})"),

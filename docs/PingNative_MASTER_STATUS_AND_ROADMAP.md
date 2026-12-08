@@ -2,13 +2,13 @@
 
 **Snapshot:** 8 December 2026  
 **Version:** `0.1.0-alpha.5` (internal Developer Preview)  
-**Latest reported commit:** `32e8a3d` on `origin/main`  
+**Latest reported commit:** `948ad48` on `origin/main`
 **Repository:** https://github.com/pingdart/PingNetive  
 **License:** MIT (reported package metadata)  
 **Next milestone:** `0.1.0-beta.1`, conditional on release gates  
 **Publication:** Public npm publication and GitHub release have not been performed according to the reports.
 
-> This is a consolidated handover based on the implementation reports and earlier audit documents supplied in the conversation. It is not an independent source-code audit or CI run. A feature being implemented does not establish that it works on every platform. Historical tests are not latest-commit tests.
+> This snapshot includes local source inspection and validation on macOS `aarch64` against `948ad48` plus uncommitted Phase 13.5F working-tree changes. It is not a remote CI run or six-platform package audit. Historical platform and package results are not latest-commit tests; implementation does not establish cross-platform behavior.
 
 ## 1. What is PingNative?
 
@@ -251,9 +251,13 @@ Authenticate locally using authorized repository access; do not place credential
 
 ### Later feature work (not current beta scope)
 
-- **Phase 13 & 13.2 — Standard NPM Dependency Compatibility Engine (Implemented & Verified on Windows/Linux; Tracked in `docs/DEPENDENCY_TASKS.md`)**:
+- **Phase 13 — Standard NPM Compatibility (Selected APIs; Six-Target Behavior Pending; tracked in `docs/DEPENDENCY_TASKS.md`)**:
   - `PingResolver` (`crates/pingnative-compiler/src/resolver.rs`), `PingAOT` (`crates/pingnative-compiler/src/js_aot.rs` direct ESM/CJS/TS compilation + differential `node` parity + real `node_modules` `GenIcon`/`createLucideIcon` SVG extraction), `PingBridge` (`adapters.rs`, Axios headers/interceptors/4xx/5xx `AxiosError`/cancel, Zod extended schemas & pure-Rust `RegExp`, Zustand merge/`subscribe`/`BinOp::Sub`, Lodash helpers, React Hook Form `{...register}`/`watch`/`errors`/`handleSubmit`, Framer Motion `ActiveMotion` transitions, live RFC-6455 + Engine.IO v4 `SocketIoClient` in `socketio.rs`, Firebase/Razorpay + `PING-E1306` secret guards), OS CSPRNG `crypto.randomUUID()` (`BCryptGenRandom` / `/dev/urandom`), and `pingnative deps check|list|inspect|report`.
   - **Latest Verified Phase 13.2 Counts**: Windows parallel `cargo test --workspace` **101/101 passed** (`cli` 21, `compiler` 27, `css` 3, `renderer` 21, `router` 2, `runtime` 27), Windows release EXE `2,903,552 B` (`dumpbin /DEPENDENTS` clean, 0 JS engines); Linux WSL2 `Ubuntu-24.04` parallel `cargo test --workspace` under `dbus-run-session` **96/96 passed, 0 failed, 0 skipped** (`linux_services.c` `PnSecretSchema` fixed), Linux ELF `20,624,232 B` (default build profile, `ldd` clean, `xvfb-run` smoke exit 0). Android/iOS/macOS re-verification on live targets remains pending (`P13-10`).
+  - Package differential tests and the phase 13.3/13.4 `aot_worker` use `IrNativeApp`/`RuntimeHost`; their results establish preview behavior, not generated executable package parity. Historical macOS builds and current platform test counts must not be used as evidence for six-target NPM API behavior.
+  - **Production evaluator boundary (`948ad48`)**: `generated_app_executes_package_aot_without_compiler_interpreter_dependency` verifies generated Rust package functions and confirms the generated app manifest/source exclude `pingnative-compiler` and `eval_compiled_js_fn`. It checks source/dependency structure, not the runtime semantics of a generated binary.
+  - **Local validation (8 December 2026, macOS `aarch64`, `948ad48` + uncommitted worktree)**: `cargo test --workspace` **111 passed, 1 ignored**; `cargo fmt --all -- --check` passed; strict workspace Clippy passed with **0 warnings**; `npm --workspace=my-app run build` passed with **11/11 routes**. These checks do not substitute for package parity on Android, iOS, Windows, Linux, or Web.
+  - The current uncommitted Phase 13.5F work exercises browser API shims in `RuntimeHost`. Synchronous `requestAnimationFrame`, fixed viewport media queries, synthetic observer geometry, and the portal placeholder are preview-only; generated native code rejects these APIs with `PING-E1301` until real lowerings exist. `performance.now()` has a direct runtime lowering.
 - Broaden TypeScript and React compatibility without introducing a native JS VM; improve module resolution, supported hooks and third-party adapters.
 - Expand PingCSS layout/style fidelity, transitions, transformations and optional GPU compositor after profiling.
 - Complete real hardware operations and platform parity; add NFC/USB/advanced sensors only where appropriate.

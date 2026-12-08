@@ -306,7 +306,12 @@ fn build_render_node(
         None => ir.id,
     };
 
-    let mut node = RenderNode::element(node_id, &ir.tag, &class_name);
+    let tag = if ir.tag == "__portal_preview__" {
+        "div"
+    } else {
+        &ir.tag
+    };
+    let mut node = RenderNode::element(node_id, tag, &class_name);
     if let Some(kexpr) = &ir.key_expr {
         node = node.with_key(eval_expr_env(kexpr, state, env).display());
     }

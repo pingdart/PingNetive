@@ -1,6 +1,8 @@
-# Native Adapters & Security Guarantees (`Phase 13.2`)
+# Native Adapters & Security Guarantees (Selected APIs)
 
 `PingBridge` (`crates/pingnative-compiler/src/adapters.rs`, `crates/pingnative-runtime/src/lib.rs`, `web_apis.rs`, `native.rs`, `socketio.rs`) binds standard NPM package APIs to native Rust implementations without any embedded JavaScript runtime.
+
+Adapter behavior tests that run through `RuntimeHost`/`IrNativeApp` verify development-preview semantics. They do not independently establish generated executable behavior or six-target package parity; see [NPM_COMPATIBILITY.md](NPM_COMPATIBILITY.md) for the current evidence boundary.
 
 ## Adapter Implementation Summary
 

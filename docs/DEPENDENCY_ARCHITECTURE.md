@@ -2,6 +2,12 @@
 
 Developers install and import standard NPM packages directly in a standard Next.js / React project. Native builds execute **zero JavaScript engines** (no WebView, Hermes, V8, or JavaScriptCore) and require **no `@pingnative/*` replacement packages**.
 
+## Execution and evidence boundary
+
+`IrNativeApp` and `eval_compiled_js_fn` support development preview and tests. Production app generation emits Rust functions and its generated manifest excludes `pingnative-compiler`; this is verified by `generated_app_executes_package_aot_without_compiler_interpreter_dependency` (`948ad48`). That test checks generated source and dependencies, not runtime equivalence of generated executables.
+
+The existing NPM package differential tests and the local Phase 13.5F browser-abstraction test use `RuntimeHost`/`IrNativeApp`. They are preview evidence, not proof of production AOT package behavior. Phase 13.5F's synchronous animation-frame callback, fixed viewport, synthetic observer geometry, and portal placeholder are not claimed as browser or native compatibility. The production emitter rejects these preview-only APIs with `PING-E1301`; `performance.now()` has a direct lowering.
+
 ## Execution Paths
 
 1. **Direct Package AOT Compilation (`PingAOT` — `crates/pingnative-compiler/src/js_aot.rs`)**

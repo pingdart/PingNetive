@@ -7694,13 +7694,22 @@ impl<'a> Parser<'a> {
                 text_segments.push(TextSegmentIr::Literal(fb));
             }
         }
+        let is_portal = raw_tag == "Portal" || raw_tag.ends_with(".Portal");
         let node_id = self.next_node_id;
         self.next_node_id += 1;
         Ok(JsxNodeIr {
             id: node_id,
             key_expr: None,
-            tag: "__fragment__".into(),
-            class_name: String::new(),
+            tag: if is_portal {
+                "__portal_preview__".into()
+            } else {
+                "__fragment__".into()
+            },
+            class_name: if is_portal {
+                "fixed inset-0 z-50".into()
+            } else {
+                String::new()
+            },
             class_segments: Vec::new(),
             on_click: None,
             input_slot: None,

@@ -859,7 +859,14 @@ fn emit_node_builder(
         ),
         None => node.id.to_string(),
     };
-    if node.class_segments.is_empty() {
+    if node.tag == "__portal_preview__" {
+        let message = "PING-E1301: React portal preview placeholder has no native AOT lowering";
+        let _ = writeln!(
+            out,
+            "{pad}{{ compile_error!({message:?}); RenderNode::element({id_expr}, \"div\", {:?}) }}",
+            node.class_name
+        );
+    } else if node.class_segments.is_empty() {
         let _ = writeln!(
             out,
             "{pad}RenderNode::element({id_expr}, {:?}, {:?})",
