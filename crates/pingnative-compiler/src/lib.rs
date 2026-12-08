@@ -1800,6 +1800,14 @@ export default function Page() {
             rust_code.contains("__ping_js_fn_"),
             "expected emitted Rust JS functions"
         );
+        assert!(
+            !rust_code.contains(", (0),") && !rust_code.contains("(0)\n"),
+            "JS module/builtin/typeof expressions must not lower to (0) in emit_expr_display"
+        );
+        assert!(
+            rust_code.contains("pingnative_runtime::web_apis::js_typeof(&"),
+            "expected js_typeof lowering in generated Rust for UnaryTypeof"
+        );
 
         let mut host = RuntimeHost::new(IrNativeApp::new(ir));
         let tree = host.tree();

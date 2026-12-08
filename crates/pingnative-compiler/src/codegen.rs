@@ -1365,7 +1365,12 @@ fn emit_expr_display(expr: &ExprIr, ir: &ComponentIr) -> String {
         | ExprIr::LodashOp { .. }
         | ExprIr::ZodSafeParse { .. }
         | ExprIr::UrlProp { .. }
-        | ExprIr::RandomUuid => format!("{}.display()", emit_expr_value(expr, ir)),
+        | ExprIr::RandomUuid
+        | ExprIr::UnaryTypeof(_)
+        | ExprIr::JsBuiltinCall { .. }
+        | ExprIr::DateMethod { .. }
+        | ExprIr::JsModuleCall { .. }
+        | ExprIr::JsMethodCall { .. } => format!("{}.display()", emit_expr_value(expr, ir)),
         ExprIr::EventValue => "state.event_text".into(),
         ExprIr::UnaryNot(_)
         | ExprIr::Binary {
@@ -1927,7 +1932,12 @@ fn emit_bool_expr_inner(expr: &ExprIr, ir: &ComponentIr, top_level: bool) -> Str
         | ExprIr::ZodSafeParse { .. }
         | ExprIr::UrlProp { .. }
         | ExprIr::RandomUuid
-        | ExprIr::JsonParse(_) => format!("({}).as_bool()", emit_expr_value(expr, ir)),
+        | ExprIr::JsonParse(_)
+        | ExprIr::UnaryTypeof(_)
+        | ExprIr::JsBuiltinCall { .. }
+        | ExprIr::DateMethod { .. }
+        | ExprIr::JsModuleCall { .. }
+        | ExprIr::JsMethodCall { .. } => format!("({}).as_bool()", emit_expr_value(expr, ir)),
         ExprIr::RouterProp(RouterPropKind::CanGoBack) => "(state.nav_history.len() > 1)".into(),
         ExprIr::RouterProp(_) => format!("!({}).is_empty()", emit_expr_display(expr, ir)),
         ExprIr::EventValue => "!state.event_text.is_empty()".into(),
@@ -2006,7 +2016,14 @@ fn emit_int_or_bool_expr(expr: &ExprIr, ir: &ComponentIr) -> String {
         ExprIr::StateRef(slot) => format!("state.get_i64({slot})"),
         ExprIr::RefGet(slot) => format!("state.get_ref({slot}).as_i64()"),
         ExprIr::LocalVar(name) => format!("{}.as_i64()", sanitize_local_ident(name)),
-        ExprIr::PropAccess { .. } | ExprIr::IndexAccess { .. } | ExprIr::ArrayMethod { .. } => {
+        ExprIr::PropAccess { .. }
+        | ExprIr::IndexAccess { .. }
+        | ExprIr::ArrayMethod { .. }
+        | ExprIr::UnaryTypeof(_)
+        | ExprIr::JsBuiltinCall { .. }
+        | ExprIr::DateMethod { .. }
+        | ExprIr::JsModuleCall { .. }
+        | ExprIr::JsMethodCall { .. } => {
             format!("({}).as_i64()", emit_expr_value(expr, ir))
         }
         ExprIr::StrLen(inner) => match inner.as_ref() {
