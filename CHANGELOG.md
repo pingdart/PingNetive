@@ -2,6 +2,15 @@
 
 All notable changes to **PingNative** are documented in this file.
 
+## [`0.1.0-alpha.5` — Phase 13.2 Update] — Standard NPM Dependency Compatibility Engine & Linux/Windows Parallel Verification
+
+### Direct JS/TS Package AOT, Native Adapters & Security (`crates/pingnative-compiler`, `crates/pingnative-runtime`, `crates/pingnative-renderer`)
+- **Direct Package AOT (`js_aot.rs`, `resolver.rs`)**: Added `JsCompilerSession`, `JsParser`, `emit_rust_js_bundle`, and `extract_icon_svg_from_file` compiling installed ESM/CJS/TS `node_modules` libraries and `GenIcon`/`createLucideIcon` SVG definitions directly to Rust without V8/Hermes/WebView (`compiles_arbitrary_node_modules_js_and_cjs_packages_with_node_parity`), plus lockfile resolution (`pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`).
+- **Expanded Protocol & UI Adapters (`web_apis.rs`, `native.rs`, `socketio.rs`, `parser.rs`, `lib.rs`)**: Added `HttpResponseDetails` / `http_fetch_detailed` headers, interceptors, `AxiosError` (4xx/5xx/`ERR_CANCELED`); Zod `array`/`enum`/`literal`/`union`/`nullable`/`default`/`url`/`uuid`/`regex`/`issues` via pure-Rust `RegExp`; Zustand partial merge & `BinOp::Sub`; Lodash helpers; React Hook Form `{...register}` + `watch` + `errors` + deferred `<form>` `handleSubmit`; `ActiveMotion` frame-scheduled transitions; pure-Rust `SocketIoClient` (RFC-6455 + Engine.IO v4 + Linux OpenSSL `pn_linux_tls_*`); and `PING-E1306` secret guards (`firebase-admin`, Razorpay `key_secret`).
+- **OS CSPRNG & Parallel Isolation (`web_apis.rs`, `linux_services.c`, `pingnative-renderer`)**: Switched `crypto.randomUUID()` to `fill_os_csprng_bytes` (`BCryptGenRandom` on Windows, `/dev/urandom` on Unix), guarded renderer cache tests with `layout_test_guard()`, and fixed `PnSecretSchema` trailing `reserved` fields. Verified `101/101` Windows parallel tests (`2,903,552 B` release EXE) and `96/96` Linux WSL2 parallel tests under `dbus-run-session` (`20,624,232 B` ELF, `ldd` & `xvfb-run` clean).
+
+---
+
 ## [`0.1.0-alpha.5`] — Virtualized Rendering, Sustained 60s Benchmarks & Six-Platform Accessibility
 
 ### Lazy Virtualized Rendering & Layout Optimization (`packages/core`, `crates/pingnative-compiler`, `crates/pingnative-runtime`, `crates/pingnative-renderer`, `crates/pingnative-css`)

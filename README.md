@@ -27,8 +27,8 @@ React + Next.js App Router (TS / TSX) + @pingnative/core (`native.*`, `VirtualLi
 | **macOS (Universal `arm64` + `x86_64`)** | **Standalone & External-`.tgz` Verified** | `3.36 MiB` (`3,519,760 B`) universal binary (`4.12 MiB` `.app` bundle) + `2.24 MiB` `.dmg`, SHA-256 Keychain vault, live `NSURLSession` TLS POST, **`59.70 FPS` over `60s`** live Cocoa presentation (`0.62 ms` `avg_draw_ms`), `0.373 ms` `VirtualList 5K` / `0.367 ms` `VirtualList 100K`; external `.tgz` app (`1,100,672 B`) built & launched outside repo. |
 | **iOS (Xcode / Simulator)** | **Simulator & External-`.tgz` Verified (`7/7` XCTests)** | `PingNativeIosTests` passing **`7/7` (`0` skipped) in `2.408s`** on `iPhone Duo` (`iOS 27.1`), including live HTTPS POST, WAV `AVAudioPlayer` lifecycle, and `testMediaLockReentrancyRegression` + `UIAccessibilityElement`; external `.tgz` `xcodebuild` Simulator & Device build passed. |
 | **Android (Multi-ABI)** | **Phase 10 Accessibility JNI + External Sync Implemented; Prior Emulator Verified (`36ce7e5`)** | Added `nativeAccessibilityJson` + `AccessibilityNodeProvider` (`PingNativeSurfaceView.kt`) alongside Phase 9 hardware SDK (`PingNativeNativeFeatures.kt`); external `.tgz` template sync verified (`ubuntu-latest` CI configured for Gradle/instrumentation). |
-| **Windows (Win32 x64)** | **Phase 10 Honest Capability Audit + Win32 Notify/UIA Updated; Prior Host Verified (`4068f3a`)** | Updated `win32::notify` to fail honestly (`UNSUPPORTED`), separated probe-only vs capture methods (`Pending`), portable `UiaNode`/capability tests pass on macOS; Win32 compilation targets `windows-latest` CI. |
-| **Linux (Wayland & X11)** | **Phase 10 Honest Probes + AT-SPI Semantic Roles + Portable Tests Verified (`ubuntu-latest` CI Pending)** | Linux `camera` marked probe-only (`Pending`), AT-SPI `list`/`table`/`list-item`/`heading` roles tested, CI `--sustained --sustained-secs 1` added. ELF execution targets `ubuntu-latest` CI. |
+| **Windows (Win32 x64)** | **Verified (`07d8136` / `101/101` Rust tests)** | Direct2D/DirectWrite + UIA + DPAPI + `BCryptGenRandom` CSPRNG; Phase 13.2 parallel workspace tests **101/101** passed (`clippy` 0 warnings); release EXE `2,903,552 B` (`dumpbin /DEPENDENTS` clean, 0 JS engines). |
+| **Linux (Wayland & X11)** | **Verified on WSL2 Ubuntu 24.04 (`96/96` Rust tests)** | Cairo/Pango/AT-SPI + Secret Service (`PnSecretSchema` fixed) + OpenSSL TLS (`pn_linux_tls_*`); parallel tests **96/96** under `dbus-run-session`; ELF `20,624,232 B` (default build, `ldd` clean, `xvfb-run` smoke exit 0). |
 
 ---
 
@@ -43,6 +43,7 @@ React + Next.js App Router (TS / TSX) + @pingnative/core (`native.*`, `VirtualLi
 | `pingnative inspect --app <dir> [--json]` | Detailed classification (`supported`, `requires-adapter`, `web-only`, `unsupported`) |
 | `pingnative migrate --app <dir> [--dry-run] [--apply --yes] [--revert [--force]]` | Atomic SHA-256 Next.js migration advisor with backup conflict guard (`.pingnative/migrate-backup/`) |
 | `pingnative bench --app <dir> [--json] [--with-aot-build] [--sustained --sustained-secs <n>]` | Measure TSX->IR, codegen, full AOT build, layout P50/P95/P99, `VirtualList` `500..100K`, `VirtualGrid` `50K`, and sustained multi-workload FPS |
+| `pingnative deps <check\|list\|inspect\|report> --app <dir>` | Audit standard `node_modules` NPM compatibility, lockfiles, native adapters, and AOT status |
 | `pingnative clean --app <dir>` | Remove `.pingnative` build artifacts |
 | `pingnative compile --app <dir>` | Run TS semantic pre-check + compile TSX routes into native Rust AOT crate |
 | `pingnative build <target> --app <dir>` | Build standalone native `.app`/`.dmg`, `.exe`, `.deb`/`.rpm`, `.apk`/`.aab`, Xcode project, or Next.js web bundle |
@@ -75,6 +76,11 @@ Full methodology and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - [docs/RENDERER_ARCHITECTURE.md](docs/RENDERER_ARCHITECTURE.md) — Flexbox solver, bounded caches, virtualization, SVG engine, and OS backends
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Reproducible compile, launch/TTFF/FPS, layout P50/P95/P99, `VirtualList`/`VirtualGrid` scaling, `60s` sustained & bundle benchmarks
 - [docs/RELEASE_NOTES_v0.1.0-alpha.5.md](docs/RELEASE_NOTES_v0.1.0-alpha.5.md) — `v0.1.0-alpha.5` virtualized rendering, `60s` FPS & 6-platform verification release notes
+- [docs/DEPENDENCY_ARCHITECTURE.md](docs/DEPENDENCY_ARCHITECTURE.md) — Phase 13.2 Standard NPM Dependency Compatibility Engine (`PingResolver`, `PingAOT` via `js_aot.rs`, `PingBridge`, `PingDOM`/`PingNode`)
+- [docs/NPM_COMPATIBILITY.md](docs/NPM_COMPATIBILITY.md) — Supported standard NPM packages (`axios`, `zod`, `zustand`, `lodash`, `react-icons`/`lucide-react`, `react-hook-form`, `framer-motion`, `socket.io-client`, `firebase`, `razorpay`, direct JS/TS AOT)
+- [docs/NATIVE_ADAPTERS.md](docs/NATIVE_ADAPTERS.md) — Adapter implementations, pure-Rust RFC-6455 / Engine.IO v4 `SocketIoClient`, OS CSPRNG, and `PING-E1306` secret guards
+- [docs/JAVASCRIPT_SUPPORT.md](docs/JAVASCRIPT_SUPPORT.md) — Direct ESM/CJS/TS package AOT compilation (`js_aot.rs`) and `RegExp`/built-ins
+- [docs/DEPENDENCY_TASKS.md](docs/DEPENDENCY_TASKS.md) & [docs/PingNative_MASTER_STATUS_AND_ROADMAP.md](docs/PingNative_MASTER_STATUS_AND_ROADMAP.md) — Phase 13.2 tracker & master roadmap
 - [SECURITY.md](SECURITY.md) — Vault isolation, log redaction, sandbox rules & checksum verification
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Workspace setup, tests, and architectural rules
 - [CHANGELOG.md](CHANGELOG.md) & [LICENSE](LICENSE) (MIT)

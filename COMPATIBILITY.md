@@ -34,10 +34,8 @@ Diagnostics classify every route, hook, package import, browser API, and CSS fea
 
 ## Unsupported / Web-Only Patterns in Native AOT
 
-- Classic imperative loops (`for`, `while`, `do`) — use `.map()` / `.filter()` / `.reduce()` (`PING-E1003`).
-- `switch` statements — use `if / else if / else` (`PING-E1002`).
-- Class components / `class` declarations (`PING-E1007` / `PING-TS001`) and `eval()` (`PING-TS002`).
-- Hook calls inside nested conditional branches (`PING-E1005`), including early returns before hook setup or AOT event control-flow restrictions — prefer explicit `if / else` blocks.
-- Third-party NPM packages that directly mutate DOM (`document.createElement`, `getBoundingClientRect`, Canvas/WebGL libraries, CSS-in-JS runtime injectors) without native adapters.
+- **Imperative loops (`for`, `while`, `do`), `switch`, and `class` in third-party `node_modules` libraries**: Supported inside `crates/pingnative-compiler/src/js_aot.rs` for direct pure JS/TS/CJS package AOT compilation; in TSX render bodies, prefer `.map()` / `.filter()` / `.reduce()` and conditional expressions.
+- Dynamic `eval()`, `new Function()`, arbitrary runtime `require(variable)`, and server-only secret SDKs (`firebase-admin`, `new Razorpay({ key_secret })` -> `PING-E1306`) remain explicitly rejected in client AOT builds.
+- Third-party NPM packages that directly mutate DOM (`document.createElement`, `getBoundingClientRect`, Canvas/WebGL libraries, CSS-in-JS runtime injectors) without native adapters are classified `WebOnly` / rejected with clear diagnostics.
 
-See also [docs/REACT_COMPATIBILITY.md](docs/REACT_COMPATIBILITY.md) and [docs/COMPILER_SUPPORT.md](docs/COMPILER_SUPPORT.md).
+See also [docs/DEPENDENCY_ARCHITECTURE.md](docs/DEPENDENCY_ARCHITECTURE.md), [docs/NPM_COMPATIBILITY.md](docs/NPM_COMPATIBILITY.md), [docs/REACT_COMPATIBILITY.md](docs/REACT_COMPATIBILITY.md), and [docs/COMPILER_SUPPORT.md](docs/COMPILER_SUPPORT.md).
