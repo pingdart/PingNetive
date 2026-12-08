@@ -1,0 +1,164 @@
+{
+  "commitBaseline": "ef26c6a",
+  "phase134": {
+    "total": 100,
+    "tsValidCount": 99,
+    "aotCompileOkCount": 55,
+    "statusCounts": {
+      "Supported": 2,
+      "Partial": 34,
+      "WebOnly": 30,
+      "ServerOnly": 0,
+      "Unsupported": 34
+    },
+    "directAot": {
+      "candidates": 60,
+      "compiledClean": 31,
+      "runtimeSupported": 0,
+      "successPctOfCandidates": 0,
+      "successPctOfAll100": 0
+    },
+    "existingAdapters": {
+      "total": 2,
+      "supported": 2,
+      "successPct": 100
+    },
+    "byCategory": {
+      "JS Utilities": {
+        "total": 10,
+        "Supported": 0,
+        "Partial": 4,
+        "WebOnly": 0,
+        "Unsupported": 6,
+        "aotCompiled": 4,
+        "tsValid": 9
+      },
+      "Date & Time": {
+        "total": 5,
+        "Supported": 0,
+        "Partial": 1,
+        "WebOnly": 0,
+        "Unsupported": 4,
+        "aotCompiled": 1,
+        "tsValid": 5
+      },
+      "Networking & HTTP": {
+        "total": 10,
+        "Supported": 0,
+        "Partial": 4,
+        "WebOnly": 3,
+        "Unsupported": 3,
+        "aotCompiled": 6,
+        "tsValid": 10
+      },
+      "State Management": {
+        "total": 10,
+        "Supported": 0,
+        "Partial": 5,
+        "WebOnly": 0,
+        "Unsupported": 5,
+        "aotCompiled": 5,
+        "tsValid": 10
+      },
+      "React Hooks": {
+        "total": 10,
+        "Supported": 0,
+        "Partial": 1,
+        "WebOnly": 8,
+        "Unsupported": 1,
+        "aotCompiled": 2,
+        "tsValid": 10
+      },
+      "Forms & Validation": {
+        "total": 10,
+        "Supported": 0,
+        "Partial": 3,
+        "WebOnly": 1,
+        "Unsupported": 6,
+        "aotCompiled": 4,
+        "tsValid": 10
+      },
+      "Animation": {
+        "total": 5,
+        "Supported": 0,
+        "Partial": 0,
+        "WebOnly": 5,
+        "Unsupported": 0,
+        "aotCompiled": 5,
+        "tsValid": 5
+      },
+      "UI Components": {
+        "total": 10,
+        "Supported": 2,
+        "Partial": 0,
+        "WebOnly": 8,
+        "Unsupported": 0,
+        "aotCompiled": 8,
+        "tsValid": 10
+      },
+      "Data Processing & Parsing": {
+        "total": 10,
+        "Supported": 0,
+        "Partial": 4,
+        "WebOnly": 3,
+        "Unsupported": 3,
+        "aotCompiled": 6,
+        "tsValid": 10
+      },
+      "Node.js APIs": {
+        "total": 10,
+        "Supported": 0,
+        "Partial": 6,
+        "WebOnly": 0,
+        "Unsupported": 4,
+        "aotCompiled": 6,
+        "tsValid": 10
+      },
+      "Internationalization": {
+        "total": 5,
+        "Supported": 0,
+        "Partial": 4,
+        "WebOnly": 0,
+        "Unsupported": 1,
+        "aotCompiled": 4,
+        "tsValid": 5
+      },
+      "Data Visualization": {
+        "total": 5,
+        "Supported": 0,
+        "Partial": 2,
+        "WebOnly": 2,
+        "Unsupported": 1,
+        "aotCompiled": 4,
+        "tsValid": 5
+      }
+    }
+  },
+  "phase133": {
+    "total": 20,
+    "Supported": 11,
+    "Partial": 4,
+    "WebOnly": 4,
+    "Unsupported": 1,
+    "existingAdapterTotal": 7,
+    "existingAdapterSupported": 7,
+    "directAotCandidates": 8,
+    "directAotSupported": 4
+  },
+  "combined120": {
+    "total": 120,
+    "Supported": 13,
+    "Partial": 38,
+    "WebOnly": 34,
+    "ServerOnly": 0,
+    "Unsupported": 35,
+    "directAotCandidates": 68,
+    "directAotSupported": 4,
+    "existingAdapterTotal": 9,
+    "existingAdapterSupported": 9,
+    "overallSupportedPct": 10.8,
+    "directAotSuccessPctOfCandidates": 5.9,
+    "directAotSuccessPctOf120": 3.3,
+    "existingAdapterSuccessPct": 100
+  }
+}

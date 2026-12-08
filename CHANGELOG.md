@@ -2,6 +2,15 @@
 
 All notable changes to **PingNative** are documented in this file.
 
+## [`0.1.0-alpha.5` — Phase 13.4 Baseline Audit] — 100-Package Unmodified Pilot & 120-Package Report (`macOS arm64`)
+
+### Baseline Measurement Integrity & Results (`benchmarks/phase13_4/`, `docs/PHASE_13_4_BASELINE_REPORT.md`)
+- **Zero-Modification Baseline (`commit ef26c6a`)**: Installed **100 additional pinned unmodified NPM packages** (`package.json` + `package-lock.json`) across 12 categories (excluding Phase 13.3's 20 packages) with zero compiler changes or new adapters, testing `pingnative deps check`, `tsc --noEmit`, unmodified `pingnative_compiler` compilation (`aot_worker`), and live `node v26.13.1` runtime parity on macOS `arm64`.
+- **100-Package Honest Results**: `99/100` passed TypeScript, `55/100` (`55.0%`) compiled cleanly in AOT, while honest runtime classification yielded **`2/100` (`2.0%`) `Supported`** (`lucide-react`, `react-icons` via existing SVG extractor), **`34/100` (`34.0%`) `Partial`** (`29` JS output mismatches vs `node`, `3` unbridged external React hooks, `2` `typeof`-only HTTP `fetch` clients), **`30/100` (`30.0%`) `WebOnly`**, and **`34/100` (`34.0%`) `Unsupported`** (`33` compile diagnostics + `1` stack overflow on `semver`; `@headlessui/react` also crashed with stack overflow under `WebOnly`). Direct AOT runtime match was `0/60` (`0.0%`); existing adapter pass rate was `2/2` (`100.0%`).
+- **Combined 120-Package Rollup & Prioritized Phase 13.5 Plan**: Across all **120 packages** (`20` Phase 13.3 + `100` Phase 13.4): **`13/120` (`10.8%`) `Supported`**, `38/120` (`31.7%`) `Partial`, `34/120` (`28.3%`) `WebOnly`, and `35/120` (`29.2%`) `Unsupported` (`4/68 = 5.9%` Direct AOT candidates / `3.3%` overall; `9/9 = 100%` existing adapters). Clustered failure root causes (`js_aot.rs` stack overflows, `parser.rs` TSX gaps, UMD/CJS exports, JS eval semantics, browser DOM/`fetch`/`Proxy`/external hooks) and prioritized Phase 13.5 plan (`P0`–`P2`, **pending review — not yet started**) are published in [docs/PHASE_13_4_BASELINE_REPORT.md](docs/PHASE_13_4_BASELINE_REPORT.md). Windows/Linux/Android/iOS Phase 13.4 runs remain pending.
+
+---
+
 ## [`0.1.0-alpha.5` — Phase 13.3 Update] — Universal 20-Package NPM Pilot & Core AOT Hardening (macOS `arm64`)
 
 ### Core Compiler, Resolver & Runtime Improvements (`crates/pingnative-compiler`, `crates/pingnative-runtime`)

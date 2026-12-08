@@ -51,3 +51,18 @@ Installed unmodified via `npm install --save-exact` and tested against live `nod
 - Standalone macOS `arm64` `.app` builds **without `--skip-typecheck`**: Debug & `--release` builds compiled cleanly (`executable: 9,585,488` bytes, generated `.pingnative/aot/src/lib.rs` lowers all 9 packages to real Rust calls after fixing `codegen.rs` `emit_expr_display` / `emit_bool_expr` / `emit_int_or_bool_expr`).
 - Interactive Runtime Verification: `RuntimeHost` + `pingnative_app_aot` verified Framer Motion (`opacity 0 -> 1` at `350ms`), Zustand (`IncStore` `2 -> 3`), live Zod validation (`true -> false -> true`), RHF empty/valid submission (`Err: name is required` -> `Submitted: yes`), Lodash (`ping-native-engine`), `date-fns` (`5`), `uuid` (`true`), `eventemitter3` (`7`), and `@tanstack/react-table` `colHelper.accessor` (`customer`).
 - `otool -L` + `strings` audit: links ONLY Apple system frameworks (`AppKit`, `CoreGraphics`, `CoreText`, `Foundation`, `Security`, `IOKit`, `Network`, `UserNotifications`, `AVFoundation`, `CoreLocation`, `LocalAuthentication`, `CoreBluetooth`, `Contacts`, `CoreFoundation`, `libSystem.B`, `libobjc.A`); **`0` WebKit / WKWebView / JavaScriptCore / V8 / Hermes / Node-API symbols or `.js` bundles**.
+
+---
+
+## Phase 13.4 — 100-Package Unmodified Baseline Pilot & 120-Package Summary (`macOS arm64`)
+
+Measured against frozen commit `ef26c6a` with zero package-specific adapters or compiler fixes applied during measurement (`Next.js 16.5.1`, `React 19.3.1`, `TypeScript 7.0.2`, `Node v26.13.1`). Full 100-row table, failure clusters, and prioritized Phase 13.5 plan: [docs/PHASE_13_4_BASELINE_REPORT.md](PHASE_13_4_BASELINE_REPORT.md).
+
+| Scope | Supported | Partial | WebOnly | ServerOnly | Unsupported | Direct AOT (% Candidates) | Existing Adapters |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Phase 13.4 (`n = 100`)** | **2 (2.0%)** | 34 (34.0%) | 30 (30.0%) | 0 (0.0%) | 34 (34.0%) | **0 / 60 (0.0%)** (`31` compiled clean) | **2 / 2 (100.0%)** (`lucide-react`, `react-icons`) |
+| **Combined (`n = 120`)** | **13 (10.8%)** | 38 (31.7%) | 34 (28.3%) | 0 (0.0%) | 35 (29.2%) | **4 / 68 (5.9%)** (`3.3%` of 120) | **9 / 9 (100.0%)** |
+
+- **TS & Compile vs Runtime Gap (`100` pkgs)**: `99 / 100` passed `tsc --noEmit` and `55 / 100` (`55.0%`) compiled cleanly in AOT, yet only `2 / 100` (`2.0%`) achieved full verified native runtime support — proving compilation alone cannot be counted as compatibility.
+- **Root-Cause Clusters**: `2` `js_aot.rs` stack overflows (`semver`, `@headlessui/react`), `24` `parser.rs` TSX syntax gaps (`const [x]`, hook destructuring, `as Type`), `18` UMD/CJS/barrel `Unknown identifier` misses, `29` pure-JS runtime evaluation mismatches (assignment-in-expr, `for...in`, mutable closure `Map`, `RegExp.exec` groups), plus `30` `WebOnly` DOM/Canvas/RAF libs, `2` unbridged `fetch` clients, `1` `new Proxy()` rejection (`mobx`), and `3` unbridged external React hook wrappers.
+- **Phase 13.5 Status**: Planned (P0–P2 systematic engine fixes in [docs/PHASE_13_4_BASELINE_REPORT.md](PHASE_13_4_BASELINE_REPORT.md)) — **not yet started**, awaiting review of the baseline report. Windows, Linux, Android, and iOS Phase 13.4 runs remain pending.
