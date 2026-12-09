@@ -1,6 +1,6 @@
-//! Shared ephemeral loopback HTTP server used by desktop WebView modals
-//! (Windows Edge WebView2, macOS WKWebView, Linux WebKitGTK) to serve Checkout HTML
-//! and receive `POST /__pn_cb` callbacks back into the native runtime.
+//! Shared ephemeral loopback HTTP server used by external OS system-browser checkout
+//! handoffs (`open` on macOS, `xdg-open` on Linux, `cmd /c start` on Windows) without
+//! embedding any in-process WebView engine.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -137,4 +137,50 @@ where
         result_slot,
         stop_flag,
     })
+}
+
+/// Launches checkout inside the user's external system browser over `127.0.0.1` loopback HTTP
+/// without embedding any in-process WebView or JavaScript engine.
+pub fn launch_external_browser_checkout_async<F>(html_body: String, on_done: F)
+where
+    F: FnOnce(String) + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let Ok(server) = spawn_loopback_checkout_server(html_body, || {}) else {
+            on_done(
+                r#"{"kind":"failed","data":{"error":{"description":"Could not start local checkout bridge"}}}"#
+                    .to_string(),
+            );
+            return;
+        };
+
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("open")
+            .arg(&server.target_url)
+            .spawn();
+        #[cfg(target_os = "linux")]
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&server.target_url)
+            .spawn();
+        #[cfg(target_os = "windows")]
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &server.target_url])
+            .spawn();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(600);
+        while std::time::Instant::now() < deadline {
+            if server.result_slot.lock().ok().is_some_and(|g| g.is_some()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        server.stop_flag.store(true, Ordering::Relaxed);
+        let payload = server
+            .result_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_else(|| r#"{"kind":"dismiss"}"#.to_string());
+        on_done(payload);
+    });
 }

@@ -10,7 +10,6 @@
 #import <Network/Network.h>
 #import <Security/Security.h>
 #import <UserNotifications/UserNotifications.h>
-#import <WebKit/WebKit.h>
 #include <dispatch/dispatch.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1324,114 +1323,5 @@ int32_t pn_macos_background_end(const char *task_id_c) {
             [[NSProcessInfo processInfo] endActivity:token];
         }
         return 0;
-    }
-}
-
-/* ---------------- Embedded Checkout WKWebView Modal ---------------- */
-
-typedef void (*PnMacWebViewCloseCb)(void *ctx);
-
-@interface PnMacWebViewModal : NSObject <NSWindowDelegate>
-@property (nonatomic, strong) NSWindow *window;
-@property (nonatomic, assign) BOOL closed;
-@property (nonatomic, assign) PnMacWebViewCloseCb onClose;
-@property (nonatomic, assign) void *ctx;
-@end
-
-@implementation PnMacWebViewModal
-- (void)windowWillClose:(NSNotification *)notification {
-    (void)notification;
-    @synchronized(self) {
-        if (!self.closed) {
-            self.closed = YES;
-            if (self.onClose) {
-                self.onClose(self.ctx);
-            }
-        }
-    }
-}
-@end
-
-void *pn_macos_open_webview_modal(
-    const char *title_c,
-    const char *url_c,
-    int32_t width,
-    int32_t height,
-    PnMacWebViewCloseCb on_close_cb,
-    void *ctx
-) {
-    if (!url_c || !url_c[0] || !NSApp) {
-        return NULL;
-    }
-    @autoreleasepool {
-        NSString *title = title_c ? [NSString stringWithUTF8String:title_c] : @"Checkout";
-        NSString *urlStr = [NSString stringWithUTF8String:url_c];
-        NSURL *url = [NSURL URLWithString:urlStr];
-        if (!url) {
-            return NULL;
-        }
-        PnMacWebViewModal *modal = [[PnMacWebViewModal alloc] init];
-        modal.onClose = on_close_cb;
-        modal.ctx = ctx;
-        modal.closed = NO;
-
-        CGFloat w = (CGFloat)(width > 320 ? width : 540);
-        CGFloat h = (CGFloat)(height > 320 ? height : 760);
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @synchronized(modal) {
-                if (modal.closed) {
-                    return;
-                }
-                NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable;
-                NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
-                                                            styleMask:style
-                                                              backing:NSBackingStoreBuffered
-                                                                defer:NO];
-                [win setTitle:title ?: @"Checkout"];
-                [win setReleasedWhenClosed:NO];
-                [win center];
-                [win setDelegate:modal];
-
-                WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
-                cfg.preferences.javaScriptCanOpenWindowsAutomatically = YES;
-                WKWebView *wv = [[WKWebView alloc] initWithFrame:win.contentView.bounds configuration:cfg];
-                wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-                [win setContentView:wv];
-                [wv loadRequest:[NSURLRequest requestWithURL:url]];
-
-                modal.window = win;
-                [win makeKeyAndOrderFront:nil];
-                [NSApp activateIgnoringOtherApps:YES];
-            }
-        });
-        return (void *)CFBridgingRetain(modal);
-    }
-}
-
-void pn_macos_close_webview_modal(void *modal_ptr) {
-    if (!modal_ptr) return;
-    @autoreleasepool {
-        PnMacWebViewModal *modal = (__bridge PnMacWebViewModal *)modal_ptr;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @synchronized(modal) {
-                if (!modal.closed) {
-                    modal.closed = YES;
-                    if (modal.window) {
-                        [modal.window close];
-                    }
-                    if (modal.onClose) {
-                        modal.onClose(modal.ctx);
-                    }
-                }
-            }
-        });
-    }
-}
-
-void pn_macos_free_webview_modal(void *modal_ptr) {
-    if (!modal_ptr) return;
-    @autoreleasepool {
-        (void)CFBridgingRelease(modal_ptr);
     }
 }

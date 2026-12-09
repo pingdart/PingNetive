@@ -68,7 +68,6 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=LocalAuthentication");
         println!("cargo:rustc-link-lib=framework=CoreBluetooth");
         println!("cargo:rustc-link-lib=framework=Contacts");
-        println!("cargo:rustc-link-lib=framework=WebKit");
     } else if target_os == "linux" {
         let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
         let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());

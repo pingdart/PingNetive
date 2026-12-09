@@ -2430,11 +2430,17 @@ pub fn get_module_capabilities(target: CompileTarget, module: &str) -> NativeCap
         | "device" | "deviceInfo" | "cache" | "crypto" | "permissions" | "app" | "appLifecycle"
         | "dialog" | "toast" | "network" | "systemTheme" | "deepLinks" | "fileDownloader"
         | "fileUploader" | "fullscreen" | "window" | "fetch" | "webview" => match target {
-            T::Android => (S::Supported, "Android HttpURLConnection / WebView / SDK"),
-            T::Ios => (S::Supported, "Apple URLSession / WKWebView / Foundation"),
-            T::Windows => (S::Supported, "Win32 / Edge WebView2 / HTTP TCP Client"),
-            T::MacOS => (S::Supported, "AppKit / WKWebView / Foundation"),
-            T::Linux => (S::Supported, "D-Bus / GTK / WebKitGTK / XDG"),
+            T::Android => (
+                S::Supported,
+                "Android HttpURLConnection / External Browser / SDK",
+            ),
+            T::Ios => (
+                S::Supported,
+                "Apple URLSession / External Browser / Foundation",
+            ),
+            T::Windows => (S::Supported, "Win32 / External Browser / HTTP TCP Client"),
+            T::MacOS => (S::Supported, "AppKit / External Browser / Foundation"),
+            T::Linux => (S::Supported, "D-Bus / GTK / XDG External Browser"),
             T::Web => (S::Limited, "Browser Web APIs"),
         },
         "photoLibrary" | "mediaSession" | "screenCapture" | "contacts" | "phone" | "sms"
@@ -2659,7 +2665,7 @@ pub fn http_fetch_detailed(arg: &str) -> Result<HttpResponseDetails, String> {
             return Ok(HttpResponseDetails {
                 status: 200,
                 status_text: "OK".into(),
-                headers: BTreeMap::new(),
+                headers: std::collections::BTreeMap::new(),
                 body,
             });
         }

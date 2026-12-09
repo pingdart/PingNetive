@@ -27,9 +27,6 @@ import Security
 #if canImport(UniformTypeIdentifiers)
 import UniformTypeIdentifiers
 #endif
-#if canImport(WebKit)
-import WebKit
-#endif
 
 public enum PingNativeNative {
     private static func parseKeyAndValue(_ arg: String) -> (String, String) {
@@ -1099,99 +1096,30 @@ public enum PingNativeNative {
         onResult: @escaping (Bool, String, String?) -> Void
     ) {
         guard method == "openCheckoutModal" else {
-            onResult(false, "", "UNSUPPORTED: Unknown webview.\(method)")
+            onResult(false, "", "UNSUPPORTED: Unknown checkout.\(method)")
             return
         }
-        #if canImport(WebKit)
         guard let data = arg.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let html = obj["html"] as? String, !html.isEmpty else {
-            onResult(false, "", "INVALID_ARGUMENT: Invalid checkout modal payload")
+              let urlStr = obj["url"] as? String,
+              let url = URL(string: urlStr),
+              url.scheme == "https" || url.scheme == "http" else {
+            onResult(
+                true,
+                #"{"kind":"failed","data":{"error":{"description":"Embedded WebView disabled by PingNative architecture; pass an HTTPS checkout URL for external Safari handoff."}}}"#,
+                nil
+            )
             return
         }
-        let modalTitle = obj["title"] as? String ?? "Checkout"
         DispatchQueue.main.async {
-            guard let presenter = topViewController() else {
-                onResult(false, "", "UNAVAILABLE: No active UIViewController for WKWebView checkout")
-                return
+            UIApplication.shared.open(url, options: [:]) { opened in
+                if opened {
+                    onResult(true, #"{"kind":"dismiss"}"#, nil)
+                } else {
+                    onResult(true, #"{"kind":"failed","data":{"error":{"description":"Failed opening external Safari checkout"}}}"#, nil)
+                }
             }
-            let vc = PnCheckoutWebViewController(html: html, titleText: modalTitle, onDone: onResult)
-            let nav = UINavigationController(rootViewController: vc)
-            nav.modalPresentationStyle = .pageSheet
-            nav.presentationController?.delegate = vc
-            presenter.present(nav, animated: true)
-        }
-        #else
-        onResult(false, "", "UNAVAILABLE: WebKit unavailable on this iOS SDK")
-        #endif
-    }
-}
-
-#if canImport(WebKit)
-private final class PnCheckoutWebViewController: UIViewController, WKScriptMessageHandler, UIAdaptivePresentationControllerDelegate {
-    private let htmlContent: String
-    private let modalTitle: String
-    private let onDone: (Bool, String, String?) -> Void
-    private var completed = false
-    private var webView: WKWebView?
-
-    init(html: String, titleText: String, onDone: @escaping (Bool, String, String?) -> Void) {
-        self.htmlContent = html
-        self.modalTitle = titleText
-        self.onDone = onDone
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        title = modalTitle
-        view.backgroundColor = .white
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            barButtonSystemItem: .cancel,
-            target: self,
-            action: #selector(handleCancel)
-        )
-
-        let config = WKWebViewConfiguration()
-        config.userContentController.add(self, name: "pnCheckout")
-        config.preferences.javaScriptCanOpenWindowsAutomatically = true
-
-        let wv = WKWebView(frame: view.bounds, configuration: config)
-        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.addSubview(wv)
-        self.webView = wv
-        wv.loadHTMLString(htmlContent, baseURL: URL(string: "http://127.0.0.1/"))
-    }
-
-    @objc private func handleCancel() {
-        finish(payload: #"{"kind":"dismiss"}"#, dismissModal: true)
-    }
-
-    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-        finish(payload: #"{"kind":"dismiss"}"#, dismissModal: false)
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        let payload = message.body as? String ?? #"{"kind":"dismiss"}"#
-        finish(payload: payload, dismissModal: true)
-    }
-
-    private func finish(payload: String, dismissModal: Bool) {
-        guard !completed else { return }
-        completed = true
-        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "pnCheckout")
-        if dismissModal {
-            dismiss(animated: true) { [onDone] in
-                onDone(true, payload, nil)
-            }
-        } else {
-            onDone(true, payload, nil)
         }
     }
 }
-#endif
 #endif

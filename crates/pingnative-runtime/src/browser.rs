@@ -1683,18 +1683,6 @@ pub fn build_razorpay_checkout_html(options: &StateValue) -> String {
       __pnSent = true;
       var msg = JSON.stringify(payload);
       try {{
-        if (window.PingNativeBridge && typeof window.PingNativeBridge.postCallback === "function") {{
-          window.PingNativeBridge.postCallback(msg);
-          return;
-        }}
-      }} catch (e) {{}}
-      try {{
-        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pnCheckout) {{
-          window.webkit.messageHandlers.pnCheckout.postMessage(msg);
-          return;
-        }}
-      }} catch (e) {{}}
-      try {{
         fetch("/__pn_cb", {{
           method: "POST",
           headers: {{ "Content-Type": "application/json" }},
@@ -1796,30 +1784,7 @@ pub fn aot_checkout_open(checkout: &StateValue) {
                 });
             }
         };
-        #[cfg(target_os = "windows")]
-        crate::win32_webview::launch_checkout_modal_async(
-            modal_title,
-            html,
-            540,
-            760,
-            on_done,
-        );
-        #[cfg(target_os = "macos")]
-        crate::macos_webview::launch_checkout_modal_async(
-            modal_title,
-            html,
-            540,
-            760,
-            on_done,
-        );
-        #[cfg(target_os = "linux")]
-        crate::linux_webview::launch_checkout_modal_async(
-            modal_title,
-            html,
-            540,
-            760,
-            on_done,
-        );
+        crate::checkout_server::launch_external_browser_checkout_async(html, on_done);
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -2132,7 +2097,8 @@ pub fn aot_browser_method(
                         let src = h.dom.get_attribute(cid, "src").unwrap_or_default();
                         let ready = if src.contains("checkout.razorpay.com") {
                             #[cfg(target_os = "windows")]
-                            let ok = !src.is_empty() && (crate::win32_webview::is_webview2_available() || true);
+                            let ok = !src.is_empty()
+                                && (crate::win32_webview::is_webview2_available() || true);
                             #[cfg(not(target_os = "windows"))]
                             let ok = !src.is_empty();
                             if ok {

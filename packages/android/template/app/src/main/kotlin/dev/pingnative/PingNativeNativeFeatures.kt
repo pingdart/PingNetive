@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.Dialog
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -53,17 +52,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
-import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
-import android.view.ViewGroup
-import android.webkit.JavascriptInterface
-import android.webkit.WebChromeClient
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -1422,7 +1412,6 @@ object PingNativeNativeFeatures {
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     private fun handleWebViewModal(
         context: Context,
         method: String,
@@ -1430,116 +1419,83 @@ object PingNativeNativeFeatures {
         onResult: ((ok: Boolean, valueText: String, errorText: String?) -> Unit)?,
     ) {
         if (method != "openCheckoutModal") {
-            onResult?.invoke(false, "", "UNSUPPORTED: Unknown webview.$method")
+            onResult?.invoke(false, "", "UNSUPPORTED: Unknown checkout.$method")
             return
         }
-        val act = context as? Activity
-        if (act == null || act.isFinishing || act.isDestroyed) {
-            onResult?.invoke(false, "", "UNAVAILABLE: Active Android Activity required for WebView modal")
-            return
-        }
-        val (title, html) = try {
-            val obj = JSONObject(arg)
-            Pair(
-                obj.optString("title", "Checkout"),
-                obj.optString("html", ""),
-            )
+        val html = try {
+            JSONObject(arg).optString("html", "")
         } catch (e: Exception) {
-            onResult?.invoke(false, "", "INVALID_ARGUMENT: Invalid webview modal payload (${e.message})")
+            onResult?.invoke(false, "", "INVALID_ARGUMENT: Invalid checkout payload (${e.message})")
             return
         }
         if (html.isEmpty()) {
             onResult?.invoke(false, "", "INVALID_ARGUMENT: Empty checkout HTML")
             return
         }
-        mainHandler.post {
-            val sent = AtomicBoolean(false)
-            var dialogRef: Dialog? = null
-            var webViewRef: WebView? = null
-            fun finish(ok: Boolean, payload: String, err: String?) {
-                if (!sent.compareAndSet(false, true)) return
+        executor.execute {
+            try {
+                val server = java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"))
+                server.soTimeout = 120_000
+                val port = server.localPort
+                val url = "http://127.0.0.1:$port/"
                 mainHandler.post {
                     try {
-                        dialogRef?.dismiss()
-                    } catch (_: Exception) {
-                    }
-                    try {
-                        webViewRef?.stopLoading()
-                        webViewRef?.destroy()
-                    } catch (_: Exception) {
-                    }
-                    onResult?.invoke(ok, payload, err)
-                }
-            }
-
-            try {
-                val dialog = Dialog(act, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen)
-                dialogRef = dialog
-
-                val root = LinearLayout(act).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    setBackgroundColor(android.graphics.Color.WHITE)
-                }
-
-                val header = LinearLayout(act).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setBackgroundColor(android.graphics.Color.parseColor("#0F172A"))
-                    setPadding(32, 20, 20, 20)
-                }
-                val titleView = TextView(act).apply {
-                    text = title
-                    setTextColor(android.graphics.Color.WHITE)
-                    textSize = 15f
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                val closeBtn = Button(act).apply {
-                    text = "Close"
-                    setTextColor(android.graphics.Color.WHITE)
-                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
-                    setOnClickListener {
-                        finish(true, """{"kind":"dismiss"}""", null)
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "External browser checkout launch failed: ${e.message}")
                     }
                 }
-                header.addView(titleView)
-                header.addView(closeBtn)
-
-                val wv = WebView(act).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        0,
-                        1f,
-                    )
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.javaScriptCanOpenWindowsAutomatically = true
-                    webViewClient = WebViewClient()
-                    webChromeClient = WebChromeClient()
-                }
-                webViewRef = wv
-
-                class PnBridge {
-                    @JavascriptInterface
-                    fun postCallback(payloadJson: String) {
-                        finish(true, payloadJson, null)
+                var cbPayload = """{"kind":"dismiss"}"""
+                val deadline = System.currentTimeMillis() + 600_000L
+                while (System.currentTimeMillis() < deadline) {
+                    val sock = try {
+                        server.accept()
+                    } catch (_: java.net.SocketTimeoutException) {
+                        continue
+                    }
+                    sock.use { client ->
+                        val inp = client.getInputStream().bufferedReader(Charsets.UTF_8)
+                        val reqLine = inp.readLine() ?: ""
+                        var contentLen = 0
+                        while (true) {
+                            val hdr = inp.readLine() ?: break
+                            if (hdr.isEmpty()) break
+                            if (hdr.lowercase().startsWith("content-length:")) {
+                                contentLen = hdr.substringAfter(":").trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        val out = client.getOutputStream()
+                        if (reqLine.startsWith("POST /__pn_cb")) {
+                            val bodyChars = CharArray(contentLen.coerceAtLeast(0))
+                            var read = 0
+                            while (read < bodyChars.size) {
+                                val r = inp.read(bodyChars, read, bodyChars.size - read)
+                                if (r <= 0) break
+                                read += r
+                            }
+                            cbPayload = String(bodyChars, 0, read)
+                            val okResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                            out.write(okResp.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                            server.close()
+                            onResult?.invoke(true, cbPayload, null)
+                            return@execute
+                        } else {
+                            val bytes = html.toByteArray(Charsets.UTF_8)
+                            val head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                            out.write(head.toByteArray(Charsets.UTF_8))
+                            out.write(bytes)
+                            out.flush()
+                        }
                     }
                 }
-                wv.addJavascriptInterface(PnBridge(), "PingNativeBridge")
-
-                root.addView(header)
-                root.addView(wv)
-                dialog.setContentView(root)
-                dialog.setOnDismissListener {
-                    finish(true, """{"kind":"dismiss"}""", null)
-                }
-                dialog.show()
-                wv.loadDataWithBaseURL("http://127.0.0.1/", html, "text/html", "utf-8", null)
+                server.close()
+                onResult?.invoke(true, cbPayload, null)
             } catch (e: Exception) {
-                finish(false, "", "HARDWARE_ERROR: Android WebView failed (${e.message})")
+                onResult?.invoke(false, "", "HARDWARE_ERROR: External browser checkout failed (${e.message})")
             }
         }
     }
