@@ -14,9 +14,12 @@ use std::time::Instant;
 use pingnative_css::{parse_tag_with_classes, Color, FlexDirection, Style};
 
 use crate::dom::{
-    DomMutationEvent, DomTree, MutationObserverEngine, BODY_ID, DOC_ID, HEAD_ID, HTML_ID,
+    parse_listener_options, DomListener, DomMutationEvent, DomTree, MutationObserverEngine,
+    BODY_ID, DOC_ID, HEAD_ID, HTML_ID,
 };
 use crate::StateValue;
+
+pub const WIN_ID: i64 = -2;
 
 pub type AotFnDispatcher = fn(usize, &[StateValue]) -> StateValue;
 
@@ -274,6 +277,26 @@ pub struct CompletedCheckout {
 }
 
 #[derive(Debug, Clone)]
+pub struct DomEventState {
+    pub id: i64,
+    pub event_type: String,
+    pub ctor_kind: String,
+    pub bubbles: bool,
+    pub cancelable: bool,
+    pub composed: bool,
+    pub target_id: Option<i64>,
+    pub current_target_id: Option<i64>,
+    pub related_target_id: Option<i64>,
+    pub event_phase: u8,
+    pub default_prevented: bool,
+    pub propagation_stopped: bool,
+    pub immediate_stopped: bool,
+    pub path: Vec<i64>,
+    pub props: BTreeMap<String, StateValue>,
+    pub timestamp_ms: f64,
+}
+
+#[derive(Debug, Clone)]
 pub struct PendingMobileCheckout {
     pub id: i64,
     pub title: String,
@@ -307,6 +330,9 @@ pub struct BrowserHost {
     pub active_mobile_sessions: BTreeMap<i64, CheckoutSession>,
     pub mobile_request_sessions: HashMap<u64, i64>,
     pub target_platform: crate::CompileTarget,
+    pub window_listeners: BTreeMap<String, Vec<DomListener>>,
+    next_event_id: i64,
+    active_events: BTreeMap<i64, DomEventState>,
 }
 
 impl std::fmt::Debug for BrowserHost {
@@ -362,6 +388,9 @@ impl BrowserHost {
             active_mobile_sessions: BTreeMap::new(),
             mobile_request_sessions: HashMap::new(),
             target_platform: crate::CompileTarget::current_host(),
+            window_listeners: BTreeMap::new(),
+            next_event_id: 1,
+            active_events: BTreeMap::new(),
         }
     }
 
@@ -426,6 +455,11 @@ impl BrowserHost {
         }
         self.mutation_observers.collect_live_fn_ids(out);
         self.dom.collect_live_fn_ids(out);
+        for list in self.window_listeners.values() {
+            for l in list {
+                collect_fn_ids_from_value(&l.callback, out);
+            }
+        }
     }
 
     pub fn set_dispatcher(&mut self, dispatcher: Option<AotFnDispatcher>) {
@@ -745,7 +779,8 @@ impl BrowserHost {
 
     pub fn lookup_computed_style(&self, target: &StateValue) -> StateValue {
         if let Some(dom_id) = extract_dom_id(target) {
-            if let Some(dn) = self.dom.node(dom_id) {
+            if self.dom.node(dom_id).is_some() {
+                let dn = self.dom.node(dom_id).unwrap();
                 let layout_rect = dn
                     .dom_id_attr
                     .as_deref()
@@ -758,7 +793,15 @@ impl BrowserHost {
                     StateValue::Text("CSSStyleDeclaration".into()),
                 );
                 m.insert("__el_id".into(), StateValue::Int(dom_id));
-                for (k, v) in dn.computed_style_props(layout_rect) {
+                m.insert("__computed".into(), StateValue::Bool(true));
+                for (k, v) in self.dom.computed_style_props_full(
+                    dom_id,
+                    layout_rect,
+                    self.viewport.width as f32,
+                    self.viewport.height as f32,
+                    self.viewport.prefers_dark,
+                    self.viewport.prefers_reduced_motion,
+                ) {
                     m.insert(k, StateValue::Text(v));
                 }
                 return StateValue::Object(m);
@@ -1881,8 +1924,535 @@ pub fn aot_document_prop(prop: &str) -> StateValue {
         "activeElement" => h.dom.handle(h.dom.active_element_id()),
         "nodeType" => StateValue::Int(9),
         "nodeName" => StateValue::Text("#document".into()),
+        "styleSheets" => StateValue::Array(
+            h.dom
+                .active_stylesheet_ids()
+                .into_iter()
+                .map(make_css_stylesheet_handle)
+                .collect(),
+        ),
+        "adoptedStyleSheets" => StateValue::Array(
+            h.dom
+                .adopted_stylesheets()
+                .iter()
+                .copied()
+                .map(make_css_stylesheet_handle)
+                .collect(),
+        ),
         _ => StateValue::Null,
     })
+}
+
+fn make_css_stylesheet_handle(sheet_id: i64) -> StateValue {
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("CSSStyleSheet".into()));
+    m.insert("__sheet_id".into(), StateValue::Int(sheet_id));
+    StateValue::Object(m)
+}
+
+fn make_css_rule_handle(rule: &pingnative_css::CssRule) -> StateValue {
+    let mut style_map = BTreeMap::new();
+    style_map.insert(
+        "__type".into(),
+        StateValue::Text("CSSStyleDeclaration".into()),
+    );
+    for decl in &rule.declarations {
+        style_map.insert(decl.property.clone(), StateValue::Text(decl.value.clone()));
+    }
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("CSSStyleRule".into()));
+    m.insert(
+        "selectorText".into(),
+        StateValue::Text(rule.selector_text.clone()),
+    );
+    m.insert("cssText".into(), StateValue::Text(rule.css_text.clone()));
+    m.insert("style".into(), StateValue::Object(style_map));
+    StateValue::Object(m)
+}
+
+pub fn aot_new_css_stylesheet() -> StateValue {
+    let sid = with_current_browser(|h| h.dom.create_stylesheet());
+    make_css_stylesheet_handle(sid)
+}
+
+fn make_dom_event_handle(st: &DomEventState, dom: &DomTree) -> StateValue {
+    let mut m = BTreeMap::new();
+    for (k, v) in &st.props {
+        m.insert(k.clone(), v.clone());
+    }
+    m.insert("__type".into(), StateValue::Text("DomEvent".into()));
+    m.insert("__event_id".into(), StateValue::Int(st.id));
+    m.insert("type".into(), StateValue::Text(st.event_type.clone()));
+    m.insert("bubbles".into(), StateValue::Bool(st.bubbles));
+    m.insert("cancelable".into(), StateValue::Bool(st.cancelable));
+    m.insert("composed".into(), StateValue::Bool(st.composed));
+    m.insert("eventPhase".into(), StateValue::Int(st.event_phase as i64));
+    m.insert(
+        "defaultPrevented".into(),
+        StateValue::Bool(st.default_prevented),
+    );
+    m.insert(
+        "cancelBubble".into(),
+        StateValue::Bool(st.propagation_stopped),
+    );
+    m.insert(
+        "returnValue".into(),
+        StateValue::Bool(!st.default_prevented),
+    );
+    m.insert("timeStamp".into(), StateValue::Float(st.timestamp_ms));
+    m.insert("CAPTURING_PHASE".into(), StateValue::Int(1));
+    m.insert("AT_TARGET".into(), StateValue::Int(2));
+    m.insert("BUBBLING_PHASE".into(), StateValue::Int(3));
+    m.insert(
+        "target".into(),
+        st.target_id
+            .map(|id| event_target_handle(id, dom))
+            .unwrap_or(StateValue::Null),
+    );
+    m.insert(
+        "currentTarget".into(),
+        st.current_target_id
+            .map(|id| event_target_handle(id, dom))
+            .unwrap_or(StateValue::Null),
+    );
+    m.insert(
+        "relatedTarget".into(),
+        st.related_target_id
+            .map(|id| event_target_handle(id, dom))
+            .unwrap_or(StateValue::Null),
+    );
+    StateValue::Object(m)
+}
+
+fn event_target_handle(id: i64, dom: &DomTree) -> StateValue {
+    if id == WIN_ID {
+        aot_window_handle()
+    } else if id == DOC_ID {
+        aot_document_handle()
+    } else {
+        dom.handle(id)
+    }
+}
+
+pub fn aot_new_dom_event(ctor: &str, ev_type: &StateValue, init: &StateValue) -> StateValue {
+    let etype = ev_type.display();
+    with_current_browser(|h| {
+        let id = h.next_event_id;
+        h.next_event_id += 1;
+        let default_bubbles = false;
+        let default_cancelable = false;
+        let bubbles = match init.get_prop("bubbles") {
+            StateValue::Bool(b) => b,
+            _ => default_bubbles,
+        };
+        let cancelable = match init.get_prop("cancelable") {
+            StateValue::Bool(b) => b,
+            _ => default_cancelable,
+        };
+        let composed = match init.get_prop("composed") {
+            StateValue::Bool(b) => b,
+            _ => false,
+        };
+        let related_target_id = match init.get_prop("relatedTarget") {
+            v if !matches!(v, StateValue::Null) => extract_dom_id(&v),
+            _ => None,
+        };
+        let mut props = BTreeMap::new();
+        if let StateValue::Object(im) = init {
+            for (k, v) in im {
+                if !matches!(
+                    k.as_str(),
+                    "bubbles" | "cancelable" | "composed" | "relatedTarget"
+                ) {
+                    props.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        match ctor {
+            "CustomEvent" => {
+                props
+                    .entry("detail".into())
+                    .or_insert_with(|| init.get_prop("detail"));
+            }
+            "KeyboardEvent" => {
+                props
+                    .entry("key".into())
+                    .or_insert_with(|| StateValue::Text(init.get_prop("key").display()));
+                props
+                    .entry("code".into())
+                    .or_insert_with(|| StateValue::Text(init.get_prop("code").display()));
+                props
+                    .entry("keyCode".into())
+                    .or_insert_with(|| StateValue::Int(init.get_prop("keyCode").as_i64()));
+                props
+                    .entry("which".into())
+                    .or_insert_with(|| StateValue::Int(init.get_prop("which").as_i64()));
+                for k in ["altKey", "ctrlKey", "metaKey", "shiftKey", "repeat"] {
+                    props
+                        .entry(k.into())
+                        .or_insert_with(|| StateValue::Bool(init.get_prop(k).as_bool()));
+                }
+            }
+            "MouseEvent" | "PointerEvent" => {
+                for k in [
+                    "button", "buttons", "clientX", "clientY", "pageX", "pageY", "screenX",
+                    "screenY", "detail",
+                ] {
+                    props.entry(k.into()).or_insert_with(|| {
+                        let v = init.get_prop(k);
+                        if matches!(v, StateValue::Null) {
+                            StateValue::Int(0)
+                        } else {
+                            v
+                        }
+                    });
+                }
+                for k in ["altKey", "ctrlKey", "metaKey", "shiftKey"] {
+                    props
+                        .entry(k.into())
+                        .or_insert_with(|| StateValue::Bool(init.get_prop(k).as_bool()));
+                }
+                if ctor == "PointerEvent" {
+                    props.entry("pointerId".into()).or_insert_with(|| {
+                        let v = init.get_prop("pointerId");
+                        if matches!(v, StateValue::Null) {
+                            StateValue::Int(1)
+                        } else {
+                            v
+                        }
+                    });
+                    props.entry("pointerType".into()).or_insert_with(|| {
+                        let s = init.get_prop("pointerType").display();
+                        StateValue::Text(if s.is_empty() { "mouse".into() } else { s })
+                    });
+                    props.entry("isPrimary".into()).or_insert_with(|| {
+                        match init.get_prop("isPrimary") {
+                            StateValue::Bool(b) => StateValue::Bool(b),
+                            _ => StateValue::Bool(true),
+                        }
+                    });
+                }
+            }
+            "TouchEvent" => {
+                for k in ["touches", "targetTouches", "changedTouches"] {
+                    props
+                        .entry(k.into())
+                        .or_insert_with(|| match init.get_prop(k) {
+                            StateValue::Array(a) => StateValue::Array(a),
+                            _ => StateValue::Array(Vec::new()),
+                        });
+                }
+                for k in ["altKey", "ctrlKey", "metaKey", "shiftKey"] {
+                    props
+                        .entry(k.into())
+                        .or_insert_with(|| StateValue::Bool(init.get_prop(k).as_bool()));
+                }
+            }
+            "InputEvent" => {
+                props
+                    .entry("data".into())
+                    .or_insert_with(|| init.get_prop("data"));
+                props.entry("inputType".into()).or_insert_with(|| {
+                    let s = init.get_prop("inputType").display();
+                    StateValue::Text(if s.is_empty() { "insertText".into() } else { s })
+                });
+                props
+                    .entry("isComposing".into())
+                    .or_insert_with(|| StateValue::Bool(init.get_prop("isComposing").as_bool()));
+            }
+            _ => {}
+        }
+        let st = DomEventState {
+            id,
+            event_type: etype,
+            ctor_kind: ctor.to_string(),
+            bubbles,
+            cancelable,
+            composed,
+            target_id: None,
+            current_target_id: None,
+            related_target_id,
+            event_phase: 0,
+            default_prevented: false,
+            propagation_stopped: false,
+            immediate_stopped: false,
+            path: Vec::new(),
+            props,
+            timestamp_ms: monotonic_now_ms(),
+        };
+        let handle = make_dom_event_handle(&st, &h.dom);
+        h.active_events.insert(id, st);
+        if h.active_events.len() > 4096 {
+            if let Some(&oldest) = h.active_events.keys().next() {
+                h.active_events.remove(&oldest);
+            }
+        }
+        handle
+    })
+}
+
+fn collect_event_path(dom: &DomTree, target_id: i64) -> Vec<i64> {
+    if target_id == WIN_ID {
+        return vec![WIN_ID];
+    }
+    let mut chain = dom.ancestor_chain(target_id);
+    chain.reverse();
+    if dom.is_connected(target_id) || target_id == DOC_ID {
+        let mut full = Vec::with_capacity(chain.len() + 1);
+        full.push(WIN_ID);
+        full.extend(chain);
+        full
+    } else {
+        chain
+    }
+}
+
+pub fn dispatch_event_on_host(
+    host: &Arc<Mutex<BrowserHost>>,
+    target_id: i64,
+    ev: &StateValue,
+) -> bool {
+    let ev_id = {
+        let existing_id = ev.get_prop("__event_id").as_i64();
+        let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
+        let eid = if existing_id > 0 && h.active_events.contains_key(&existing_id) {
+            existing_id
+        } else {
+            let new_id = h.next_event_id;
+            h.next_event_id += 1;
+            let etype = if matches!(ev, StateValue::Text(_)) {
+                ev.display()
+            } else {
+                ev.get_prop("type").display()
+            };
+            let bubbles = ev.get_prop("bubbles").as_bool();
+            let cancelable = ev.get_prop("cancelable").as_bool();
+            let composed = ev.get_prop("composed").as_bool();
+            let mut props = BTreeMap::new();
+            if let StateValue::Object(m) = ev {
+                for (k, v) in m {
+                    props.insert(k.clone(), v.clone());
+                }
+            }
+            h.active_events.insert(
+                new_id,
+                DomEventState {
+                    id: new_id,
+                    event_type: etype,
+                    ctor_kind: "Event".into(),
+                    bubbles,
+                    cancelable,
+                    composed,
+                    target_id: Some(target_id),
+                    current_target_id: None,
+                    related_target_id: extract_dom_id(&ev.get_prop("relatedTarget")),
+                    event_phase: 0,
+                    default_prevented: false,
+                    propagation_stopped: false,
+                    immediate_stopped: false,
+                    path: Vec::new(),
+                    props,
+                    timestamp_ms: monotonic_now_ms(),
+                },
+            );
+            new_id
+        };
+        let path = collect_event_path(&h.dom, target_id);
+        if let Some(st) = h.active_events.get_mut(&eid) {
+            st.target_id = Some(target_id);
+            st.propagation_stopped = false;
+            st.immediate_stopped = false;
+            st.default_prevented = false;
+            st.path = path;
+        }
+        eid
+    };
+
+    let (path, bubbles, ev_type, disp) = {
+        let h = host.lock().unwrap_or_else(|e| e.into_inner());
+        let st = h.active_events.get(&ev_id).cloned();
+        let Some(st) = st else {
+            return true;
+        };
+        (st.path, st.bubbles, st.event_type, h.dispatcher())
+    };
+    if path.is_empty() {
+        return true;
+    }
+
+    let invoke_node_listeners = |nid: i64, phase: u8, want_capture: Option<bool>| -> bool {
+        let listeners: Vec<DomListener> = {
+            let h = host.lock().unwrap_or_else(|e| e.into_inner());
+            let stopped = h
+                .active_events
+                .get(&ev_id)
+                .is_some_and(|s| s.propagation_stopped);
+            if stopped {
+                return false;
+            }
+            let list = if nid == WIN_ID {
+                h.window_listeners
+                    .get(&ev_type)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|l| want_capture.is_none_or(|wc| l.capture == wc))
+                    .collect()
+            } else {
+                match want_capture {
+                    Some(wc) => h.dom.listeners_for(nid, &ev_type, wc),
+                    None => {
+                        let mut all = h.dom.listeners_for(nid, &ev_type, true);
+                        all.extend(h.dom.listeners_for(nid, &ev_type, false));
+                        all
+                    }
+                }
+            };
+            list
+        };
+        for l in listeners {
+            let arg = {
+                let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
+                let stopped_now = h
+                    .active_events
+                    .get(&ev_id)
+                    .is_some_and(|s| s.immediate_stopped);
+                if stopped_now {
+                    return false;
+                }
+                if l.once {
+                    if nid == WIN_ID {
+                        if let Some(wl) = h.window_listeners.get_mut(&ev_type) {
+                            wl.retain(|x| !(x.capture == l.capture && x.callback == l.callback));
+                        }
+                    } else {
+                        h.dom
+                            .remove_event_listener_opts(nid, &ev_type, &l.callback, l.capture);
+                    }
+                }
+                let cloned_ev = if let Some(st) = h.active_events.get_mut(&ev_id) {
+                    st.event_phase = phase;
+                    st.current_target_id = Some(nid);
+                    st.clone()
+                } else {
+                    return false;
+                };
+                make_dom_event_handle(&cloned_ev, &h.dom)
+            };
+            invoke_aot_callback(disp, &l.callback, &[arg]);
+            let imm_stopped = {
+                let h = host.lock().unwrap_or_else(|e| e.into_inner());
+                h.active_events
+                    .get(&ev_id)
+                    .is_some_and(|s| s.immediate_stopped)
+            };
+            if imm_stopped {
+                return false;
+            }
+        }
+        true
+    };
+
+    // Phase 1: CAPTURING_PHASE (ancestors root -> target.parent)
+    if path.len() > 1 {
+        for &anc in &path[..path.len() - 1] {
+            if !invoke_node_listeners(anc, 1, Some(true)) {
+                break;
+            }
+        }
+    }
+
+    // Phase 2: AT_TARGET (target node)
+    let _ = invoke_node_listeners(*path.last().unwrap(), 2, None);
+
+    // Phase 3: BUBBLING_PHASE (target.parent -> root)
+    if bubbles && path.len() > 1 {
+        for &anc in path[..path.len() - 1].iter().rev() {
+            if !invoke_node_listeners(anc, 3, Some(false)) {
+                break;
+            }
+        }
+    }
+
+    let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
+    let not_canceled = h
+        .active_events
+        .get(&ev_id)
+        .is_none_or(|s| !s.default_prevented);
+    if let Some(st) = h.active_events.get_mut(&ev_id) {
+        st.event_phase = 0;
+        st.current_target_id = None;
+    }
+    not_canceled
+}
+
+fn dispatch_focus_transition(
+    host: &Arc<Mutex<BrowserHost>>,
+    new_focus: Option<i64>,
+    is_focus_call: bool,
+    target_id: i64,
+) {
+    let prev_focus = {
+        let mut h = host.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = h.dom.focused_id();
+        if is_focus_call {
+            if prev == Some(target_id) || !h.dom.focus(target_id) {
+                return;
+            }
+        } else {
+            if !h.dom.blur(target_id) {
+                return;
+            }
+        }
+        prev
+    };
+    let _ = new_focus;
+    if let Some(pid) = prev_focus {
+        let mut blur_init = BTreeMap::new();
+        blur_init.insert("bubbles".into(), StateValue::Bool(false));
+        if is_focus_call {
+            blur_init.insert(
+                "relatedTarget".into(),
+                with_current_browser(|h| h.dom.handle(target_id)),
+            );
+        }
+        let blur_ev = aot_new_dom_event(
+            "FocusEvent",
+            &StateValue::Text("blur".into()),
+            &StateValue::Object(blur_init.clone()),
+        );
+        let _ = dispatch_event_on_host(host, pid, &blur_ev);
+        blur_init.insert("bubbles".into(), StateValue::Bool(true));
+        let fout_ev = aot_new_dom_event(
+            "FocusEvent",
+            &StateValue::Text("focusout".into()),
+            &StateValue::Object(blur_init),
+        );
+        let _ = dispatch_event_on_host(host, pid, &fout_ev);
+    }
+    if is_focus_call {
+        let mut finit = BTreeMap::new();
+        finit.insert("bubbles".into(), StateValue::Bool(false));
+        if let Some(pid) = prev_focus {
+            finit.insert(
+                "relatedTarget".into(),
+                with_current_browser(|h| h.dom.handle(pid)),
+            );
+        }
+        let fev = aot_new_dom_event(
+            "FocusEvent",
+            &StateValue::Text("focus".into()),
+            &StateValue::Object(finit.clone()),
+        );
+        let _ = dispatch_event_on_host(host, target_id, &fev);
+        finit.insert("bubbles".into(), StateValue::Bool(true));
+        let finev = aot_new_dom_event(
+            "FocusEvent",
+            &StateValue::Text("focusin".into()),
+            &StateValue::Object(finit),
+        );
+        let _ = dispatch_event_on_host(host, target_id, &finev);
+    }
 }
 
 pub fn aot_new_mutation_observer(cb: &StateValue) -> StateValue {
@@ -2055,59 +2625,10 @@ pub fn aot_browser_method(
                     let is_script = h.dom.node(cid).is_some_and(|n| n.tag == "script");
                     if is_script {
                         let src = h.dom.get_attribute(cid, "src").unwrap_or_default();
-                        let ready = if src.contains("checkout.razorpay.com") {
-                            #[cfg(target_os = "windows")]
-                            let ok = !src.is_empty()
-                                && (crate::win32_webview::is_webview2_available() || true);
-                            #[cfg(not(target_os = "windows"))]
-                            let ok = !src.is_empty();
-                            if ok {
-                                h.razorpay_ready = true;
-                            }
-                            ok
-                        } else {
-                            !src.is_empty()
-                        };
-                        let listener_key = if ready { "__pn_onload" } else { "__pn_onerror" };
-                        let cbs = h
-                            .dom
-                            .node(cid)
-                            .and_then(|n| n.listeners.get(listener_key))
-                            .cloned()
-                            .unwrap_or_default();
-                        for cb in cbs {
-                            if let Some(ev_id) = cb
-                                .display()
-                                .strip_prefix("__pn_ev__:")
-                                .and_then(|s| s.parse::<u32>().ok())
-                            {
-                                h.pending_dom_events.push(ev_id);
-                            } else {
-                                h.pending_callbacks.push(QueuedCallback {
-                                    cb,
-                                    args: Vec::new(),
-                                });
-                            }
+                        let ready = !src.is_empty();
+                        if ready && src.contains("checkout.razorpay.com") {
+                            h.razorpay_ready = true;
                         }
-                    }
-                }
-                if h.dom.is_connected(cid) {
-                    let is_script = h.dom.node(cid).is_some_and(|n| n.tag == "script");
-                    if is_script {
-                        let src = h.dom.get_attribute(cid, "src").unwrap_or_default();
-                        let ready = if src.contains("checkout.razorpay.com") {
-                            #[cfg(target_os = "windows")]
-                            let ok = !src.is_empty()
-                                && (crate::win32_webview::is_webview2_available() || true);
-                            #[cfg(not(target_os = "windows"))]
-                            let ok = !src.is_empty();
-                            if ok {
-                                h.razorpay_ready = true;
-                            }
-                            ok
-                        } else {
-                            !src.is_empty()
-                        };
                         let listener_key = if ready { "__pn_onload" } else { "__pn_onerror" };
                         let cbs = h
                             .dom
@@ -2115,7 +2636,8 @@ pub fn aot_browser_method(
                             .and_then(|n| n.listeners.get(listener_key))
                             .cloned()
                             .unwrap_or_default();
-                        for cb in cbs {
+                        for l in cbs {
+                            let cb = l.callback;
                             if let Some(ev_id) = cb
                                 .display()
                                 .strip_prefix("__pn_ev__:")
@@ -2222,17 +2744,33 @@ pub fn aot_browser_method(
         }
         ("Element", "focus") => {
             if let Some(eid) = el_id_opt {
-                with_current_browser(|h| {
-                    h.dom.focus(eid);
-                });
+                let host = current_browser_host();
+                dispatch_focus_transition(&host, Some(eid), true, eid);
             }
             Some(StateValue::Null)
         }
         ("Element", "blur") => {
             if let Some(eid) = el_id_opt {
-                with_current_browser(|h| {
-                    h.dom.blur(eid);
-                });
+                let host = current_browser_host();
+                dispatch_focus_transition(&host, None, false, eid);
+            }
+            Some(StateValue::Null)
+        }
+        ("Element", "click") => {
+            if let Some(eid) = el_id_opt {
+                let disabled = with_current_browser(|h| h.dom.has_attribute(eid, "disabled"));
+                if !disabled {
+                    let click_ev = aot_new_dom_event(
+                        "MouseEvent",
+                        &StateValue::Text("click".into()),
+                        &StateValue::Object(BTreeMap::from([
+                            ("bubbles".into(), StateValue::Bool(true)),
+                            ("cancelable".into(), StateValue::Bool(true)),
+                        ])),
+                    );
+                    let host = current_browser_host();
+                    let _ = dispatch_event_on_host(&host, eid, &click_ev);
+                }
             }
             Some(StateValue::Null)
         }
@@ -2260,11 +2798,54 @@ pub fn aot_browser_method(
                 StateValue::Null
             }))
         }
+        ("Window", "addEventListener") => {
+            let ev_name = args.first().map(StateValue::display).unwrap_or_default();
+            let cb = args.get(1).cloned().unwrap_or(StateValue::Null);
+            let (capture, once, passive) = parse_listener_options(args.get(2));
+            with_current_browser(|h| {
+                let list = h.window_listeners.entry(ev_name).or_default();
+                if !list
+                    .iter()
+                    .any(|x| x.capture == capture && x.callback == cb)
+                {
+                    list.push(DomListener {
+                        callback: cb,
+                        capture,
+                        once,
+                        passive,
+                    });
+                }
+            });
+            Some(StateValue::Null)
+        }
+        ("Window", "removeEventListener") => {
+            let ev_name = args.first().map(StateValue::display).unwrap_or_default();
+            let cb = args.get(1).unwrap_or(&StateValue::Null);
+            let (capture, _, _) = parse_listener_options(args.get(2));
+            with_current_browser(|h| {
+                if let Some(list) = h.window_listeners.get_mut(&ev_name) {
+                    list.retain(|x| !(x.capture == capture && &x.callback == cb));
+                    if list.is_empty() {
+                        h.window_listeners.remove(&ev_name);
+                    }
+                }
+            });
+            Some(StateValue::Null)
+        }
+        ("Window", "dispatchEvent") => {
+            let ev = args.first().cloned().unwrap_or(StateValue::Null);
+            let host = current_browser_host();
+            Some(StateValue::Bool(dispatch_event_on_host(&host, WIN_ID, &ev)))
+        }
         ("Document" | "Element" | "Text", "addEventListener") => {
             if let Some(eid) = el_id_opt {
                 let ev_name = args.first().map(StateValue::display).unwrap_or_default();
                 let cb = args.get(1).cloned().unwrap_or(StateValue::Null);
-                with_current_browser(|h| h.dom.add_event_listener(eid, &ev_name, cb));
+                let (capture, once, passive) = parse_listener_options(args.get(2));
+                with_current_browser(|h| {
+                    h.dom
+                        .add_event_listener_opts(eid, &ev_name, cb, capture, once, passive)
+                });
             }
             Some(StateValue::Null)
         }
@@ -2272,9 +2853,116 @@ pub fn aot_browser_method(
             if let Some(eid) = el_id_opt {
                 let ev_name = args.first().map(StateValue::display).unwrap_or_default();
                 let cb = args.get(1).unwrap_or(&StateValue::Null);
-                with_current_browser(|h| h.dom.remove_event_listener(eid, &ev_name, cb));
+                let (capture, _, _) = parse_listener_options(args.get(2));
+                with_current_browser(|h| {
+                    h.dom.remove_event_listener_opts(eid, &ev_name, cb, capture)
+                });
             }
             Some(StateValue::Null)
+        }
+        ("Document" | "Element" | "Text", "dispatchEvent") => {
+            let Some(eid) = el_id_opt else {
+                return Some(StateValue::Bool(true));
+            };
+            let ev = args.first().cloned().unwrap_or(StateValue::Null);
+            let host = current_browser_host();
+            Some(StateValue::Bool(dispatch_event_on_host(&host, eid, &ev)))
+        }
+        ("DomEvent", "stopPropagation") => {
+            let ev_id = recv.get_prop("__event_id").as_i64();
+            with_current_browser(|h| {
+                if let Some(st) = h.active_events.get_mut(&ev_id) {
+                    st.propagation_stopped = true;
+                }
+            });
+            Some(StateValue::Null)
+        }
+        ("DomEvent", "stopImmediatePropagation") => {
+            let ev_id = recv.get_prop("__event_id").as_i64();
+            with_current_browser(|h| {
+                if let Some(st) = h.active_events.get_mut(&ev_id) {
+                    st.propagation_stopped = true;
+                    st.immediate_stopped = true;
+                }
+            });
+            Some(StateValue::Null)
+        }
+        ("DomEvent", "preventDefault") => {
+            let ev_id = recv.get_prop("__event_id").as_i64();
+            with_current_browser(|h| {
+                if let Some(st) = h.active_events.get_mut(&ev_id) {
+                    if st.cancelable {
+                        st.default_prevented = true;
+                    }
+                }
+            });
+            Some(StateValue::Null)
+        }
+        ("DomEvent", "composedPath") => {
+            let ev_id = recv.get_prop("__event_id").as_i64();
+            Some(with_current_browser(|h| {
+                let handles = h
+                    .active_events
+                    .get(&ev_id)
+                    .map(|st| {
+                        st.path
+                            .iter()
+                            .rev()
+                            .map(|&nid| event_target_handle(nid, &h.dom))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                StateValue::Array(handles)
+            }))
+        }
+        ("CSSStyleSheet", "insertRule") => {
+            let sid = recv.get_prop("__sheet_id").as_i64();
+            let rule_txt = args.first().map(StateValue::display).unwrap_or_default();
+            let idx = args.get(1).and_then(|v| {
+                if matches!(v, StateValue::Null) {
+                    None
+                } else {
+                    Some(v.as_i64().max(0) as usize)
+                }
+            });
+            let inserted = with_current_browser(|h| {
+                h.dom
+                    .stylesheet_mut(sid)
+                    .and_then(|s| s.insert_rule(&rule_txt, idx).ok())
+                    .map(|i| StateValue::Int(i as i64))
+                    .unwrap_or(StateValue::Int(0))
+            });
+            Some(inserted)
+        }
+        ("CSSStyleSheet", "deleteRule") => {
+            let sid = recv.get_prop("__sheet_id").as_i64();
+            let idx = args.first().map(StateValue::as_i64).unwrap_or(0).max(0) as usize;
+            with_current_browser(|h| {
+                if let Some(s) = h.dom.stylesheet_mut(sid) {
+                    let _ = s.delete_rule(idx);
+                }
+            });
+            Some(StateValue::Null)
+        }
+        ("CSSStyleSheet", "replaceSync") => {
+            let sid = recv.get_prop("__sheet_id").as_i64();
+            let css_txt = args.first().map(StateValue::display).unwrap_or_default();
+            with_current_browser(|h| {
+                if let Some(s) = h.dom.stylesheet_mut(sid) {
+                    s.replace_sync(&css_txt);
+                }
+            });
+            Some(StateValue::Null)
+        }
+        ("CSSStyleSheet", "replace") => {
+            let sid = recv.get_prop("__sheet_id").as_i64();
+            let css_txt = args.first().map(StateValue::display).unwrap_or_default();
+            with_current_browser(|h| {
+                if let Some(s) = h.dom.stylesheet_mut(sid) {
+                    s.replace_sync(&css_txt);
+                }
+            });
+            Some(recv.clone())
         }
         (
             "DOMTokenList",
@@ -2293,6 +2981,18 @@ pub fn aot_browser_method(
         }
         ("CSSStyleDeclaration", "getPropertyValue") => {
             let prop = args.first().map(StateValue::display).unwrap_or_default();
+            let is_computed = matches!(recv.get_prop("__computed"), StateValue::Bool(true));
+            if is_computed {
+                if let StateValue::Object(m) = recv {
+                    if let Some(v) = m.get(&prop) {
+                        return Some(StateValue::Text(v.display()));
+                    }
+                    let camel = kebab_to_camel(&prop);
+                    if let Some(v) = m.get(&camel) {
+                        return Some(StateValue::Text(v.display()));
+                    }
+                }
+            }
             if let Some(eid) = el_id_opt {
                 let live = with_current_browser(|h| h.dom.style_get(eid, &prop));
                 if !live.is_empty() {
@@ -2439,11 +3139,59 @@ pub fn aot_browser_prop(recv: &StateValue, prop: &str) -> Option<StateValue> {
     match ty.as_str() {
         "Window" => Some(aot_window_prop(prop)),
         "Document" => match prop {
-            "body" | "documentElement" | "head" | "activeElement" | "nodeType" | "nodeName" => {
-                Some(aot_document_prop(prop))
-            }
+            "body" | "documentElement" | "head" | "activeElement" | "nodeType" | "nodeName"
+            | "styleSheets" | "adoptedStyleSheets" => Some(aot_document_prop(prop)),
             _ => None,
         },
+        "DomEvent" => {
+            let ev_id = recv.get_prop("__event_id").as_i64();
+            with_current_browser(|h| {
+                let st = h.active_events.get(&ev_id)?;
+                match prop {
+                    "type" => Some(StateValue::Text(st.event_type.clone())),
+                    "bubbles" => Some(StateValue::Bool(st.bubbles)),
+                    "cancelable" => Some(StateValue::Bool(st.cancelable)),
+                    "composed" => Some(StateValue::Bool(st.composed)),
+                    "eventPhase" => Some(StateValue::Int(st.event_phase as i64)),
+                    "defaultPrevented" => Some(StateValue::Bool(st.default_prevented)),
+                    "cancelBubble" => Some(StateValue::Bool(st.propagation_stopped)),
+                    "returnValue" => Some(StateValue::Bool(!st.default_prevented)),
+                    "timeStamp" => Some(StateValue::Float(st.timestamp_ms)),
+                    "CAPTURING_PHASE" => Some(StateValue::Int(1)),
+                    "AT_TARGET" => Some(StateValue::Int(2)),
+                    "BUBBLING_PHASE" => Some(StateValue::Int(3)),
+                    "target" => Some(
+                        st.target_id
+                            .map(|id| event_target_handle(id, &h.dom))
+                            .unwrap_or(StateValue::Null),
+                    ),
+                    "currentTarget" => Some(
+                        st.current_target_id
+                            .map(|id| event_target_handle(id, &h.dom))
+                            .unwrap_or(StateValue::Null),
+                    ),
+                    "relatedTarget" => Some(
+                        st.related_target_id
+                            .map(|id| event_target_handle(id, &h.dom))
+                            .unwrap_or(StateValue::Null),
+                    ),
+                    _ => st.props.get(prop).cloned(),
+                }
+            })
+        }
+        "CSSStyleSheet" => {
+            let sid = recv.get_prop("__sheet_id").as_i64();
+            with_current_browser(|h| {
+                let sheet = h.dom.stylesheet(sid)?;
+                match prop {
+                    "cssRules" | "rules" => Some(StateValue::Array(
+                        sheet.rules.iter().map(make_css_rule_handle).collect(),
+                    )),
+                    "disabled" => Some(StateValue::Bool(sheet.disabled)),
+                    _ => None,
+                }
+            })
+        }
         "DOMStringMap" => {
             let eid = eid_opt?;
             let attr = format!("data-{}", camel_to_kebab(prop));
@@ -2507,6 +3255,11 @@ pub fn aot_browser_prop(recv: &StateValue, prop: &str) -> Option<StateValue> {
                     ("__type".into(), StateValue::Text("DOMStringMap".into())),
                     ("__el_id".into(), StateValue::Int(eid)),
                 ]))),
+                "sheet" => with_current_browser(|h| {
+                    h.dom
+                        .ensure_style_element_sheet(eid)
+                        .map(make_css_stylesheet_handle)
+                }),
                 "src" | "type" => with_current_browser(|h| {
                     Some(
                         h.dom
@@ -2624,6 +3377,46 @@ pub fn aot_browser_prop(recv: &StateValue, prop: &str) -> Option<StateValue> {
 /// Applies live property writes on `Element` / `Text` / `CSSStyleDeclaration` inside `BrowserHost`.
 pub fn aot_browser_set_prop(recv: &StateValue, prop: &str, val: &StateValue) -> bool {
     let ty = recv.get_prop("__type").display();
+    if ty == "Document" && prop == "adoptedStyleSheets" {
+        let ids: Vec<i64> = val
+            .items()
+            .iter()
+            .filter_map(|s| {
+                let sid = s.get_prop("__sheet_id").as_i64();
+                if sid > 0 {
+                    Some(sid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        with_current_browser(|h| h.dom.set_adopted_stylesheets(ids));
+        return true;
+    }
+    if ty == "CSSStyleSheet" && prop == "disabled" {
+        let sid = recv.get_prop("__sheet_id").as_i64();
+        with_current_browser(|h| {
+            if let Some(s) = h.dom.stylesheet_mut(sid) {
+                s.disabled = val.as_bool();
+            }
+        });
+        return true;
+    }
+    if ty == "DomEvent" {
+        let ev_id = recv.get_prop("__event_id").as_i64();
+        with_current_browser(|h| {
+            if let Some(st) = h.active_events.get_mut(&ev_id) {
+                if prop == "cancelBubble" && val.as_bool() {
+                    st.propagation_stopped = true;
+                } else if prop == "returnValue" && !val.as_bool() && st.cancelable {
+                    st.default_prevented = true;
+                } else {
+                    st.props.insert(prop.to_string(), val.clone());
+                }
+            }
+        });
+        return true;
+    }
     let Some(eid) = extract_dom_id(recv) else {
         return false;
     };
@@ -2967,5 +3760,284 @@ mod tests {
         // Disconnecting clears observer registrations and releases live closure root.
         aot_browser_method(&mo, "disconnect", &[]);
         assert!(!aot_live_fn_ids().contains(&99));
+    }
+
+    static EV_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn event_dispatcher(fn_id: usize, args: &[StateValue]) -> StateValue {
+        let ev = args.first().cloned().unwrap_or(StateValue::Null);
+        let phase = aot_browser_prop(&ev, "eventPhase")
+            .map(|v| v.as_i64())
+            .unwrap_or(0);
+        let cur_id = aot_browser_prop(&ev, "currentTarget")
+            .and_then(|v| {
+                let s = v.get_prop("id").display();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            })
+            .unwrap_or_else(|| "win_or_doc".into());
+        let label = format!("{fn_id}@p{phase}:{cur_id}");
+        EV_LOG.lock().unwrap().push(label);
+        if fn_id == 202 {
+            aot_browser_method(&ev, "stopPropagation", &[]);
+        }
+        if fn_id == 203 {
+            aot_browser_method(&ev, "preventDefault", &[]);
+        }
+        StateValue::Null
+    }
+
+    #[test]
+    fn w3c_three_phase_event_capture_target_bubble_and_cancellation() {
+        EV_LOG.lock().unwrap().clear();
+        let host = Arc::new(Mutex::new(BrowserHost::new()));
+        host.lock().unwrap().set_dispatcher(Some(event_dispatcher));
+        let _scope = BrowserContextScope::enter(Arc::clone(&host));
+
+        let doc = aot_document_handle();
+        let body = aot_browser_prop(&doc, "body").unwrap();
+        let parent = aot_document_create_element(&StateValue::Text("div".into()));
+        let child = aot_document_create_element(&StateValue::Text("button".into()));
+        aot_browser_set_prop(&parent, "id", &StateValue::Text("outer".into()));
+        aot_browser_set_prop(&child, "id", &StateValue::Text("btn".into()));
+        aot_browser_method(&body, "appendChild", std::slice::from_ref(&parent));
+        aot_browser_method(&parent, "appendChild", std::slice::from_ref(&child));
+
+        aot_browser_method(
+            &parent,
+            "addEventListener",
+            &[
+                StateValue::Text("click".into()),
+                StateValue::Text("__ping_fn__:201".into()),
+                StateValue::Bool(true),
+            ],
+        );
+        aot_browser_method(
+            &child,
+            "addEventListener",
+            &[
+                StateValue::Text("click".into()),
+                StateValue::Text("__ping_fn__:202".into()),
+                StateValue::Bool(false),
+            ],
+        );
+        aot_browser_method(
+            &parent,
+            "addEventListener",
+            &[
+                StateValue::Text("click".into()),
+                StateValue::Text("__ping_fn__:204".into()),
+                StateValue::Bool(false),
+            ],
+        );
+
+        let ev = aot_new_dom_event(
+            "MouseEvent",
+            &StateValue::Text("click".into()),
+            &StateValue::Object(BTreeMap::from([
+                ("bubbles".into(), StateValue::Bool(true)),
+                ("cancelable".into(), StateValue::Bool(true)),
+            ])),
+        );
+        let not_canceled = aot_browser_method(&child, "dispatchEvent", std::slice::from_ref(&ev))
+            .unwrap()
+            .as_bool();
+        assert!(not_canceled);
+        // 201 captures on outer (p1), 202 runs at target (p2) and stops propagation before 204 bubble!
+        assert_eq!(
+            *EV_LOG.lock().unwrap(),
+            vec!["201@p1:outer".to_string(), "202@p2:btn".to_string()]
+        );
+
+        EV_LOG.lock().unwrap().clear();
+        aot_browser_method(
+            &child,
+            "addEventListener",
+            &[
+                StateValue::Text("keydown".into()),
+                StateValue::Text("__ping_fn__:203".into()),
+                StateValue::Object(BTreeMap::from([("once".into(), StateValue::Bool(true))])),
+            ],
+        );
+        let kev = aot_new_dom_event(
+            "KeyboardEvent",
+            &StateValue::Text("keydown".into()),
+            &StateValue::Object(BTreeMap::from([
+                ("key".into(), StateValue::Text("Escape".into())),
+                ("cancelable".into(), StateValue::Bool(true)),
+                ("bubbles".into(), StateValue::Bool(true)),
+            ])),
+        );
+        let res = aot_browser_method(&child, "dispatchEvent", std::slice::from_ref(&kev))
+            .unwrap()
+            .as_bool();
+        assert!(!res); // preventDefault() returns false
+        assert_eq!(EV_LOG.lock().unwrap().len(), 1);
+        // Second dispatch does NOT fire removed `{ once: true }` listener:
+        EV_LOG.lock().unwrap().clear();
+        let res2 = aot_browser_method(&child, "dispatchEvent", std::slice::from_ref(&kev))
+            .unwrap()
+            .as_bool();
+        assert!(res2);
+        assert!(EV_LOG.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn css_style_sheet_insert_rule_updates_get_computed_style() {
+        let host = Arc::new(Mutex::new(BrowserHost::new()));
+        let _scope = BrowserContextScope::enter(Arc::clone(&host));
+        let doc = aot_document_handle();
+        let head = aot_browser_prop(&doc, "head").unwrap();
+        let body = aot_browser_prop(&doc, "body").unwrap();
+
+        let style_el = aot_document_create_element(&StateValue::Text("style".into()));
+        aot_browser_method(&head, "appendChild", std::slice::from_ref(&style_el));
+        let sheet = aot_browser_prop(&style_el, "sheet").unwrap();
+        aot_browser_method(
+            &sheet,
+            "insertRule",
+            &[StateValue::Text(":root { --brand: #ef4444; }".into())],
+        );
+        aot_browser_method(
+            &sheet,
+            "insertRule",
+            &[StateValue::Text(
+                ".pill { background-color: var(--brand); border-radius: 10px; }".into(),
+            )],
+        );
+
+        let pill = aot_document_create_element(&StateValue::Text("div".into()));
+        aot_browser_set_prop(&pill, "className", &StateValue::Text("pill".into()));
+        aot_browser_method(&body, "appendChild", std::slice::from_ref(&pill));
+
+        let cs = aot_get_computed_style(&pill);
+        assert_eq!(
+            cs.get_prop("backgroundColor"),
+            StateValue::Text("rgb(239, 68, 68)".into())
+        );
+        assert_eq!(cs.get_prop("borderRadius"), StateValue::Text("10px".into()));
+        assert_eq!(
+            aot_browser_method(
+                &cs,
+                "getPropertyValue",
+                &[StateValue::Text("--brand".into())]
+            ),
+            Some(StateValue::Text("#ef4444".into()))
+        );
+    }
+
+    #[test]
+    fn native_memory_dom_events_stylesheets_observers_stress_2000_cycles() {
+        let host = Arc::new(Mutex::new(BrowserHost::new()));
+        let _scope = BrowserContextScope::enter(Arc::clone(&host));
+        let doc = aot_document_handle();
+        let body = aot_browser_prop(&doc, "body").unwrap();
+        let baseline_nodes = host.lock().unwrap().dom.node_count();
+
+        // Pinned live root listener & observer that MUST survive GC across 2,000 transient cycles.
+        let pinned_fn = StateValue::Text("__ping_fn__:777".into());
+        aot_browser_method(
+            &body,
+            "addEventListener",
+            &[StateValue::Text("click".into()), pinned_fn.clone()],
+        );
+        let pinned_obs = aot_new_mutation_observer(&StateValue::Text("__ping_fn__:778".into()));
+        aot_browser_method(
+            &pinned_obs,
+            "observe",
+            &[
+                body.clone(),
+                StateValue::Object(BTreeMap::from([(
+                    "childList".into(),
+                    StateValue::Bool(true),
+                )])),
+            ],
+        );
+
+        for i in 0..2000usize {
+            let el = aot_document_create_element(&StateValue::Text("div".into()));
+            let style_el = aot_document_create_element(&StateValue::Text("style".into()));
+            let transient_cb = StateValue::Text(format!("__ping_fn__:{}", 10_000 + i));
+            aot_browser_method(&body, "appendChild", std::slice::from_ref(&el));
+            aot_browser_method(&body, "appendChild", std::slice::from_ref(&style_el));
+            let sheet = aot_browser_prop(&style_el, "sheet").unwrap();
+            aot_browser_method(
+                &sheet,
+                "insertRule",
+                &[StateValue::Text(".dyn { color: #2563eb; }".into())],
+            );
+            aot_browser_method(
+                &el,
+                "addEventListener",
+                &[
+                    StateValue::Text("click".into()),
+                    transient_cb.clone(),
+                    StateValue::Bool(true),
+                ],
+            );
+            let ev = aot_new_dom_event(
+                "MouseEvent",
+                &StateValue::Text("click".into()),
+                &StateValue::Object(BTreeMap::from([("bubbles".into(), StateValue::Bool(true))])),
+            );
+            let _ = aot_browser_method(&el, "dispatchEvent", std::slice::from_ref(&ev));
+            aot_browser_method(
+                &el,
+                "removeEventListener",
+                &[
+                    StateValue::Text("click".into()),
+                    transient_cb,
+                    StateValue::Bool(true),
+                ],
+            );
+
+            let obs =
+                aot_new_mutation_observer(&StateValue::Text(format!("__ping_fn__:{}", 20_000 + i)));
+            aot_browser_method(
+                &obs,
+                "observe",
+                &[
+                    el.clone(),
+                    StateValue::Object(BTreeMap::from([(
+                        "attributes".into(),
+                        StateValue::Bool(true),
+                    )])),
+                ],
+            );
+            aot_browser_method(&obs, "disconnect", &[]);
+
+            let raf_id = aot_request_animation_frame(&StateValue::Text(format!(
+                "__ping_fn__:{}",
+                30_000 + i
+            )));
+            let _ = aot_cancel_animation_frame(&raf_id);
+
+            let eid = extract_dom_id(&el).unwrap();
+            let sid = extract_dom_id(&style_el).unwrap();
+            aot_browser_method(&el, "remove", &[]);
+            aot_browser_method(&style_el, "remove", &[]);
+            with_current_browser(|h| {
+                h.dom.prune_disconnected_node(eid);
+                h.dom.prune_disconnected_node(sid);
+            });
+        }
+        let _ = aot_flush_microtasks();
+        let _ = step_host_frame(&host, 33.3);
+
+        let guard = host.lock().unwrap();
+        assert_eq!(guard.dom.node_count(), baseline_nodes);
+        assert_eq!(guard.mutation_observers.observer_count(), 1);
+        assert_eq!(guard.pending_raf_count(), 0);
+        assert!(guard.active_events.len() <= 4096);
+        let mut live = HashSet::new();
+        guard.collect_live_fn_ids(&mut live);
+        assert!(live.contains(&777));
+        assert!(live.contains(&778));
+        assert!(!live.contains(&10_000));
+        assert!(!live.contains(&20_000));
+        assert!(!live.contains(&30_000));
     }
 }

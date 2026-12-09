@@ -799,6 +799,56 @@ pub fn hit_test_scrolled(layout: &LayoutNode, x: f32, y: f32, scroll_y: f32) -> 
     hit_test_inner(layout, x, y, false, scroll_y)
 }
 
+fn find_dom_id_at_point_inner(
+    layout: &LayoutNode,
+    x: f32,
+    y: f32,
+    in_overlay: bool,
+    scroll_y: f32,
+) -> Option<String> {
+    if layout.style.display_none {
+        return None;
+    }
+    if !in_overlay && is_overlay_node(layout) {
+        return None;
+    }
+    let eff_scroll = if in_overlay || layout.style.position_fixed {
+        0.0
+    } else {
+        scroll_y
+    };
+    let rx = layout.rect.x;
+    let ry = layout.rect.y - eff_scroll;
+    for child in layout.children.iter().rev() {
+        if let Some(hit) = find_dom_id_at_point_inner(child, x, y, in_overlay, scroll_y) {
+            return Some(hit);
+        }
+    }
+    if x >= rx && x <= rx + layout.rect.width && y >= ry && y <= ry + layout.rect.height {
+        if let Some(ref did) = layout.dom_id {
+            return Some(did.clone());
+        }
+    }
+    None
+}
+
+fn find_dom_id_at_point_scrolled(
+    layout: &LayoutNode,
+    x: f32,
+    y: f32,
+    scroll_y: f32,
+) -> Option<String> {
+    let mut overlays = Vec::new();
+    collect_overlay_nodes(layout, &mut overlays);
+    overlays.sort_by_key(overlay_sort_key);
+    for overlay in overlays.into_iter().rev() {
+        if let Some(hit) = find_dom_id_at_point_inner(overlay, x, y, true, 0.0) {
+            return Some(hit);
+        }
+    }
+    find_dom_id_at_point_inner(layout, x, y, false, scroll_y)
+}
+
 fn collect_overlay_nodes<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
     if node.style.display_none {
         return;
@@ -1637,12 +1687,74 @@ impl<A: NativeApp> PingEngine<A> {
         false
     }
 
+    pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
+        self.last_pointer_x = x;
+        self.last_pointer_y = y;
+        let hit_dom_id = self
+            .last_layout
+            .as_ref()
+            .and_then(|l| find_dom_id_at_point_scrolled(l, x, y, self.scroll_y));
+        if let Ok(mut b) = self.host.state.browser.lock() {
+            let eid = hit_dom_id
+                .as_deref()
+                .and_then(|did| b.dom.get_element_by_id(did));
+            b.dom.set_hover(eid);
+        }
+        false
+    }
+
     pub fn touch_down(&mut self, x: f32, y: f32) -> bool {
         self.last_pointer_x = x;
         self.last_pointer_y = y;
         let prev_focus = self.focused_input_id;
         let prev_vfocus = self.focused_virtual_id;
         let scroll_y = self.scroll_y;
+        let hit_dom_str = self
+            .last_layout
+            .as_ref()
+            .and_then(|l| find_dom_id_at_point_scrolled(l, x, y, scroll_y));
+        let dom_target_id = self
+            .host
+            .state
+            .browser
+            .lock()
+            .ok()
+            .and_then(|mut b| {
+                let eid = hit_dom_str
+                    .as_deref()
+                    .and_then(|did| b.dom.get_element_by_id(did));
+                b.dom.set_active(eid);
+                eid.or(Some(pingnative_runtime::dom::BODY_ID))
+            })
+            .unwrap_or(pingnative_runtime::dom::BODY_ID);
+
+        let mut ptr_init = std::collections::BTreeMap::new();
+        ptr_init.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(true));
+        ptr_init.insert(
+            "cancelable".into(),
+            pingnative_runtime::StateValue::Bool(true),
+        );
+        ptr_init.insert(
+            "clientX".into(),
+            pingnative_runtime::StateValue::Float(f64::from(x)),
+        );
+        ptr_init.insert(
+            "clientY".into(),
+            pingnative_runtime::StateValue::Float(f64::from(y)),
+        );
+        let (_, mut dom_dirty) = self.host.dispatch_browser_event(
+            dom_target_id,
+            "PointerEvent",
+            "pointerdown",
+            ptr_init.clone(),
+        );
+        let (_, mdown_dirty) = self.host.dispatch_browser_event(
+            dom_target_id,
+            "MouseEvent",
+            "mousedown",
+            ptr_init.clone(),
+        );
+        dom_dirty |= mdown_dirty;
         let hit_input = self
             .last_layout
             .as_ref()
@@ -1698,7 +1810,10 @@ impl<A: NativeApp> PingEngine<A> {
             self.host.state.nav_push(href);
             dirty = self.host.trigger(EventId(0)) || self.host.state.is_dirty();
         }
-        if dirty || focus_changed {
+        let (_, click_dirty) =
+            self.host
+                .dispatch_browser_event(dom_target_id, "MouseEvent", "click", ptr_init);
+        if dirty || dom_dirty || click_dirty || focus_changed {
             self.relayout();
             return true;
         }
@@ -1740,6 +1855,36 @@ impl<A: NativeApp> PingEngine<A> {
     }
 
     pub fn key_down(&mut self, key: &str) -> bool {
+        let active_target = self
+            .host
+            .state
+            .browser
+            .lock()
+            .map(|b| b.dom.active_element_id())
+            .unwrap_or(pingnative_runtime::dom::BODY_ID);
+        let mut kinit = std::collections::BTreeMap::new();
+        kinit.insert(
+            "key".into(),
+            pingnative_runtime::StateValue::Text(key.into()),
+        );
+        kinit.insert(
+            "code".into(),
+            pingnative_runtime::StateValue::Text(key.into()),
+        );
+        kinit.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(true));
+        kinit.insert(
+            "cancelable".into(),
+            pingnative_runtime::StateValue::Bool(true),
+        );
+        let (not_canceled, dom_key_dirty) =
+            self.host
+                .dispatch_browser_event(active_target, "KeyboardEvent", "keydown", kinit);
+        if !not_canceled {
+            if dom_key_dirty {
+                self.relayout();
+            }
+            return true;
+        }
         if key == "Escape" {
             let dismiss_ev = self.last_layout.as_ref().and_then(|layout| {
                 let mut portals = Vec::new();
@@ -1756,8 +1901,11 @@ impl<A: NativeApp> PingEngine<A> {
                 return true;
             }
         }
+        if dom_key_dirty {
+            self.relayout();
+        }
         let Some(fid) = self.focused_input_id else {
-            return self.handle_virtual_key_down(key);
+            return self.handle_virtual_key_down(key) || dom_key_dirty;
         };
         let Some((slot, on_change, on_submit, current)) = self.last_layout.as_ref().and_then(|l| {
             find_node_by_id(l, fid).map(|n| {

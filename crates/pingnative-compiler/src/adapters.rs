@@ -44,6 +44,7 @@ pub struct RhfFormDef {
     pub register_var: Option<String>,
     pub handle_submit_var: Option<String>,
     pub watch_var: Option<String>,
+    pub reset_var: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]

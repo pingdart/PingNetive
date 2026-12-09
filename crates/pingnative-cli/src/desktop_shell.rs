@@ -1141,10 +1141,13 @@ mod tests {
             .expect("Pay with Razorpay text should render after scrolling down");
         let click_x = rect.x + rect.width / 2.0;
         let click_y = rect.y + rect.height / 2.0;
-        let hit_ev = engine
-            .layout()
-            .and_then(|l| pingnative_renderer::hit_test_scrolled(l, click_x, click_y, engine.scroll_y));
-        eprintln!("rect={rect:?}, scroll_y={}, click=({click_x}, {click_y}), hit_ev={hit_ev:?}", engine.scroll_y);
+        let hit_ev = engine.layout().and_then(|l| {
+            pingnative_renderer::hit_test_scrolled(l, click_x, click_y, engine.scroll_y)
+        });
+        eprintln!(
+            "rect={rect:?}, scroll_y={}, click=({click_x}, {click_y}), hit_ev={hit_ev:?}",
+            engine.scroll_y
+        );
         let hit = engine.touch_down(click_x, click_y);
         assert!(
             hit,

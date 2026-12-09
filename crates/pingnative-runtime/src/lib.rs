@@ -1473,6 +1473,34 @@ impl<A: NativeApp> RuntimeHost<A> {
             .unwrap_or(false)
     }
 
+    /// Dispatches a W3C 3-phase DOM event into the active `BrowserHost` and syncs any
+    /// reactive state / effects triggered by event listeners.
+    pub fn dispatch_browser_event(
+        &mut self,
+        target_id: i64,
+        ctor: &str,
+        event_type: &str,
+        init: std::collections::BTreeMap<String, StateValue>,
+    ) -> (bool, bool) {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
+        let _roots = browser::StateRootsScope::enter(self.state.collect_live_fn_ids());
+        let ev = browser::aot_new_dom_event(
+            ctor,
+            &StateValue::Text(event_type.to_string()),
+            &StateValue::Object(init),
+        );
+        let not_canceled = browser::dispatch_event_on_host(&self.state.browser, target_id, &ev);
+        self.pump_deferred();
+        self.app.sync_effects(&mut self.state);
+        self.pump_deferred();
+        let mutated = self.state.is_dirty();
+        if mutated {
+            self.cached_tree = None;
+        }
+        (not_canceled, mutated)
+    }
+
     pub fn flush_microtasks(&mut self) -> bool {
         let _scope =
             browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));

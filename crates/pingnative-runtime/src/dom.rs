@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use pingnative_css::{parse_tag_with_classes, Style};
+use pingnative_css::{
+    apply_css_declaration, compute_specificity, eval_css_media, parse_tag_with_classes,
+    resolve_css_vars, CssRule, CssSpecificity, CssStyleSheet, PseudoState, Style,
+};
 
 use crate::StateValue;
 
@@ -14,6 +17,26 @@ pub const HTML_ID: i64 = 1;
 pub const BODY_ID: i64 = 2;
 pub const HEAD_ID: i64 = 3;
 pub const ROOT_ID: i64 = 4;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomListener {
+    pub callback: StateValue,
+    pub capture: bool,
+    pub once: bool,
+    pub passive: bool,
+}
+
+pub fn parse_listener_options(opts: Option<&StateValue>) -> (bool, bool, bool) {
+    match opts {
+        Some(StateValue::Bool(b)) => (*b, false, false),
+        Some(StateValue::Object(m)) => (
+            m.get("capture").is_some_and(StateValue::as_bool),
+            m.get("once").is_some_and(StateValue::as_bool),
+            m.get("passive").is_some_and(StateValue::as_bool),
+        ),
+        _ => (false, false, false),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DomNode {
@@ -28,7 +51,7 @@ pub struct DomNode {
     pub text_content: Option<String>,
     pub parent: Option<i64>,
     pub children: Vec<i64>,
-    pub listeners: BTreeMap<String, Vec<StateValue>>,
+    pub listeners: BTreeMap<String, Vec<DomListener>>,
 }
 
 impl DomNode {
@@ -101,6 +124,12 @@ pub struct DomTree {
     nodes: BTreeMap<i64, DomNode>,
     next_id: i64,
     focused_id: Option<i64>,
+    hovered_id: Option<i64>,
+    active_id: Option<i64>,
+    stylesheets: BTreeMap<i64, CssStyleSheet>,
+    style_node_sheets: BTreeMap<i64, i64>,
+    adopted_stylesheets: Vec<i64>,
+    next_sheet_id: i64,
 }
 
 impl std::fmt::Debug for DomTree {
@@ -153,6 +182,12 @@ impl DomTree {
             nodes,
             next_id: ROOT_ID + 1,
             focused_id: None,
+            hovered_id: None,
+            active_id: None,
+            stylesheets: BTreeMap::new(),
+            style_node_sheets: BTreeMap::new(),
+            adopted_stylesheets: Vec::new(),
+            next_sheet_id: 1,
         }
     }
 
@@ -388,6 +423,7 @@ impl DomTree {
                 next_sibling,
             },
         });
+        self.sync_style_element_if_needed(parent_id);
         Ok(events)
     }
 
@@ -427,7 +463,10 @@ impl DomTree {
         child_id: i64,
     ) -> Result<Vec<DomMutationEvent>, String> {
         match self.detach_child_inner(parent_id, child_id) {
-            Some(ev) => Ok(vec![ev]),
+            Some(ev) => {
+                self.sync_style_element_if_needed(parent_id);
+                Ok(vec![ev])
+            }
             None => Err("NotFoundError: node is not a child of parent".into()),
         }
     }
@@ -436,10 +475,18 @@ impl DomTree {
         if self.focused_id == Some(id) {
             self.focused_id = None;
         }
+        if self.hovered_id == Some(id) {
+            self.hovered_id = None;
+        }
+        if self.active_id == Some(id) {
+            self.active_id = None;
+        }
         let Some(pid) = self.nodes.get(&id).and_then(|n| n.parent) else {
             return Vec::new();
         };
-        self.detach_child_inner(pid, id).into_iter().collect()
+        let out: Vec<DomMutationEvent> = self.detach_child_inner(pid, id).into_iter().collect();
+        self.sync_style_element_if_needed(pid);
+        out
     }
 
     /// Recursively frees detached nodes & listeners when requested during cleanup/GC
@@ -447,6 +494,9 @@ impl DomTree {
     pub fn prune_disconnected_node(&mut self, id: i64) {
         if id <= ROOT_ID || self.is_connected(id) {
             return;
+        }
+        if let Some(sid) = self.style_node_sheets.remove(&id) {
+            self.stylesheets.remove(&sid);
         }
         let children = self
             .nodes
@@ -689,10 +739,16 @@ impl DomTree {
             return Vec::new();
         };
         if nt == 3 {
-            let Some(n) = self.nodes.get_mut(&id) else {
-                return Vec::new();
+            let parent_id = self.nodes.get(&id).and_then(|n| n.parent);
+            let old = {
+                let Some(n) = self.nodes.get_mut(&id) else {
+                    return Vec::new();
+                };
+                n.text_content.replace(text.to_string())
             };
-            let old = n.text_content.replace(text.to_string());
+            if let Some(pid) = parent_id {
+                self.sync_style_element_if_needed(pid);
+            }
             return vec![DomMutationEvent {
                 target_id: id,
                 kind: DomMutationKind::CharacterData { old_value: old },
@@ -719,6 +775,7 @@ impl DomTree {
             }
             added.push(tid);
         }
+        self.sync_style_element_if_needed(id);
         vec![DomMutationEvent {
             target_id: id,
             kind: DomMutationKind::ChildList {
@@ -762,19 +819,78 @@ impl DomTree {
         }
     }
 
+    pub fn set_hover(&mut self, id: Option<i64>) {
+        self.hovered_id = id.filter(|nid| self.nodes.contains_key(nid));
+    }
+
+    pub fn set_active(&mut self, id: Option<i64>) {
+        self.active_id = id.filter(|nid| self.nodes.contains_key(nid));
+    }
+
+    pub fn hovered_id(&self) -> Option<i64> {
+        self.hovered_id
+    }
+
+    pub fn active_id(&self) -> Option<i64> {
+        self.active_id
+    }
+
+    pub fn pseudo_state_for(&self, id: i64) -> PseudoState {
+        let disabled = self
+            .nodes
+            .get(&id)
+            .is_some_and(|n| n.attributes.contains_key("disabled"));
+        PseudoState {
+            hover: self.hovered_id == Some(id),
+            focus: self.focused_id == Some(id),
+            active: self.active_id == Some(id),
+            disabled,
+        }
+    }
+
     pub fn add_event_listener(&mut self, id: i64, event: &str, cb: StateValue) {
+        self.add_event_listener_opts(id, event, cb, false, false, false);
+    }
+
+    pub fn add_event_listener_opts(
+        &mut self,
+        id: i64,
+        event: &str,
+        cb: StateValue,
+        capture: bool,
+        once: bool,
+        passive: bool,
+    ) {
         if let Some(n) = self.nodes.get_mut(&id) {
             let list = n.listeners.entry(event.to_string()).or_default();
-            if !list.contains(&cb) {
-                list.push(cb);
+            if !list
+                .iter()
+                .any(|item| item.capture == capture && item.callback == cb)
+            {
+                list.push(DomListener {
+                    callback: cb,
+                    capture,
+                    once,
+                    passive,
+                });
             }
         }
     }
 
     pub fn remove_event_listener(&mut self, id: i64, event: &str, cb: &StateValue) {
+        self.remove_event_listener_opts(id, event, cb, false);
+    }
+
+    pub fn remove_event_listener_opts(
+        &mut self,
+        id: i64,
+        event: &str,
+        cb: &StateValue,
+        capture: bool,
+    ) {
         if let Some(n) = self.nodes.get_mut(&id) {
             if let Some(list) = n.listeners.get_mut(event) {
-                list.retain(|x| x != cb);
+                list.retain(|x| !(x.capture == capture && &x.callback == cb));
                 if list.is_empty() {
                     n.listeners.remove(event);
                 }
@@ -782,14 +898,275 @@ impl DomTree {
         }
     }
 
+    pub fn listeners_for(&self, id: i64, event: &str, capture: bool) -> Vec<DomListener> {
+        self.nodes
+            .get(&id)
+            .and_then(|n| n.listeners.get(event))
+            .map(|list| {
+                list.iter()
+                    .filter(|l| l.capture == capture)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn collect_live_fn_ids(&self, out: &mut HashSet<usize>) {
         for n in self.nodes.values() {
-            for cbs in n.listeners.values() {
-                for cb in cbs {
-                    crate::browser::collect_fn_ids_from_value(cb, out);
+            for listeners in n.listeners.values() {
+                for l in listeners {
+                    crate::browser::collect_fn_ids_from_value(&l.callback, out);
                 }
             }
         }
+    }
+
+    pub fn create_stylesheet(&mut self) -> i64 {
+        let sid = self.next_sheet_id;
+        self.next_sheet_id += 1;
+        self.stylesheets.insert(sid, CssStyleSheet::new(sid));
+        sid
+    }
+
+    pub fn ensure_style_element_sheet(&mut self, style_el_id: i64) -> Option<i64> {
+        if !self
+            .nodes
+            .get(&style_el_id)
+            .is_some_and(|n| n.tag == "style")
+        {
+            return None;
+        }
+        if let Some(&sid) = self.style_node_sheets.get(&style_el_id) {
+            return Some(sid);
+        }
+        let sid = self.create_stylesheet();
+        let css = self.get_text_content(style_el_id);
+        if !css.trim().is_empty() {
+            if let Some(sheet) = self.stylesheets.get_mut(&sid) {
+                sheet.replace_sync(&css);
+            }
+        }
+        self.style_node_sheets.insert(style_el_id, sid);
+        Some(sid)
+    }
+
+    fn sync_style_element_if_needed(&mut self, node_id: i64) {
+        let target_style_id = self
+            .nodes
+            .get(&node_id)
+            .and_then(|n| {
+                if n.tag == "style" {
+                    Some(n.id)
+                } else {
+                    n.parent
+                }
+            })
+            .filter(|pid| self.nodes.get(pid).is_some_and(|pn| pn.tag == "style"));
+        if let Some(style_id) = target_style_id {
+            let sid = match self.style_node_sheets.get(&style_id).copied() {
+                Some(existing) => existing,
+                None => {
+                    let created = self.create_stylesheet();
+                    self.style_node_sheets.insert(style_id, created);
+                    created
+                }
+            };
+            let css = self.get_text_content(style_id);
+            if !css.trim().is_empty() {
+                if let Some(sheet) = self.stylesheets.get_mut(&sid) {
+                    sheet.replace_sync(&css);
+                }
+            }
+        }
+    }
+
+    pub fn stylesheet(&self, sheet_id: i64) -> Option<&CssStyleSheet> {
+        self.stylesheets.get(&sheet_id)
+    }
+
+    pub fn stylesheet_mut(&mut self, sheet_id: i64) -> Option<&mut CssStyleSheet> {
+        self.stylesheets.get_mut(&sheet_id)
+    }
+
+    pub fn set_adopted_stylesheets(&mut self, sheet_ids: Vec<i64>) {
+        self.adopted_stylesheets = sheet_ids
+            .into_iter()
+            .filter(|id| self.stylesheets.contains_key(id))
+            .collect();
+    }
+
+    pub fn adopted_stylesheets(&self) -> &[i64] {
+        &self.adopted_stylesheets
+    }
+
+    pub fn active_stylesheet_ids(&self) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut stack = vec![HTML_ID];
+        while let Some(nid) = stack.pop() {
+            if let Some(n) = self.nodes.get(&nid) {
+                if n.node_type == 1 && n.tag == "style" {
+                    if let Some(&sid) = self.style_node_sheets.get(&nid) {
+                        if !self.stylesheets.get(&sid).is_some_and(|s| s.disabled) {
+                            out.push(sid);
+                        }
+                    }
+                }
+                for &cid in n.children.iter().rev() {
+                    stack.push(cid);
+                }
+            }
+        }
+        for &sid in &self.adopted_stylesheets {
+            if !out.contains(&sid) && !self.stylesheets.get(&sid).is_some_and(|s| s.disabled) {
+                out.push(sid);
+            }
+        }
+        out
+    }
+
+    pub fn resolve_node_css(
+        &self,
+        id: i64,
+        vp_w: f32,
+        vp_h: f32,
+        prefers_dark: bool,
+        prefers_reduced_motion: bool,
+    ) -> (Style, BTreeMap<String, String>) {
+        let mut chain = self.ancestor_chain(id);
+        chain.reverse();
+        let active_sids = self.active_stylesheet_ids();
+        let mut inherited_vars: BTreeMap<String, String> = BTreeMap::new();
+        let mut current_style = Style::default();
+
+        for nid in chain {
+            let Some(node) = self.nodes.get(&nid) else {
+                continue;
+            };
+            if node.node_type != 1 {
+                continue;
+            }
+            let cls = node.class_list.join(" ");
+            let mut node_style = parse_tag_with_classes(&node.tag, &cls).resolve_for_viewport(vp_w);
+            if nid != HTML_ID {
+                node_style = node_style.inherit_from(&current_style);
+            }
+
+            let pseudo = self.pseudo_state_for(nid);
+            let mut matched: Vec<(CssSpecificity, usize, u64, &CssRule)> = Vec::new();
+            for (sheet_idx, sid) in active_sids.iter().enumerate() {
+                let Some(sheet) = self.stylesheets.get(sid) else {
+                    continue;
+                };
+                for rule in &sheet.rules {
+                    if let Some(ref mq) = rule.media_query {
+                        if !eval_css_media(mq, vp_w, vp_h, prefers_dark, prefers_reduced_motion) {
+                            continue;
+                        }
+                    }
+                    if self.matches_complex_selector_with_pseudo(
+                        nid,
+                        &rule.selector_text,
+                        Some(pseudo),
+                    ) {
+                        matched.push((
+                            compute_specificity(&rule.selector_text),
+                            sheet_idx,
+                            rule.order,
+                            rule,
+                        ));
+                    }
+                }
+            }
+            matched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+            // Pass 1: collect custom properties (--*) from normal rules, then inline style, then !important rules
+            for (_, _, _, rule) in &matched {
+                for decl in &rule.declarations {
+                    if !decl.important && decl.property.starts_with("--") {
+                        let resolved = resolve_css_vars(&decl.value, &inherited_vars);
+                        inherited_vars.insert(decl.property.clone(), resolved);
+                    }
+                }
+            }
+            for (k, v) in &node.inline_style {
+                if k.starts_with("--") {
+                    let resolved = resolve_css_vars(v, &inherited_vars);
+                    inherited_vars.insert(k.clone(), resolved);
+                }
+            }
+            for (_, _, _, rule) in &matched {
+                for decl in &rule.declarations {
+                    if decl.important && decl.property.starts_with("--") {
+                        let resolved = resolve_css_vars(&decl.value, &inherited_vars);
+                        inherited_vars.insert(decl.property.clone(), resolved);
+                    }
+                }
+            }
+
+            // Pass 2: apply normal rule declarations -> inline style -> !important declarations
+            for (_, _, _, rule) in &matched {
+                for decl in &rule.declarations {
+                    if !decl.important && !decl.property.starts_with("--") {
+                        apply_css_declaration(
+                            &mut node_style,
+                            &decl.property,
+                            &decl.value,
+                            &inherited_vars,
+                        );
+                    }
+                }
+            }
+            for (k, v) in &node.inline_style {
+                if !k.starts_with("--") {
+                    apply_css_declaration(&mut node_style, k, v, &inherited_vars);
+                }
+            }
+            for (_, _, _, rule) in &matched {
+                for decl in &rule.declarations {
+                    if decl.important && !decl.property.starts_with("--") {
+                        apply_css_declaration(
+                            &mut node_style,
+                            &decl.property,
+                            &decl.value,
+                            &inherited_vars,
+                        );
+                    }
+                }
+            }
+
+            current_style = node_style;
+        }
+        (current_style, inherited_vars)
+    }
+
+    pub fn computed_style_props_full(
+        &self,
+        id: i64,
+        rect: Option<(f64, f64)>,
+        vp_w: f32,
+        vp_h: f32,
+        prefers_dark: bool,
+        prefers_reduced_motion: bool,
+    ) -> BTreeMap<String, String> {
+        let Some(node) = self.nodes.get(&id) else {
+            return BTreeMap::new();
+        };
+        let (resolved_style, vars) =
+            self.resolve_node_css(id, vp_w, vp_h, prefers_dark, prefers_reduced_motion);
+        let mut props = crate::browser::style_to_computed_props(
+            &node.tag,
+            &resolved_style,
+            rect.map(|r| r.0),
+            rect.map(|r| r.1),
+        );
+        for (vk, vv) in vars {
+            props.insert(vk, vv);
+        }
+        for (k, v) in &node.inline_style {
+            let val = resolve_css_vars(v, &props);
+            props.insert(k.clone(), val);
+        }
+        props
     }
 
     pub fn get_element_by_id(&self, dom_id: &str) -> Option<i64> {
@@ -852,25 +1229,40 @@ impl DomTree {
     }
 
     fn matches_complex_selector(&self, id: i64, selector: &str) -> bool {
+        self.matches_complex_selector_with_pseudo(id, selector, None)
+    }
+
+    fn matches_complex_selector_with_pseudo(
+        &self,
+        id: i64,
+        selector: &str,
+        pseudo_override: Option<PseudoState>,
+    ) -> bool {
         let tokens = tokenize_selector(selector);
         let Some((last_comb, last_comp)) = tokens.last() else {
             return false;
         };
         let _ = last_comb;
-        if !self.matches_compound_selector(id, last_comp) {
+        if !self.matches_compound_selector_inner(id, last_comp, pseudo_override) {
             return false;
         }
         if tokens.len() == 1 {
             return true;
         }
-        self.match_selector_chain(id, &tokens[..tokens.len() - 1], tokens.last().unwrap().0)
+        self.match_selector_chain_inner(
+            id,
+            &tokens[..tokens.len() - 1],
+            tokens.last().unwrap().0,
+            pseudo_override,
+        )
     }
 
-    fn match_selector_chain(
+    fn match_selector_chain_inner(
         &self,
         child_id: i64,
         rest: &[(bool, String)],
         direct_child: bool,
+        pseudo_override: Option<PseudoState>,
     ) -> bool {
         let Some((comb, comp)) = rest.last() else {
             return true;
@@ -879,15 +1271,25 @@ impl DomTree {
             let Some(pid) = self.nodes.get(&child_id).and_then(|n| n.parent) else {
                 return false;
             };
-            if self.matches_compound_selector(pid, comp) {
-                return self.match_selector_chain(pid, &rest[..rest.len() - 1], *comb);
+            if self.matches_compound_selector_inner(pid, comp, pseudo_override) {
+                return self.match_selector_chain_inner(
+                    pid,
+                    &rest[..rest.len() - 1],
+                    *comb,
+                    pseudo_override,
+                );
             }
             return false;
         }
         let mut cur = self.nodes.get(&child_id).and_then(|n| n.parent);
         while let Some(pid) = cur {
-            if self.matches_compound_selector(pid, comp)
-                && self.match_selector_chain(pid, &rest[..rest.len() - 1], *comb)
+            if self.matches_compound_selector_inner(pid, comp, pseudo_override)
+                && self.match_selector_chain_inner(
+                    pid,
+                    &rest[..rest.len() - 1],
+                    *comb,
+                    pseudo_override,
+                )
             {
                 return true;
             }
@@ -896,13 +1298,19 @@ impl DomTree {
         false
     }
 
-    fn matches_compound_selector(&self, id: i64, comp: &str) -> bool {
+    fn matches_compound_selector_inner(
+        &self,
+        id: i64,
+        comp: &str,
+        pseudo_override: Option<PseudoState>,
+    ) -> bool {
         let Some(node) = self.nodes.get(&id) else {
             return false;
         };
         if node.node_type != 1 {
             return false;
         }
+        let pseudo = pseudo_override.unwrap_or_else(|| self.pseudo_state_for(id));
         let chars: Vec<char> = comp.chars().collect();
         let mut i = 0;
         let len = chars.len();
@@ -914,7 +1322,7 @@ impl DomTree {
                 '#' => {
                     i += 1;
                     let start = i;
-                    while i < len && !matches!(chars[i], '.' | '#' | '[') {
+                    while i < len && !matches!(chars[i], '.' | '#' | '[' | ':') {
                         i += 1;
                     }
                     let want: String = chars[start..i].iter().collect();
@@ -925,7 +1333,7 @@ impl DomTree {
                 '.' => {
                     i += 1;
                     let start = i;
-                    while i < len && !matches!(chars[i], '.' | '#' | '[') {
+                    while i < len && !matches!(chars[i], '.' | '#' | '[' | ':') {
                         i += 1;
                     }
                     let want: String = chars[start..i].iter().collect();
@@ -943,7 +1351,35 @@ impl DomTree {
                     if i < len {
                         i += 1;
                     }
-                    if let Some((attr_k, attr_v)) = inner.split_once('=') {
+                    if let Some((attr_k, attr_v)) = inner.split_once("*=") {
+                        let k = attr_k.trim();
+                        let v = attr_v.trim().trim_matches('"').trim_matches('\'');
+                        if !node.attributes.get(k).is_some_and(|av| av.contains(v)) {
+                            return false;
+                        }
+                    } else if let Some((attr_k, attr_v)) = inner.split_once("^=") {
+                        let k = attr_k.trim();
+                        let v = attr_v.trim().trim_matches('"').trim_matches('\'');
+                        if !node.attributes.get(k).is_some_and(|av| av.starts_with(v)) {
+                            return false;
+                        }
+                    } else if let Some((attr_k, attr_v)) = inner.split_once("$=") {
+                        let k = attr_k.trim();
+                        let v = attr_v.trim().trim_matches('"').trim_matches('\'');
+                        if !node.attributes.get(k).is_some_and(|av| av.ends_with(v)) {
+                            return false;
+                        }
+                    } else if let Some((attr_k, attr_v)) = inner.split_once("~=") {
+                        let k = attr_k.trim();
+                        let v = attr_v.trim().trim_matches('"').trim_matches('\'');
+                        if !node
+                            .attributes
+                            .get(k)
+                            .is_some_and(|av| av.split_whitespace().any(|w| w == v))
+                        {
+                            return false;
+                        }
+                    } else if let Some((attr_k, attr_v)) = inner.split_once('=') {
                         let k = attr_k.trim();
                         let v = attr_v.trim().trim_matches('"').trim_matches('\'');
                         if node.attributes.get(k).map(String::as_str) != Some(v) {
@@ -953,9 +1389,70 @@ impl DomTree {
                         return false;
                     }
                 }
+                ':' => {
+                    let is_pseudo_el = i + 1 < len && chars[i + 1] == ':';
+                    i += if is_pseudo_el { 2 } else { 1 };
+                    let start = i;
+                    while i < len && !matches!(chars[i], '.' | '#' | '[' | ':' | '(') {
+                        i += 1;
+                    }
+                    let pname: String = chars[start..i].iter().collect();
+                    let mut parg: Option<String> = None;
+                    if i < len && chars[i] == '(' {
+                        i += 1;
+                        let mut depth = 1usize;
+                        let arg_start = i;
+                        while i < len && depth > 0 {
+                            if chars[i] == '(' {
+                                depth += 1;
+                            } else if chars[i] == ')' {
+                                depth -= 1;
+                            }
+                            i += 1;
+                        }
+                        let arg_end = if depth == 0 { i - 1 } else { i };
+                        parg = Some(chars[arg_start..arg_end].iter().collect());
+                    }
+                    if is_pseudo_el {
+                        continue;
+                    }
+                    let ok = match pname.as_str() {
+                        "root" => id == HTML_ID,
+                        "hover" => pseudo.hover,
+                        "focus" | "focus-visible" => pseudo.focus,
+                        "focus-within" => self.focused_id.is_some_and(|fid| self.contains(id, fid)),
+                        "active" => pseudo.active,
+                        "disabled" => pseudo.disabled,
+                        "enabled" => !pseudo.disabled,
+                        "first-child" => {
+                            node.parent
+                                .and_then(|pid| self.nodes.get(&pid))
+                                .and_then(|p| p.children.first().copied())
+                                == Some(id)
+                        }
+                        "last-child" => {
+                            node.parent
+                                .and_then(|pid| self.nodes.get(&pid))
+                                .and_then(|p| p.children.last().copied())
+                                == Some(id)
+                        }
+                        "not" => parg.is_none_or(|sub| {
+                            !self.matches_compound_selector_inner(id, sub.trim(), Some(pseudo))
+                        }),
+                        "where" | "is" => parg.is_none_or(|sub| {
+                            sub.split(',').any(|s| {
+                                self.matches_compound_selector_inner(id, s.trim(), Some(pseudo))
+                            })
+                        }),
+                        _ => false,
+                    };
+                    if !ok {
+                        return false;
+                    }
+                }
                 _ => {
                     let start = i;
-                    while i < len && !matches!(chars[i], '.' | '#' | '[') {
+                    while i < len && !matches!(chars[i], '.' | '#' | '[' | ':') {
                         i += 1;
                     }
                     let tag: String = chars[start..i].iter().collect();
@@ -985,7 +1482,9 @@ fn tokenize_selector(sel: &str) -> Vec<(bool, String)> {
 }
 
 pub fn normalize_css_prop(prop: &str) -> String {
-    if prop.contains('-') {
+    if prop.starts_with("--") {
+        prop.to_string()
+    } else if prop.contains('-') {
         let mut out = String::with_capacity(prop.len());
         let mut upper = false;
         for ch in prop.chars() {
@@ -1008,7 +1507,13 @@ pub fn normalize_css_prop(prop: &str) -> String {
 
 fn serialize_inline_style(map: &BTreeMap<String, String>) -> String {
     map.iter()
-        .map(|(k, v)| format!("{}: {}", camel_to_kebab(k), v))
+        .map(|(k, v)| {
+            if k.starts_with("--") {
+                format!("{k}: {v}")
+            } else {
+                format!("{}: {v}", camel_to_kebab(k))
+            }
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -1390,5 +1895,46 @@ mod tests {
         assert_eq!(tree.active_element_id(), card);
         tree.blur(card);
         assert_eq!(tree.active_element_id(), BODY_ID);
+    }
+
+    #[test]
+    fn stylesheet_cascade_pseudo_state_and_custom_property_inheritance() {
+        let mut tree = DomTree::new();
+        let style_el = tree.create_element("style", None);
+        let sheet_id = tree.ensure_style_element_sheet(style_el).unwrap();
+        let card = tree.create_element("div", None);
+        tree.set_attribute(card, "class", "card primary");
+        tree.append_child(HEAD_ID, style_el).unwrap();
+        tree.append_child(ROOT_ID, card).unwrap();
+
+        let sheet = tree.stylesheet_mut(sheet_id).unwrap();
+        sheet
+            .insert_rule(":root { --theme-bg: #10b981; --theme-fg: #ffffff; }", None)
+            .unwrap();
+        sheet
+            .insert_rule(".card { color: var(--theme-fg); padding: 12px; }", None)
+            .unwrap();
+        sheet
+            .insert_rule(".card:hover { background-color: var(--theme-bg); }", None)
+            .unwrap();
+        sheet
+            .insert_rule(
+                "@media (min-width: 768px) { .card.primary { border-radius: 8px; } }",
+                None,
+            )
+            .unwrap();
+
+        let (base_style, vars) = tree.resolve_node_css(card, 1024.0, 768.0, false, false);
+        assert_eq!(vars.get("--theme-bg").map(String::as_str), Some("#10b981"));
+        assert_eq!(base_style.padding.top, 12.0);
+        assert_eq!(base_style.border_radius, 8.0);
+        assert_eq!(base_style.background_color, None);
+
+        tree.set_hover(Some(card));
+        let (hover_style, _) = tree.resolve_node_css(card, 1024.0, 768.0, false, false);
+        assert_eq!(
+            hover_style.background_color,
+            Some(pingnative_css::Color::rgb(16, 185, 129))
+        );
     }
 }

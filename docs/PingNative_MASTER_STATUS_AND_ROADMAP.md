@@ -1,8 +1,8 @@
 # PingNative — Master Development Status & Future Roadmap
 
-**Snapshot:** 8 December 2026  
-**Version:** `0.1.0-alpha.5` (internal Developer Preview)  
-**Latest reported commit:** `948ad48` on `origin/main`
+**Snapshot:** 9 December 2026  
+**Version:** `0.1.0-alpha.5` (internal Developer Preview — Phase 13.8 on `darwin-arm64`)  
+**Zero-WebView Core Base:** `eb6d9ba` (above `84dca81`; embedded WebView experiments isolated on `exp/webview-checkout` at `a1de978`)
 **Repository:** https://github.com/pingdart/PingNetive  
 **License:** MIT (reported package metadata)  
 **Next milestone:** `0.1.0-beta.1`, conditional on release gates  
@@ -146,7 +146,22 @@ pingnative bench --app examples/my-app --json
 
 ## 5. Latest verification and benchmark baseline
 
-### Latest Windows-host report (`32e8a3d`)
+### Latest macOS (`darwin-arm64`) Phase 13.8 report (`eb6d9ba` + Phase 13.8)
+
+| Check | Measured result (`darwin-arm64`) |
+|---|---|
+| Rust formatting (`cargo fmt --all -- --check`) | Pass |
+| Strict Clippy (`-D warnings`) | Pass, zero warnings |
+| Rust workspace (`cargo test --workspace`) | **128 passed, 0 failed, 2 ignored** (CLI `23`+`1`, compiler `37` + `aot_boundary` `5`, CSS `4`, renderer `19`, router `2`, runtime `38`+`1`) |
+| TypeScript package builds | **11/11** |
+| TypeScript tests | Core `8/8` + compiler `2/2` (`10/10`) |
+| Next.js `my-app` production build | **13/13** routes (`Next.js 16.5.0`) |
+| Phase 13.8 Core Parity (`benchmarks/phase13_8/run_phase13_8.mjs`) | **3/3** passed (CSSStyleSheet/cascade, W3C 3-phase events, Promise/JSON/Object.assign AOT) |
+| Phase 13.8 UI Behavioral Matrix (unmodified NPM packages) | **9/9 compiled**, **9/9 mounted**, **7/9 interactive passed** (`react-hook-form`, `@radix-ui/react-dialog`, `@radix-ui/react-popover`, `@emotion/styled`, `framer-motion`, `@tanstack/react-virtual`, `@mui/material`), **2/9 partial** (`@floating-ui/react`, `react-select`) |
+| Native binary audit (`otool -L`) | `ZERO_WEBVIEW_ZERO_JS_ENGINE_VERIFIED` (no WebKit / JavaScriptCore / V8 / Hermes) |
+| Windows / Linux (X11 & Wayland) / Android / iOS Phase 13.8 | Pending native CI / cross-host runs |
+
+### Prior Windows-host report (`32e8a3d`)
 
 | Check | Reported result |
 |---|---|

@@ -5,6 +5,14 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
+pub mod stylesheet;
+pub use stylesheet::{
+    apply_css_declaration, compute_specificity, eval_css_media, interpolate_style, parse_css_color,
+    parse_declarations, parse_duration_ms, parse_transition_specs, resolve_css_vars,
+    strip_css_comments, CssDeclaration, CssKeyframeStep, CssKeyframes, CssRule, CssSpecificity,
+    CssStyleSheet, CssTransitionSpec, PseudoState,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Color {
     pub r: u8,
@@ -286,6 +294,9 @@ pub struct Style {
     pub ring_width: f32,
     pub ring_color: Option<Color>,
     pub overflow_hidden: bool,
+    pub transition_ms: u32,
+    pub animation_name: Option<String>,
+    pub animation_duration_ms: u32,
     pub responsive_rules: Vec<(u16, String)>,
 }
 
@@ -360,6 +371,9 @@ impl Default for Style {
             ring_width: 0.0,
             ring_color: None,
             overflow_hidden: false,
+            transition_ms: 0,
+            animation_name: None,
+            animation_duration_ms: 0,
             responsive_rules: Vec::new(),
         }
     }
@@ -459,6 +473,9 @@ impl Style {
         q(self.ring_width).hash(h);
         self.ring_color.hash(h);
         self.overflow_hidden.hash(h);
+        self.transition_ms.hash(h);
+        self.animation_name.hash(h);
+        self.animation_duration_ms.hash(h);
         self.responsive_rules.hash(h);
     }
 }
@@ -1991,5 +2008,65 @@ mod tests {
         assert_eq!(s.margin.top, -8.0);
         assert_eq!(s.gap, 12.0);
         assert_eq!(s.z_index, 20);
+    }
+
+    #[test]
+    fn css_stylesheet_variables_specificity_media_and_keyframes() {
+        let mut sheet = CssStyleSheet::new(1);
+        sheet
+            .insert_rule(":root { --accent: #2563eb; --pad: 12px; }", None)
+            .unwrap();
+        let idx = sheet
+            .insert_rule(
+                "@media (min-width: 768px) { .card { padding: var(--pad); transition: opacity 250ms ease; } }",
+                None,
+            )
+            .unwrap();
+        assert_eq!(idx, 1);
+        assert!(eval_css_media(
+            "(min-width: 768px)",
+            1024.0,
+            768.0,
+            false,
+            false
+        ));
+        assert!(!eval_css_media(
+            "(min-width: 768px)",
+            480.0,
+            800.0,
+            false,
+            false
+        ));
+        assert!(eval_css_media(
+            "(prefers-color-scheme: dark)",
+            800.0,
+            600.0,
+            true,
+            false
+        ));
+
+        sheet
+            .insert_rule(
+                "@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; background-color: var(--accent); } }",
+                None,
+            )
+            .unwrap();
+        let kf = sheet.keyframes.get("fadeIn").unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("--accent".into(), "#2563eb".into());
+        vars.insert("--pad".into(), "12px".into());
+        let base = Style::default();
+        let mid = kf.evaluate(0.5, &base, &vars);
+        assert!((mid.opacity - 0.5).abs() < 0.01);
+
+        let mut s = Style::default();
+        apply_css_declaration(&mut s, "color", "var(--missing, var(--accent))", &vars);
+        assert_eq!(s.text_color, Color::rgb(37, 99, 235));
+
+        assert!(compute_specificity("#nav .btn:hover") > compute_specificity(".btn:hover"));
+        assert!(compute_specificity(".btn") > compute_specificity("button"));
+
+        sheet.delete_rule(0).unwrap();
+        assert_eq!(sheet.rules.len(), 1);
     }
 }

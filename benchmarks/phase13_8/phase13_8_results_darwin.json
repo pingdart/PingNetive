@@ -1,0 +1,577 @@
+{
+  "generatedAt": "2026-12-09T07:28:41.899Z",
+  "platform": "darwin-arm64",
+  "nodeVersion": "v26.13.1",
+  "coreSummary": {
+    "total": 3,
+    "passed": 3,
+    "failed": 0
+  },
+  "uiSummary": {
+    "total": 9,
+    "binaryCompiled": 9,
+    "mounted": 9,
+    "interactivePassed": 7
+  },
+  "coreResults": [
+    {
+      "id": "css_stylesheet_vars_media_computed_style",
+      "area": "P0-002 CSS-in-JS & PingCSS",
+      "expected": "#2563eb|rgb(37, 99, 235)|14px|10px|rgb(15, 23, 42)",
+      "passed": true,
+      "compileAndRunMs": 3926.16,
+      "jsFns": 2,
+      "texts": [
+        "Home",
+        "#2563eb|rgb(37, 99, 235)|14px|10px|rgb(15, 23, 42)"
+      ],
+      "errorCode": null,
+      "errorMsg": null
+    },
+    {
+      "id": "w3c_three_phase_events_capture_bubble_stop_prevent_once",
+      "area": "P0-003 DOM Event Propagation",
+      "expected": "1:outer>2:inner|false|1|KeyboardEvent:Escape:true",
+      "passed": true,
+      "compileAndRunMs": 1997.8,
+      "jsFns": 6,
+      "texts": [
+        "Home",
+        "1:outer>2:inner|false|1|KeyboardEvent:Escape:true"
+      ],
+      "errorCode": null,
+      "errorMsg": null
+    },
+    {
+      "id": "focus_blur_pointer_input_event_ordering",
+      "area": "P0-003 Focus/Pointer/Input Events",
+      "expected": "focus:btn1>focusin:btn1>blur:btn1:btn2>focusout:btn1>focus:btn2|pointer:pen:42|input:insertText:hi",
+      "passed": true,
+      "compileAndRunMs": 1940.31,
+      "jsFns": 9,
+      "texts": [
+        "Home",
+        "focus:btn1>focusin:btn1>blur:btn1:btn2>focusout:btn1>focus:btn2|pointer:pen:42|input:insertText:hi"
+      ],
+      "errorCode": null,
+      "errorMsg": null
+    }
+  ],
+  "uiResults": [
+    {
+      "pkg": "react-hook-form",
+      "version": "7.93.0",
+      "api": "useForm validation, error state, valid submit, nested field, reset",
+      "binaryCompiled": true,
+      "mounted": true,
+      "interactivePassed": true,
+      "limitations": [],
+      "nodeOut": null,
+      "steps": [
+        {
+          "label": "mount",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": 1838.17,
+          "jsFns": 0,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "SubmitForm",
+              "ResetForm",
+              "Status:idle:Err:no"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "valid_type_and_submit",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "ada@ping.dev",
+              "SubmitForm",
+              "ResetForm",
+              "Status:submitted:ada@ping.dev:Err:no"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "reset_after_submit",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "SubmitForm",
+              "ResetForm",
+              "Status:reset:Err:no"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        }
+      ]
+    },
+    {
+      "pkg": "@radix-ui/react-dialog",
+      "version": "1.3.4",
+      "api": "Dialog.Root + Trigger click + Portal + Escape dismiss + outside click",
+      "binaryCompiled": true,
+      "mounted": true,
+      "interactivePassed": true,
+      "limitations": [],
+      "nodeOut": null,
+      "steps": [
+        {
+          "label": "initial_closed",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": 5966.56,
+          "jsFns": 503,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "OpenDlg",
+              "DlgOpen:false"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "trigger_open",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "OpenDlg",
+              "DlgOpen:true",
+              "DialogTitle",
+              "RadixDialogBody",
+              "CloseBtn"
+            ],
+            "portals": 1,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "open_then_escape",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "OpenDlg",
+              "DlgOpen:false"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "open_then_outside_click",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "OpenDlg",
+              "DlgOpen:false"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        }
+      ]
+    },
+    {
+      "pkg": "@radix-ui/react-popover",
+      "version": "1.3.4",
+      "api": "Popover.Root + Trigger click + Anchor + Portal + Escape dismiss",
+      "binaryCompiled": true,
+      "mounted": true,
+      "interactivePassed": true,
+      "limitations": [],
+      "nodeOut": null,
+      "steps": [
+        {
+          "label": "initial_closed",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": 9377.63,
+          "jsFns": 694,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "OpenPop",
+              "PopOpen:false"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "trigger_open",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "OpenPop",
+              "PopOpen:true",
+              "RadixPopBody"
+            ],
+            "portals": 1,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "open_then_escape",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "OpenPop",
+              "PopOpen:false"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        }
+      ]
+    },
+    {
+      "pkg": "@floating-ui/react",
+      "version": "0.27.20",
+      "api": "computePosition + offset + flip + shift + useFloating",
+      "binaryCompiled": true,
+      "mounted": true,
+      "interactivePassed": false,
+      "limitations": [
+        "Async computePosition promise chain / DOM offsetParent geometry incomplete vs browser"
+      ],
+      "nodeOut": "NODE_ERR:file:///Volumes/Development/PingNetive/benchmarks/phase13_6/ui_matrix/node_modules/@floating-ui/utils/dist/floating-ui.utils.dom.mjs:15\n  return (node == null || (_node$ownerDocument = node.ownerDocument) == null ? void 0 : _node$ownerDocument.defaultView) || window;\n                                                                                                                            ^\n\nReferenceError: window is not defined\n    at getWindow (file:///Volumes/Development/PingNetive/benchmarks/phase13_6/ui_matrix/node_modules/@floating-ui/utils/dist/floating-ui.utils.dom.mjs:15:125)\n    at getComputedStyle (file:///Volumes/Development/PingNetive/benchmarks/phase13_6/ui_matrix/node_modules/@floating-ui/utils/dist/floating-ui.utils.dom.mjs:104:10)\n    at Object.isRTL (file:///Volumes/Development/PingNetive/benchmarks/phase13_6/ui_matrix/node_modules/@floating-ui/dom/dist/floating-ui.dom.mjs:496:10)\n    at computePosition (file:///Volumes/Development/PingNetive/benchmarks/phase13_6/ui_matrix/node_modules/@floating-ui/core/dist/floating-ui.core.mjs:139:65)\n    at computePosition (file:///Volumes/Development/PingNetive/benchmarks/phase13_6/ui_matrix/node_modules/@floating-ui/dom/dist/floating-ui.dom.mjs:783:10)\n    at file:///Volumes/Development/PingNetive/benchmarks/phase13_6/ui_matrix/[eval1]:4:19\n    at ModuleJob.run (node:internal/modules/esm/module_job:569:25)\n    at async node:internal/modules/esm/loader:226:26\n    at async ModuleLoader.executeModuleJob (node:internal/modules/esm/loader:223:20)\n    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:105:5)\n\nNode.js v26.13.1",
+      "steps": [
+        {
+          "label": "mount_and_compute",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": 9859.48,
+          "jsFns": 696,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "FloatingHook:object::Calc:pending"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        }
+      ]
+    },
+    {
+      "pkg": "react-select",
+      "version": "5.10.2",
+      "api": "Select render + defaultValue + options menu + controlled state",
+      "binaryCompiled": true,
+      "mounted": true,
+      "interactivePassed": false,
+      "limitations": [
+        "Dropdown portal open / keyboard ArrowDown+Enter option selection relies on browser Select DOM menu elements"
+      ],
+      "nodeOut": null,
+      "steps": [
+        {
+          "label": "mount",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": 13276.01,
+          "jsFns": 966,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "Selected:crm"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "key_interact",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "Selected:crm"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        }
+      ]
+    },
+    {
+      "pkg": "@mui/material",
+      "version": "9.6.0",
+      "api": "ThemeProvider + createTheme + Button + TextField + Tabs + Dialog",
+      "binaryCompiled": true,
+      "mounted": true,
+      "interactivePassed": true,
+      "limitations": [
+        "createTheme nested palette.primary.main deepmerge resolution & full MUI Emotion visual styling pending"
+      ],
+      "nodeOut": null,
+      "steps": [
+        {
+          "label": "mount",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": 28175.03,
+          "jsFns": 1646,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "MuiAction",
+              "MuiCount:0:Theme:"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "click_button",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "MuiAction",
+              "MuiCount:1:Theme:"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        }
+      ]
+    },
+    {
+      "pkg": "@emotion/styled",
+      "version": "11.14.1",
+      "api": "ThemeProvider + styled component CSS-in-JS tag injection",
+      "binaryCompiled": true,
+      "mounted": true,
+      "interactivePassed": true,
+      "limitations": [],
+      "nodeOut": null,
+      "steps": [
+        {
+          "label": "mount",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": 3819.61,
+          "jsFns": 189,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "EmotionCard:ready:string"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        }
+      ]
+    },
+    {
+      "pkg": "framer-motion",
+      "version": "15.0.2",
+      "api": "motion.div initial/animate frame progression",
+      "binaryCompiled": true,
+      "mounted": true,
+      "interactivePassed": true,
+      "limitations": [],
+      "nodeOut": null,
+      "steps": [
+        {
+          "label": "mount",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": 1751.79,
+          "jsFns": 0,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "AnimateNow",
+              "MotionState:false"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "trigger_and_step",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "AnimateNow",
+              "MotionState:true"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        }
+      ]
+    },
+    {
+      "pkg": "@tanstack/react-virtual",
+      "version": "3.14.32",
+      "api": "useVirtualizer + VirtualList scrolling and visible window stability",
+      "binaryCompiled": true,
+      "mounted": true,
+      "interactivePassed": true,
+      "limitations": [],
+      "nodeOut": null,
+      "steps": [
+        {
+          "label": "initial_window",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": 3754.1,
+          "jsFns": 213,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "VirtualHook:function",
+              "VRow-0",
+              "VRow-1",
+              "VRow-2",
+              "VRow-3",
+              "VRow-4",
+              "VRow-5",
+              "VRow-6",
+              "VRow-7",
+              "VRow-8",
+              "VRow-9",
+              "VRow-10",
+              "VRow-11",
+              "VRow-12",
+              "VRow-13",
+              "VRow-14",
+              "VRow-15",
+              "VRow-16",
+              "VRow-17"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        },
+        {
+          "label": "scroll_down",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "VirtualHook:function",
+              "VRow-7",
+              "VRow-8",
+              "VRow-9",
+              "VRow-10",
+              "VRow-11",
+              "VRow-12",
+              "VRow-13",
+              "VRow-14",
+              "VRow-15",
+              "VRow-16",
+              "VRow-17",
+              "VRow-18",
+              "VRow-19",
+              "VRow-20",
+              "VRow-21",
+              "VRow-22",
+              "VRow-23",
+              "VRow-24",
+              "VRow-25",
+              "VRow-26",
+              "VRow-27"
+            ],
+            "portals": 0,
+            "vpW": 1280
+          }
+        }
+      ]
+    }
+  ]
+}

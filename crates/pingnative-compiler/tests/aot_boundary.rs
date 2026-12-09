@@ -610,3 +610,139 @@ pub fn probe_active_closure_count_after_gc() -> usize {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aot_compiled_portal_observer_event_and_animation_stress_reclaims_closures() {
+    let dir = std::env::temp_dir().join(format!(
+        "pingnative_aot_p138_gc_stress_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"aot-p138-gc-stress","private":true}"#,
+    )
+    .unwrap();
+    let entry = dir.join("app/stress.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { useState } from "react";
+function runStressBatch(n) {
+  let active = 0;
+  for (let i = 0; i < n; i++) {
+    const fn = (k) => k + i;
+    active = fn(1);
+    const id = requestAnimationFrame(() => {});
+    cancelAnimationFrame(id);
+  }
+  return active;
+}
+export default function StressApp() {
+  const [open, setOpen] = useState(false);
+  const [ticks, setTicks] = useState(0);
+  const onCycle = () => {
+    setOpen(!open);
+    setTicks(runStressBatch(50));
+  };
+  return (
+    <div className="p-4">
+      <button onClick={onCycle}>CycleBtn</button>
+      <text>Ticks:{ticks}:Open:{String(open)}</text>
+      {open && <Portal kind="dialog" onDismiss={() => setOpen(false)}><text>StressModal</text></Portal>}
+    </div>
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    let ir = compile_tsx_file(&entry).unwrap();
+    let generated_dir = dir.join("generated");
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "Stress".into(),
+            aot_ir: Some(ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &generated_dir,
+        &crates_dir,
+    )
+    .unwrap();
+
+    let mut lib_rs = std::fs::read_to_string(generated_dir.join("src/lib.rs")).unwrap();
+    lib_rs.push_str(
+        r#"
+pub fn probe_stress_gc() -> usize {
+    let _ = route_0::__ping_js_gc_closures();
+    route_0::__ping_js_active_closure_count()
+}
+"#,
+    );
+    std::fs::write(generated_dir.join("src/lib.rs"), lib_rs).unwrap();
+    std::fs::create_dir_all(generated_dir.join("src/bin")).unwrap();
+    let mut toml = std::fs::read_to_string(generated_dir.join("Cargo.toml")).unwrap();
+    toml.push_str("\n[[bin]]\nname = \"stress_probe\"\npath = \"src/bin/stress_probe.rs\"\n");
+    std::fs::write(generated_dir.join("Cargo.toml"), toml).unwrap();
+    std::fs::write(
+        generated_dir.join("src/bin/stress_probe.rs"),
+        r#"fn main() {
+    let mut host = pingnative_runtime::RuntimeHost::new(pingnative_app_aot::PingNativeMobileApp::new());
+    for _ in 0..100 {
+        let _ = host.trigger(pingnative_runtime::EventId(1));
+        let _ = host.step_frame(16.67, 16);
+        let _ = host.tree();
+    }
+    let live_mid = pingnative_app_aot::probe_stress_gc();
+    host.unmount();
+    let live_end = pingnative_app_aot::probe_stress_gc();
+    println!("mid={}|end={}", live_mid, live_end);
+}"#,
+    )
+    .unwrap();
+
+    let build = std::process::Command::new("cargo")
+        .args(["build", "--offline", "--bin", "stress_probe"])
+        .current_dir(&generated_dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "stress_probe build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let exe_name = if cfg!(target_os = "windows") {
+        "stress_probe.exe"
+    } else {
+        "stress_probe"
+    };
+    let out = std::process::Command::new(generated_dir.join("target/debug").join(exe_name))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let parts: Vec<&str> = stdout.split('|').collect();
+    let mid: usize = parts[0].strip_prefix("mid=").unwrap().parse().unwrap();
+    let end: usize = parts[1].strip_prefix("end=").unwrap().parse().unwrap();
+    // 5,000+ closures allocated across 100 portal/frame cycles MUST be reclaimed cleanly:
+    assert!(
+        mid <= 32,
+        "expected <= 32 live closures mid-stress, got {mid}"
+    );
+    assert!(
+        end <= mid,
+        "expected unmount to keep <= mid closures, got {end}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

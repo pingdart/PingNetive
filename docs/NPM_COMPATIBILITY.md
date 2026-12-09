@@ -146,3 +146,23 @@ Verified by compiling standalone Rust binaries (`benchmarks/phase13_7/run_phase1
 | `@floating-ui/react@0.27.20` | **Yes (`true`)** | Binary module & hook availability (`"Floating:function"`). Full DOM floating layout parity remains partial/ongoing. |
 | `react-select@5.10.2` | **Yes (`true`)** | Binary module export (`"Select:object"`). Full complex dropdown/CSS-in-JS DOM layout parity remains partial/ongoing. |
 | `@mui/material@9.6.0` | **Yes (`true`)** | Binary module export (`"MuiBtn:object"`). Full Emotion CSS-in-JS / DOM layout parity remains partial/ongoing. |
+
+---
+
+## Phase 13.8 — Real-World React UI Library Behavioural Parity (`darwin-arm64`)
+
+Phase 13.8 (`benchmarks/phase13_8/run_phase13_8.mjs` -> `benchmarks/phase13_8/phase13_8_results_darwin.json`) verifies unmodified pinned NPM packages on `darwin-arm64` across three independent gates: **compiled (`9/9`)**, **mounted (`9/9`)**, and **interactive (`7/9` passed, `2/9` partial)**:
+
+| Installed NPM Package | Compiled | Mounted | Interactive | Observed Result & Limitations (`darwin-arm64`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `react-hook-form@7.93.0` | **Yes** | **Yes** | **Passed** | Validation, live typing, `handleSubmit`, and `reset()` all pass interactively. |
+| `@radix-ui/react-dialog@1.3.4` | **Yes** | **Yes** | **Passed** | Initial closed state, trigger open (`portals:1`), `Escape` dismiss, outside click dismiss (`click_xy:5x5`), and `CloseBtn` click pass. |
+| `@radix-ui/react-popover@1.3.4` | **Yes** | **Yes** | **Passed** | Initial closed state, trigger open (`RadixPopBody`), and `Escape` dismiss pass cleanly. |
+| `@emotion/styled@11.14.1` | **Yes** | **Yes** | **Passed** | `ThemeProvider` + `styled.div\`...\`` compiles, mounts, and renders natively (`EmotionCard:ready:string`). |
+| `framer-motion@15.0.2` | **Yes** | **Yes** | **Passed** | `motion.div` initial state -> trigger click + `step_frame` transition (`MotionState:false` -> `MotionState:true`) passes cleanly. |
+| `@tanstack/react-virtual@3.14.32` | **Yes** | **Yes** | **Passed** | `useVirtualizer` + 500-row `<VirtualList>` materializes `VRow-0..VRow-17` and shifts to `VRow-7..VRow-27` after `scroll:400`. |
+| `@mui/material@9.6.0` | **Yes** | **Yes** | **Passed** | `ThemeProvider`, `Tabs`, `TextField`, and `Button` compile, mount, and toggle interactively (`MuiCount:0` -> `1`); nested `createTheme` `palette.primary.main` deepmerge & full Emotion CSS-in-JS visual cascade remain partial. |
+| `@floating-ui/react@0.27.20` | **Yes** | **Yes** | **Partial** | `useFloating()` mounts (`FloatingHook:object`); async `computePosition(...).then(...)` / DOM `offsetParent` geometry stays `pending`. |
+| `react-select@5.10.2` | **Yes** | **Yes** | **Partial** | `Select` mounts with controlled `value` (`Selected:crm`); dropdown menu portal & keyboard `ArrowDown`+`Enter` rely on browser Select DOM menu elements. |
+
+> **Platform boundary:** Phase 13.8 runtime results above were executed on `darwin-arm64` only. Windows, Linux (X11/Wayland), Android, and iOS Phase 13.8 behavioural verification remain pending native CI runs.

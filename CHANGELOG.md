@@ -2,6 +2,16 @@
 
 All notable changes to **PingNative** are documented in this file.
 
+## [`0.1.0-alpha.5` — Phase 13.8] — Real-World React UI Behavioural Parity, CSS-in-JS & W3C Event System (`macOS arm64`)
+
+### Repository Stability, CSS-in-JS & W3C Events (`crates/pingnative-css`, `crates/pingnative-runtime`, `crates/pingnative-compiler`, `crates/pingnative-renderer`)
+- **Zero-WebView Core Reconciliation (`eb6d9ba`)**: Preserved embedded WebView experiments on `exp/webview-checkout`, kept external OS browser checkout handoff (`checkout_server.rs`) and `fetch` `Response` parity on `main`, and verified zero `WebKit` / `JavaScriptCore` binary linkage via `otool -L`.
+- **CSS-in-JS & PingCSS Cascade (`crates/pingnative-css/src/stylesheet.rs`, `dom.rs`, `browser.rs`, `parser.rs`)**: Added `CssStyleSheet` (`new CSSStyleSheet()`, `<style>.sheet`, `document.styleSheets`, `document.adoptedStyleSheets`, `insertRule`, `deleteRule`, `replaceSync`), CSS specificity + `!important` cascade, inherited `--var` / `var(--name, fallback)`, `@media` rules, pseudo-states (`:root`, `:hover`, `:focus`, `:focus-within`, `:active`, `:disabled`), transition interpolation & `@keyframes`, and `@emotion/styled` `styled.<tag>\`...\`` component lowering.
+- **W3C 3-Phase Events & Compiler Parity (`dom.rs`, `browser.rs`, `js_aot.rs`, `parser.rs`, `renderer`)**: Added lock-free `Window -> Document -> ... -> target` capture/target/bubble propagation, `stopPropagation()`, `stopImmediatePropagation()`, `preventDefault()`, `composedPath()`, `{ capture, once, passive }`, constructors (`Event`, `CustomEvent`, `KeyboardEvent`, `MouseEvent`, `PointerEvent`, `TouchEvent`, `FocusEvent`, `InputEvent`), shared `__ping_js_call_method` dispatch (`push`/`pop`/`shift`/`unshift`/`reverse` & `Object.assign` writeback, `JSON`, `Promise`), compound `*.Root`/`*.Trigger`/`*.Portal`/`*.Close` lifecycle lowering, and `react-hook-form` `reset()` handler dispatch.
+- **Empirical Verification (`darwin-arm64`, [docs/PHASE_13_8_REPORT.md](docs/PHASE_13_8_REPORT.md))**: `cargo fmt --all -- --check`, strict `clippy` (0 warnings), `cargo test --workspace` (**128 passed, 0 failed, 2 ignored** incl. 2,000-cycle DOM/CSS/event stress and AOT 5,000-closure portal/animation GC stress), **11/11** TS builds, **10/10** TS tests, Next.js **13/13** routes, `pingnative check --app examples/my-app` (`unsupported=0`), and `benchmarks/phase13_8/run_phase13_8.mjs` (**3/3** core parity, **9/9** UI binaries compiled & mounted, **7/9** interactive passed; `@floating-ui/react` and `react-select` partial; Windows/Linux/Android/iOS Phase 13.8 CI runs pending).
+
+---
+
 ## [`0.1.0-alpha.5` — Phase 13.4 Baseline Audit] — 100-Package Unmodified Pilot & 120-Package Report (`macOS arm64`)
 
 ### Baseline Measurement Integrity & Results (`benchmarks/phase13_4/`, `docs/PHASE_13_4_BASELINE_REPORT.md`)

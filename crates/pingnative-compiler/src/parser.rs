@@ -139,6 +139,8 @@ fn compile_tsx_impl(
         js_ns_vars: HashMap::new(),
         icon_import_sources: HashMap::new(),
         rhf_pending_submits: HashMap::new(),
+        compound_open_stack: Vec::new(),
+        styled_components: HashMap::new(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),
@@ -155,6 +157,13 @@ fn compile_tsx_impl(
         }
         e
     })
+}
+
+#[derive(Debug, Clone)]
+struct CompoundOpenCtx {
+    open_expr: ExprIr,
+    open_actions: Vec<HandlerActionIr>,
+    close_actions: Vec<HandlerActionIr>,
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +203,8 @@ struct Parser<'a> {
     js_ns_vars: HashMap<String, BTreeMap<String, JsExportTarget>>,
     icon_import_sources: HashMap<String, String>,
     rhf_pending_submits: HashMap<u32, Vec<HandlerActionIr>>,
+    compound_open_stack: Vec<CompoundOpenCtx>,
+    styled_components: HashMap<String, (String, String)>,
     active_form_submit: Option<u32>,
     event_param: Option<String>,
     states: Vec<StateHookIr>,
@@ -305,10 +316,7 @@ impl<'a> Parser<'a> {
                 self.parse_and_register_import()?;
                 continue;
             }
-            if self.eat_ident("type")
-                || self.eat_ident("interface")
-                || self.eat_ident("declare")
-            {
+            if self.eat_ident("type") || self.eat_ident("interface") || self.eat_ident("declare") {
                 self.skip_statement();
                 continue;
             }
@@ -397,10 +405,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 continue;
             }
-            if self.eat_ident("type")
-                || self.eat_ident("interface")
-                || self.eat_ident("declare")
-            {
+            if self.eat_ident("type") || self.eat_ident("interface") || self.eat_ident("declare") {
                 self.skip_statement();
                 continue;
             }
@@ -968,6 +973,8 @@ impl<'a> Parser<'a> {
             js_ns_vars: self.js_ns_vars.clone(),
             icon_import_sources: self.icon_import_sources.clone(),
             rhf_pending_submits: self.rhf_pending_submits.clone(),
+            compound_open_stack: self.compound_open_stack.clone(),
+            styled_components: self.styled_components.clone(),
             active_form_submit: self.active_form_submit,
             event_param: self.event_param.clone(),
             states: self.states.clone(),
@@ -1204,6 +1211,8 @@ impl<'a> Parser<'a> {
             js_ns_vars: self.js_ns_vars.clone(),
             icon_import_sources: self.icon_import_sources.clone(),
             rhf_pending_submits: self.rhf_pending_submits.clone(),
+            compound_open_stack: self.compound_open_stack.clone(),
+            styled_components: self.styled_components.clone(),
             active_form_submit: self.active_form_submit,
             event_param: None,
             states: std::mem::take(&mut self.states),
@@ -1302,10 +1311,18 @@ impl<'a> Parser<'a> {
             if self.npm_ctx.react_icon_vars.contains(&raw_tag) {
                 return self.parse_react_icon_jsx(&raw_tag);
             }
+            if let Some((tag_name, base_cls)) = self.styled_components.get(&raw_tag).cloned() {
+                return self.parse_styled_component_jsx(&raw_tag, &tag_name, &base_cls);
+            }
             if let Some(comp) = self.imported_components.get(&raw_tag).cloned() {
                 return self.expand_imported_component(comp, &raw_tag);
             }
             let is_external_react = (raw_tag == "Portal" || raw_tag.ends_with(".Portal"))
+                || raw_tag.ends_with(".Root")
+                || raw_tag.ends_with(".Trigger")
+                || raw_tag.ends_with(".Close")
+                || raw_tag.ends_with(".Content")
+                || raw_tag.ends_with(".Overlay")
                 || (raw_tag
                     .chars()
                     .next()
@@ -3478,7 +3495,107 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn try_parse_styled_component_decl(&mut self) -> bool {
+        let saved = self.pos;
+        let Ok(var_name) = self.expect_ident() else {
+            self.pos = saved;
+            return false;
+        };
+        if self.peek().kind != TokenKind::Equal {
+            self.pos = saved;
+            return false;
+        }
+        self.bump(); // =
+        let TokenKind::Ident(_styled_ident) = self.peek().kind.clone() else {
+            self.pos = saved;
+            return false;
+        };
+        if !(self.js_fn_vars.contains_key(&_styled_ident)
+            || self.js_ns_vars.contains_key(&_styled_ident)
+            || _styled_ident == "styled")
+        {
+            self.pos = saved;
+            return false;
+        }
+        self.bump(); // styled
+        let html_tag = if self.peek().kind == TokenKind::Dot {
+            self.bump();
+            match self.expect_ident() {
+                Ok(t) => t,
+                Err(_) => {
+                    self.pos = saved;
+                    return false;
+                }
+            }
+        } else if self.peek().kind == TokenKind::LParen {
+            self.bump();
+            let t = if let TokenKind::StringLit(s) = self.peek().kind.clone() {
+                self.bump();
+                s
+            } else {
+                "div".into()
+            };
+            let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            t
+        } else {
+            self.pos = saved;
+            return false;
+        };
+        let css_raw = if let TokenKind::StringLit(raw) = self.peek().kind.clone() {
+            self.bump();
+            raw
+        } else if self.peek().kind == TokenKind::Symbol('`') {
+            let bt_start = self.bump().end;
+            let mut bt_end = bt_start;
+            while self.peek().kind != TokenKind::Eof {
+                let tok = self.bump();
+                if tok.kind == TokenKind::Symbol('`') {
+                    bt_end = tok.start;
+                    break;
+                }
+            }
+            self.src.get(bt_start..bt_end).unwrap_or("").to_string()
+        } else {
+            self.pos = saved;
+            return false;
+        };
+        if self.peek().kind == TokenKind::Semicolon {
+            self.bump();
+        }
+        let mut cls_parts = Vec::new();
+        for decl in pingnative_css::parse_declarations(&css_raw) {
+            let v = decl.value.trim();
+            match decl.property.as_str() {
+                "padding" => cls_parts.push(format!("p-[{v}]")),
+                "padding-top" => cls_parts.push(format!("pt-[{v}]")),
+                "padding-right" => cls_parts.push(format!("pr-[{v}]")),
+                "padding-bottom" => cls_parts.push(format!("pb-[{v}]")),
+                "padding-left" => cls_parts.push(format!("pl-[{v}]")),
+                "margin" => cls_parts.push(format!("m-[{v}]")),
+                "border-radius" => cls_parts.push(format!("rounded-[{v}]")),
+                "color" => cls_parts.push(format!("text-[{v}]")),
+                "background-color" | "background" => cls_parts.push(format!("bg-[{v}]")),
+                "width" => cls_parts.push(format!("w-[{v}]")),
+                "height" => cls_parts.push(format!("h-[{v}]")),
+                "font-size" => cls_parts.push(format!("text-[{v}]")),
+                "display" if v == "flex" => cls_parts.push("flex".into()),
+                "display" if v == "none" => cls_parts.push("hidden".into()),
+                "gap" => cls_parts.push(format!("gap-[{v}]")),
+                _ => {}
+            }
+        }
+        let cls = cls_parts.join(" ");
+        self.styled_components
+            .insert(var_name.clone(), (html_tag, cls));
+        self.js_const_vars
+            .insert(var_name, StateValue::Text("__pn_styled_component__".into()));
+        true
+    }
+
     fn try_parse_local_const_expr(&mut self) -> Result<(), CompileError> {
+        if self.try_parse_styled_component_decl() {
+            return Ok(());
+        }
         let saved = self.pos;
         if let TokenKind::Ident(var_name) = self.peek().kind.clone() {
             self.bump();
@@ -3642,6 +3759,7 @@ impl<'a> Parser<'a> {
                                 "register" => form_def.register_var = Some(alias.clone()),
                                 "handleSubmit" => form_def.handle_submit_var = Some(alias.clone()),
                                 "watch" => form_def.watch_var = Some(alias.clone()),
+                                "reset" => form_def.reset_var = Some(alias.clone()),
                                 "formState.errors" | "errors" => {
                                     form_def.errors_var = Some(alias.clone());
                                 }
@@ -4352,6 +4470,36 @@ impl<'a> Parser<'a> {
                     actions.extend(bound_actions);
                     continue;
                 }
+                if let Some(form_idx) = self
+                    .npm_ctx
+                    .rhf_forms
+                    .iter()
+                    .position(|f| f.reset_var.as_deref() == Some(callee.as_str()))
+                {
+                    self.bump(); // reset
+                    if self.peek().kind == TokenKind::LParen {
+                        self.bump();
+                        let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                    }
+                    if self.peek().kind == TokenKind::Semicolon {
+                        self.bump();
+                    }
+                    let form = self.npm_ctx.rhf_forms[form_idx].clone();
+                    for (field, &vslot) in &form.field_slots {
+                        let def_val = form.default_values.get(field).cloned().unwrap_or_default();
+                        actions.push(HandlerActionIr::SetState {
+                            slot: vslot,
+                            value: ExprIr::Literal(StateValue::Text(def_val)),
+                        });
+                    }
+                    for &eslot in form.error_slots.values() {
+                        actions.push(HandlerActionIr::SetState {
+                            slot: eslot,
+                            value: ExprIr::Literal(StateValue::Text(String::new())),
+                        });
+                    }
+                    continue;
+                }
                 if let Some(slot) = self
                     .states
                     .iter()
@@ -4409,7 +4557,8 @@ impl<'a> Parser<'a> {
                                 self.bump();
                                 if let Ok((cb_ev, param_slot)) = self.parse_inline_event_callback()
                                 {
-                                    let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                                    let _ =
+                                        self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
                                     if self.peek().kind == TokenKind::Semicolon {
                                         self.bump();
                                     }
@@ -4513,9 +4662,10 @@ impl<'a> Parser<'a> {
     fn expr_reads_slot(expr: &ExprIr, slot: usize) -> bool {
         match expr {
             ExprIr::StateRef(s) => *s == slot,
-            ExprIr::UnaryNot(e) | ExprIr::InstanceofError(e) | ExprIr::JsonParse(e) | ExprIr::JsonStringify(e) => {
-                Self::expr_reads_slot(e, slot)
-            }
+            ExprIr::UnaryNot(e)
+            | ExprIr::InstanceofError(e)
+            | ExprIr::JsonParse(e)
+            | ExprIr::JsonStringify(e) => Self::expr_reads_slot(e, slot),
             ExprIr::Binary { left, right, .. } => {
                 Self::expr_reads_slot(left, slot) || Self::expr_reads_slot(right, slot)
             }
@@ -4533,7 +4683,9 @@ impl<'a> Parser<'a> {
                 Self::expr_reads_slot(target, slot)
                     || args.iter().any(|a| Self::expr_reads_slot(a, slot))
             }
-            ExprIr::JsModuleCall { args, .. } => args.iter().any(|a| Self::expr_reads_slot(a, slot)),
+            ExprIr::JsModuleCall { args, .. } => {
+                args.iter().any(|a| Self::expr_reads_slot(a, slot))
+            }
             ExprIr::Template(segs) => segs.iter().any(|s| match s {
                 TextSegmentIr::Expr(e) => Self::expr_reads_slot(e, slot),
                 _ => false,
@@ -4763,9 +4915,7 @@ impl<'a> Parser<'a> {
         let mut prev_binding = None;
         if let Some(ref p) = param_name {
             let slot = self.alloc_hidden_slot(p);
-            prev_binding = self
-                .derived_exprs
-                .insert(p.clone(), ExprIr::StateRef(slot));
+            prev_binding = self.derived_exprs.insert(p.clone(), ExprIr::StateRef(slot));
             param_slot = Some(slot);
         }
 
@@ -6257,11 +6407,7 @@ impl<'a> Parser<'a> {
                         while flags_end < bytes.len() && bytes[flags_end].is_ascii_alphabetic() {
                             flags_end += 1;
                         }
-                        let flags = self
-                            .src
-                            .get(idx + 1..flags_end)
-                            .unwrap_or("")
-                            .to_string();
+                        let flags = self.src.get(idx + 1..flags_end).unwrap_or("").to_string();
                         while self.peek().kind != TokenKind::Eof && self.peek().start < flags_end {
                             self.bump();
                         }
@@ -8100,6 +8246,10 @@ impl<'a> Parser<'a> {
         let mut fallback_text: Option<String> = None;
         let mut portal_on_dismiss: Option<u32> = None;
         let mut prop_entries: Vec<ObjectEntryIr> = Vec::new();
+        let mut root_open_expr: Option<ExprIr> = None;
+        let mut root_default_open: Option<bool> = None;
+        let mut root_setter_slot: Option<usize> = None;
+        let mut root_extra_close_actions: Vec<HandlerActionIr> = Vec::new();
         while self.peek().kind != TokenKind::RAngle
             && !(self.peek().kind == TokenKind::Slash && self.peek_n(1).kind == TokenKind::RAngle)
         {
@@ -8137,6 +8287,33 @@ impl<'a> Parser<'a> {
                         }
                         self.pos = save_attr;
                     }
+                    if raw_tag.ends_with(".Root") && (attr == "onOpenChange" || attr == "onClose") {
+                        if let TokenKind::Ident(setter) = self.peek().kind.clone() {
+                            if self.peek_n(1).kind == TokenKind::RBrace {
+                                if let Some(slot) = self
+                                    .states
+                                    .iter()
+                                    .find(|s| s.setter_name == setter)
+                                    .map(|s| s.slot)
+                                {
+                                    self.bump();
+                                    root_setter_slot = Some(slot);
+                                    let _ =
+                                        self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                                    continue;
+                                }
+                            }
+                        }
+                        self.pos = save_attr;
+                        if let Ok(ev_id) = self.parse_event_handler_attr() {
+                            if let Some(ev) = self.events.iter().find(|e| e.id == ev_id) {
+                                root_extra_close_actions = ev.actions.clone();
+                            }
+                            let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                            continue;
+                        }
+                        self.pos = save_attr;
+                    }
                     if (attr == "render" || attr == "fallback") && self.looks_like_paren_arrow() {
                         self.bump(); // (
                         let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
@@ -8162,6 +8339,13 @@ impl<'a> Parser<'a> {
                     }
                     self.pos = save_attr;
                     if let Ok(e) = self.parse_expr() {
+                        if raw_tag.ends_with(".Root") && attr == "open" {
+                            root_open_expr = Some(e.clone());
+                        } else if raw_tag.ends_with(".Root") && attr == "defaultOpen" {
+                            if let ExprIr::Literal(StateValue::Bool(b)) = e {
+                                root_default_open = Some(b);
+                            }
+                        }
                         prop_entries.push(ObjectEntryIr::Prop(attr, e));
                     }
                     let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
@@ -8169,10 +8353,272 @@ impl<'a> Parser<'a> {
                     self.bump();
                 }
             } else {
+                if raw_tag.ends_with(".Root") && attr == "defaultOpen" {
+                    root_default_open = Some(true);
+                }
                 prop_entries.push(ObjectEntryIr::Prop(
                     attr,
                     ExprIr::Literal(StateValue::Bool(true)),
                 ));
+            }
+        }
+        let pushed_ctx = if raw_tag.ends_with(".Root") {
+            let (open_expr, open_actions, close_actions) = if let Some(oe) = root_open_expr {
+                let (oa, ca) = if let Some(slot) = root_setter_slot {
+                    (
+                        vec![HandlerActionIr::SetState {
+                            slot,
+                            value: ExprIr::Literal(StateValue::Bool(true)),
+                        }],
+                        vec![HandlerActionIr::SetState {
+                            slot,
+                            value: ExprIr::Literal(StateValue::Bool(false)),
+                        }],
+                    )
+                } else {
+                    (Vec::new(), root_extra_close_actions)
+                };
+                (oe, oa, ca)
+            } else {
+                let init_b = root_default_open.unwrap_or(false);
+                let slot = self.alloc_hidden_slot("compound_open");
+                if let Some(st) = self.states.get_mut(slot) {
+                    st.initial = StateValue::Bool(init_b);
+                }
+                (
+                    ExprIr::StateRef(slot),
+                    vec![HandlerActionIr::SetState {
+                        slot,
+                        value: ExprIr::Literal(StateValue::Bool(true)),
+                    }],
+                    vec![HandlerActionIr::SetState {
+                        slot,
+                        value: ExprIr::Literal(StateValue::Bool(false)),
+                    }],
+                )
+            };
+            self.compound_open_stack.push(CompoundOpenCtx {
+                open_expr,
+                open_actions,
+                close_actions,
+            });
+            true
+        } else {
+            false
+        };
+        let self_closing = if self.peek().kind == TokenKind::Slash {
+            self.bump();
+            self.expect_kind(&TokenKind::RAngle)?;
+            true
+        } else {
+            self.expect_kind(&TokenKind::RAngle)?;
+            false
+        };
+        let mut children = Vec::new();
+        let mut direct_text = String::new();
+        if !self_closing {
+            while !(self.peek().kind == TokenKind::LAngle
+                && self.peek_n(1).kind == TokenKind::Slash)
+                && self.peek().kind != TokenKind::Eof
+            {
+                if self.peek().kind == TokenKind::LAngle {
+                    children.push(self.parse_jsx_element()?);
+                } else if self.peek().kind == TokenKind::LBrace {
+                    self.bump();
+                    let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                } else {
+                    let t = self.bump();
+                    if let TokenKind::Ident(s) | TokenKind::StringLit(s) = t.kind {
+                        if !direct_text.is_empty() {
+                            direct_text.push(' ');
+                        }
+                        direct_text.push_str(&s);
+                    }
+                }
+            }
+            if self.peek().kind == TokenKind::LAngle && self.peek_n(1).kind == TokenKind::Slash {
+                self.bump();
+                self.bump();
+                while self.peek().kind != TokenKind::RAngle && self.peek().kind != TokenKind::Eof {
+                    self.bump();
+                }
+                if self.peek().kind == TokenKind::RAngle {
+                    self.bump();
+                }
+            }
+        }
+        if pushed_ctx {
+            self.compound_open_stack.pop();
+        }
+        let active_ctx = self.compound_open_stack.last().cloned();
+        let mut text_segments = Vec::new();
+        if let Some(rnode) = render_jsx {
+            children.push(rnode);
+        } else if children.is_empty() {
+            if let Some(&fid) = self.js_fn_vars.get(raw_tag) {
+                let call_expr = ExprIr::JsModuleCall {
+                    fn_id: fid,
+                    args: vec![ExprIr::ObjectLit(prop_entries.clone())],
+                };
+                if let Some(fb) = fallback_text {
+                    text_segments.push(TextSegmentIr::Expr(ExprIr::Nullish {
+                        left: Box::new(call_expr),
+                        right: Box::new(ExprIr::Literal(StateValue::Text(fb))),
+                    }));
+                } else {
+                    text_segments.push(TextSegmentIr::Expr(call_expr));
+                }
+            } else if let Some(fb) = fallback_text {
+                text_segments.push(TextSegmentIr::Literal(fb));
+            } else if !direct_text.is_empty() {
+                text_segments.push(TextSegmentIr::Literal(direct_text));
+            }
+        }
+        let is_trigger = raw_tag.ends_with(".Trigger");
+        let is_close = raw_tag.ends_with(".Close");
+        let mut on_click_ev = None;
+        let mut node_tag_override = None;
+        if let Some(ref ctx) = active_ctx {
+            if is_trigger && !ctx.open_actions.is_empty() {
+                let ev_id = self.push_synthetic_event(ctx.open_actions.clone());
+                if let Some(btn) = children
+                    .iter_mut()
+                    .find(|c| (c.tag == "button" || c.tag == "a") && c.on_click.is_none())
+                {
+                    btn.on_click = Some(ev_id);
+                } else {
+                    node_tag_override = Some("button".to_string());
+                    on_click_ev = Some(ev_id);
+                }
+            } else if is_close && !ctx.close_actions.is_empty() {
+                let ev_id = self.push_synthetic_event(ctx.close_actions.clone());
+                if let Some(btn) = children
+                    .iter_mut()
+                    .find(|c| (c.tag == "button" || c.tag == "a") && c.on_click.is_none())
+                {
+                    btn.on_click = Some(ev_id);
+                } else {
+                    node_tag_override = Some("button".to_string());
+                    on_click_ev = Some(ev_id);
+                }
+            }
+        }
+        let is_portal = raw_tag == "Portal" || raw_tag.ends_with(".Portal");
+        let portal_dom_id = prop_entries.iter().find_map(|e| match e {
+            ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Text(v))) if k == "id" => {
+                Some(v.clone())
+            }
+            _ => None,
+        });
+        let portal_kind = prop_entries
+            .iter()
+            .find_map(|e| match e {
+                ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Text(v))) if k == "kind" => {
+                    Some(v.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "portal".into());
+        let portal_trap_focus = !prop_entries.iter().any(|e| {
+            matches!(
+                e,
+                ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Bool(false)))
+                    if k == "trapFocus"
+            )
+        });
+        let mut condition = None;
+        if is_portal {
+            if let Some(ref ctx) = active_ctx {
+                condition = Some(ctx.open_expr.clone());
+                if portal_on_dismiss.is_none() && !ctx.close_actions.is_empty() {
+                    portal_on_dismiss = Some(self.push_synthetic_event(ctx.close_actions.clone()));
+                }
+            }
+        }
+        let portal_meta = if is_portal {
+            Some(crate::ir::PortalMetaIr {
+                kind: portal_kind,
+                layer: 50,
+                trap_focus: portal_trap_focus,
+                close_on_escape: true,
+                close_on_outside_click: true,
+                on_dismiss: portal_on_dismiss,
+            })
+        } else {
+            None
+        };
+        let node_id = self.next_node_id;
+        self.next_node_id += 1;
+        Ok(JsxNodeIr {
+            id: node_id,
+            dom_id: portal_dom_id,
+            key_expr: None,
+            tag: if let Some(t) = node_tag_override {
+                t
+            } else if is_portal {
+                "portal".into()
+            } else {
+                "__fragment__".into()
+            },
+            class_name: if is_portal {
+                "fixed inset-0 z-50".into()
+            } else {
+                String::new()
+            },
+            class_segments: Vec::new(),
+            on_click: on_click_ev,
+            input_slot: None,
+            on_change: None,
+            on_submit: None,
+            is_password: false,
+            placeholder: None,
+            navigate_to: None,
+            navigate_href: Vec::new(),
+            image_src: Vec::new(),
+            svg_markup: None,
+            condition,
+            repeat: None,
+            system_bar: None,
+            portal: portal_meta,
+            virtual_list: None,
+            text_segments,
+            children,
+        })
+    }
+
+    fn parse_styled_component_jsx(
+        &mut self,
+        raw_tag: &str,
+        html_tag: &str,
+        base_class: &str,
+    ) -> Result<JsxNodeIr, CompileError> {
+        let mut class_name = base_class.to_string();
+        let mut dom_id = None;
+        while self.peek().kind != TokenKind::RAngle
+            && !(self.peek().kind == TokenKind::Slash && self.peek_n(1).kind == TokenKind::RAngle)
+        {
+            if self.peek().kind == TokenKind::Eof {
+                return Err(self.err(format!("Unexpected EOF inside <{raw_tag}> JSX tag")));
+            }
+            let attr = self.parse_jsx_attr_name()?;
+            if self.peek().kind == TokenKind::Equal {
+                self.bump();
+                if let TokenKind::StringLit(s) = self.peek().kind.clone() {
+                    self.bump();
+                    if attr == "className" {
+                        if !class_name.is_empty() {
+                            class_name.push(' ');
+                        }
+                        class_name.push_str(&s);
+                    } else if attr == "id" {
+                        dom_id = Some(s);
+                    }
+                } else if self.peek().kind == TokenKind::LBrace {
+                    self.bump();
+                    let _ = self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                } else {
+                    self.bump();
+                }
             }
         }
         let self_closing = if self.peek().kind == TokenKind::Slash {
@@ -8209,78 +8655,14 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let mut text_segments = Vec::new();
-        if let Some(rnode) = render_jsx {
-            children.push(rnode);
-        } else if children.is_empty() {
-            if let Some(&fid) = self.js_fn_vars.get(raw_tag) {
-                let call_expr = ExprIr::JsModuleCall {
-                    fn_id: fid,
-                    args: vec![ExprIr::ObjectLit(prop_entries.clone())],
-                };
-                if let Some(fb) = fallback_text {
-                    text_segments.push(TextSegmentIr::Expr(ExprIr::Nullish {
-                        left: Box::new(call_expr),
-                        right: Box::new(ExprIr::Literal(StateValue::Text(fb))),
-                    }));
-                } else {
-                    text_segments.push(TextSegmentIr::Expr(call_expr));
-                }
-            } else if let Some(fb) = fallback_text {
-                text_segments.push(TextSegmentIr::Literal(fb));
-            }
-        }
-        let is_portal = raw_tag == "Portal" || raw_tag.ends_with(".Portal");
-        let portal_dom_id = prop_entries.iter().find_map(|e| match e {
-            ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Text(v))) if k == "id" => {
-                Some(v.clone())
-            }
-            _ => None,
-        });
-        let portal_kind = prop_entries
-            .iter()
-            .find_map(|e| match e {
-                ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Text(v))) if k == "kind" => {
-                    Some(v.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| "portal".into());
-        let portal_trap_focus = !prop_entries.iter().any(|e| {
-            matches!(
-                e,
-                ObjectEntryIr::Prop(k, ExprIr::Literal(StateValue::Bool(false)))
-                    if k == "trapFocus"
-            )
-        });
-        let portal_meta = if is_portal {
-            Some(crate::ir::PortalMetaIr {
-                kind: portal_kind,
-                layer: 50,
-                trap_focus: portal_trap_focus,
-                close_on_escape: true,
-                close_on_outside_click: true,
-                on_dismiss: portal_on_dismiss,
-            })
-        } else {
-            None
-        };
         let node_id = self.next_node_id;
         self.next_node_id += 1;
         Ok(JsxNodeIr {
             id: node_id,
-            dom_id: portal_dom_id,
+            dom_id,
             key_expr: None,
-            tag: if is_portal {
-                "portal".into()
-            } else {
-                "__fragment__".into()
-            },
-            class_name: if is_portal {
-                "fixed inset-0 z-50".into()
-            } else {
-                String::new()
-            },
+            tag: html_tag.to_string(),
+            class_name,
             class_segments: Vec::new(),
             on_click: None,
             input_slot: None,
@@ -8295,9 +8677,9 @@ impl<'a> Parser<'a> {
             condition: None,
             repeat: None,
             system_bar: None,
-            portal: portal_meta,
+            portal: None,
             virtual_list: None,
-            text_segments,
+            text_segments: Vec::new(),
             children,
         })
     }
@@ -8717,6 +9099,8 @@ fn extract_module_exports(src: &str, tokens: &[Token], out: &mut LoadedImports) 
         js_ns_vars: HashMap::new(),
         icon_import_sources: HashMap::new(),
         rhf_pending_submits: HashMap::new(),
+        compound_open_stack: Vec::new(),
+        styled_components: HashMap::new(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),
@@ -8881,6 +9265,8 @@ fn parse_loaded_hook(
         js_ns_vars: HashMap::new(),
         icon_import_sources: HashMap::new(),
         rhf_pending_submits: HashMap::new(),
+        compound_open_stack: Vec::new(),
+        styled_components: HashMap::new(),
         active_form_submit: None,
         event_param: None,
         states: Vec::new(),

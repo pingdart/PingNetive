@@ -55,6 +55,9 @@ fn main() {
         .iter()
         .find_map(|a| a.strip_prefix("--actions="))
         .unwrap_or("");
+    let actions_batch = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--actions-batch="));
 
     let t0 = Instant::now();
     let ir = match compile_tsx_file_for_target(&page_path, target_os_from_host()) {
@@ -156,6 +159,19 @@ fn collect_texts(node: &pingnative_runtime::RenderNode, out: &mut Vec<String>) {
     }
 }
 
+fn collect_layout_texts(node: &LayoutNode, out: &mut Vec<String>) {
+    if !node.style.display_none {
+        if let Some(t) = &node.text {
+            if !t.is_empty() {
+                out.push(t.clone());
+            }
+        }
+        for ch in &node.children {
+            collect_layout_texts(ch, out);
+        }
+    }
+}
+
 fn count_portals(node: &pingnative_runtime::RenderNode) -> usize {
     usize::from(node.portal.is_some())
         + node.children.iter().map(count_portals).sum::<usize>()
@@ -205,6 +221,24 @@ fn main() {
             }
         } else if act == "escape" {
             let _ = engine.key_down("Escape");
+        } else if let Some(key_name) = act.strip_prefix("key:") {
+            let _ = engine.key_down(key_name);
+        } else if let Some(coords) = act.strip_prefix("pointer_move:") {
+            let sep = if coords.contains('x') { 'x' } else { ':' };
+            let parts: Vec<&str> = coords.split(sep).collect();
+            if parts.len() == 2 {
+                if let (Ok(x), Ok(y)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
+                    let _ = engine.pointer_move(x, y);
+                }
+            }
+        } else if let Some(coords) = act.strip_prefix("click_xy:") {
+            let sep = if coords.contains('x') { 'x' } else { ':' };
+            let parts: Vec<&str> = coords.split(sep).collect();
+            if parts.len() == 2 {
+                if let (Ok(x), Ok(y)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
+                    let _ = engine.touch_down(x, y);
+                }
+            }
         } else if let Some(label) = act.strip_prefix("click:") {
             if let Some(layout) = engine.layout().cloned() {
                 if let Some((x, y)) = find_click_center(&layout, label) {
@@ -215,7 +249,11 @@ fn main() {
     }
     engine.relayout();
     let mut texts = Vec::new();
-    collect_texts(engine.host.tree(), &mut texts);
+    if let Some(layout) = engine.layout() {
+        collect_layout_texts(layout, &mut texts);
+    } else {
+        collect_texts(engine.host.tree(), &mut texts);
+    }
     let portals = count_portals(engine.host.tree());
     let a11y = ErasedEngine::accessibility_json(&engine);
     let (vp_w, vp_h, dom_nodes, mo_count) = {
@@ -283,6 +321,40 @@ fn main() {
         "diff_probe"
     };
     let bin_path = shared_target.join("debug").join(exe_name);
+    if let Some(batch_raw) = actions_batch {
+        let mut batch_probes = Vec::new();
+        for scenario in batch_raw.split(";;") {
+            match Command::new(&bin_path).arg(scenario).output() {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    batch_probes.push(format!("{{\"ok\":true,\"probe\":{stdout}}}"));
+                }
+                Ok(out) => {
+                    batch_probes.push(format!(
+                        "{{\"ok\":false,\"errorCode\":\"EXIT_{}\",\"stderr\":{}}}",
+                        out.status.code().unwrap_or(-1),
+                        json_esc(&String::from_utf8_lossy(&out.stderr))
+                    ));
+                }
+                Err(e) => {
+                    batch_probes.push(format!(
+                        "{{\"ok\":false,\"errorCode\":\"SPAWN_ERR\",\"stderr\":{}}}",
+                        json_esc(&e.to_string())
+                    ));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&work_dir);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "{{\"ok\":true,\"binaryExecuted\":true,\"evaluatorExcluded\":true,\"compileAndRunMs\":{:.2},\"jsFns\":{},\"probes\":[{}]}}",
+            ms,
+            js_fns,
+            batch_probes.join(",")
+        );
+        return;
+    }
+
     let run = Command::new(&bin_path).arg(actions_arg).output();
     let _ = fs::remove_dir_all(&work_dir);
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
