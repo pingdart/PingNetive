@@ -1909,7 +1909,7 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
         ExprIr::RandomUuid => "StateValue::Text(pingnative_runtime::web_apis::random_uuid_v4())".into(),
         ExprIr::EventValue => "state.event_value()".into(),
         ExprIr::UnaryTypeof(inner) => format!(
-            "{{ let __tv = {}; match &__tv {{ StateValue::Text(t) if t.starts_with(\"__ping_fn__:\") || t.starts_with(\"__pn_builtin:\") => StateValue::Text(\"function\".into()), _ => StateValue::Text(pingnative_runtime::web_apis::js_typeof(&__tv).into()) }} }}",
+            "{{ let __tv = {}; match &__tv {{ StateValue::Text(t) if t.starts_with(\"__ping_fn__:\") || t.starts_with(\"__pn_fn:\") || t.starts_with(\"__pn_builtin:\") || t.starts_with(\"__pn_ev__:\") || t.starts_with(\"__pn_react_set:\") => StateValue::Text(\"function\".into()), StateValue::Object(m) if m.contains_key(\"__pn_callable\") => StateValue::Text(\"function\".into()), _ => StateValue::Text(pingnative_runtime::web_apis::js_typeof(&__tv).into()) }} }}",
             emit_expr_value(inner, ir)
         ),
         ExprIr::JsBuiltinCall { name, args } => {

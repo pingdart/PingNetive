@@ -1384,7 +1384,12 @@ impl<A: NativeApp> RuntimeHost<A> {
                 .state
                 .browser
                 .lock()
-                .map(|mut b| (b.take_pending_dom_events(), b.take_pending_dom_event_payloads()))
+                .map(|mut b| {
+                    (
+                        b.take_pending_dom_events(),
+                        b.take_pending_dom_event_payloads(),
+                    )
+                })
                 .unwrap_or_default();
             let mut pending = self.state.drain_deferred_events();
             pending.extend(dom_evs.into_iter().map(EventId));
@@ -1617,7 +1622,10 @@ pub fn render_node_from_vnode(val: &StateValue, next_id: &mut u32) -> Option<Ren
         }
     }
     if !node.vnode_listeners.is_empty() && std::env::var("PN_TRACE_VNODE").is_ok() {
-        eprintln!("[PN_TRACE_VN_NODE] id={id} tag={tag} did={did:?} listeners={:?}", node.vnode_listeners);
+        eprintln!(
+            "[PN_TRACE_VN_NODE] id={id} tag={tag} did={did:?} listeners={:?}",
+            node.vnode_listeners
+        );
     }
     if did.is_empty() && (!node.vnode_listeners.is_empty() || tag == "input") {
         did = format!("__pn_vn_{id}");

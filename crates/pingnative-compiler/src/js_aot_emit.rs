@@ -1,6 +1,6 @@
 fn emit_rust_single_fn(func: &JsFuncIr) -> String {
     let mut s = format!(
-        "#[allow(unused_variables, unused_mut, unused_assignments, unreachable_code)]\nfn __ping_js_fn_env_{}(__parent: Option<std::sync::Arc<std::sync::Mutex<__PingJsEnv>>>, __this: StateValue, args: &[StateValue]) -> (StateValue, StateValue) {{\n    let mut __init_vars: std::collections::BTreeMap<String, StateValue> = std::collections::BTreeMap::new();\n    __init_vars.insert(\"arguments\".to_string(), StateValue::Array(args.to_vec()));\n",
+        "#[allow(unused_variables, unused_mut, unused_assignments, unreachable_code)]\nfn __ping_js_fn_env_{}(__parent: Option<std::sync::Arc<std::sync::Mutex<__PingJsEnv>>>, __this: StateValue, args: &[StateValue]) -> (StateValue, StateValue) {{\n    let Some(_call_depth_guard) = __PingCallDepthGuard::enter() else {{ return (StateValue::Null, __this); }};\n    let mut __init_vars: std::collections::BTreeMap<String, StateValue> = std::collections::BTreeMap::new();\n    __init_vars.insert(\"arguments\".to_string(), StateValue::Array(args.to_vec()));\n",
         func.id
     );
     for (k, v) in &func.captures {
@@ -549,7 +549,7 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             }
         }
         JsExpr::UnaryTypeof(inner) => format!(
-            "{{ let __tv = {}; match &__tv {{ StateValue::Text(t) if t.starts_with({FN_TAG_PREFIX:?}) || t.starts_with(\"__pn_builtin:\") => StateValue::Text(\"function\".into()), _ => StateValue::Text(pingnative_runtime::web_apis::js_typeof(&__tv).into()) }} }}",
+            "{{ let __tv = {}; match &__tv {{ StateValue::Text(t) if t.starts_with({FN_TAG_PREFIX:?}) || t.starts_with(\"__pn_fn:\") || t.starts_with(\"__pn_builtin:\") || t.starts_with(\"__pn_ev__:\") || t.starts_with(\"__pn_react_set:\") => StateValue::Text(\"function\".into()), StateValue::Object(m) if m.contains_key(\"__pn_callable\") => StateValue::Text(\"function\".into()), _ => StateValue::Text(pingnative_runtime::web_apis::js_typeof(&__tv).into()) }} }}",
             emit_js_expr_rust(inner)
         ),
         JsExpr::UnaryAwait(inner) => format!(
@@ -798,6 +798,18 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             } else if class_name == "Uint8Array" {
                 let n = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Int(0)".into());
                 format!("StateValue::Array(vec![StateValue::Int(0); ({n}).as_i64().clamp(0, 65_536) as usize])")
+            } else if class_name == "Array" {
+                if args.is_empty() {
+                    "StateValue::Array(Vec::new())".into()
+                } else if args.len() == 1 {
+                    let a0 = emit_js_expr_rust(&args[0]);
+                    format!(
+                        "{{ let __a0 = {a0}; if matches!(__a0, StateValue::Int(_) | StateValue::Float(_)) {{ StateValue::Array(vec![StateValue::Null; __a0.as_i64().clamp(0, 65_536) as usize]) }} else {{ StateValue::Array(vec![__a0]) }} }}"
+                    )
+                } else {
+                    let arg_list: Vec<String> = args.iter().map(emit_js_expr_rust).collect();
+                    format!("StateValue::Array(vec![{}])", arg_list.join(", "))
+                }
             } else {
                 let arg_list: Vec<String> = args.iter().map(emit_js_expr_rust).collect();
                 let args_arr = format!("[{}]", arg_list.join(", "));

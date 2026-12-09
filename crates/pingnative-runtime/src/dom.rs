@@ -1233,7 +1233,9 @@ impl DomTree {
                 let anc_pos = anc.inline_style.get("position").map(String::as_str);
                 let anc_tr = anc.inline_style.get("transform").map(String::as_str);
                 let is_positioned = anc_pos.is_some_and(|p| p != "static")
-                    || anc.class_list.iter().any(|c| matches!(c.as_str(), "relative" | "absolute" | "fixed" | "sticky"))
+                    || anc.class_list.iter().any(|c| {
+                        matches!(c.as_str(), "relative" | "absolute" | "fixed" | "sticky")
+                    })
                     || anc_tr.is_some_and(|t| t != "none");
                 if is_positioned {
                     return Some(aid);
@@ -1252,10 +1254,11 @@ impl DomTree {
             return false;
         }
         if s == ":popover-open" {
-            return self
-                .nodes
-                .get(&id)
-                .is_some_and(|n| n.attributes.get("data-popover-open").is_some_and(|v| v == "true"));
+            return self.nodes.get(&id).is_some_and(|n| {
+                n.attributes
+                    .get("data-popover-open")
+                    .is_some_and(|v| v == "true")
+            });
         }
         if s == ":modal" {
             return self

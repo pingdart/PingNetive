@@ -5903,7 +5903,12 @@ impl<'a> Parser<'a> {
                 }
                 if matches!(
                     id.as_str(),
-                    "String" | "Number" | "Boolean" | "queueMicrotask" | "setTimeout" | "clearTimeout"
+                    "String"
+                        | "Number"
+                        | "Boolean"
+                        | "queueMicrotask"
+                        | "setTimeout"
+                        | "clearTimeout"
                 ) && self.peek().kind == TokenKind::LParen
                 {
                     self.bump(); // (
@@ -6236,10 +6241,9 @@ impl<'a> Parser<'a> {
                     self.skip_inline_arrow_body();
                     let end_byte = self.tokens[self.pos.saturating_sub(1)].end;
                     if let Some(src_slice) = self.src.get(start_byte..end_byte) {
-                        let touches_react_setter = self
-                            .states
-                            .iter()
-                            .any(|st| !st.setter_name.is_empty() && src_slice.contains(&st.setter_name));
+                        let touches_react_setter = self.states.iter().any(|st| {
+                            !st.setter_name.is_empty() && src_slice.contains(&st.setter_name)
+                        });
                         if touches_react_setter {
                             let end_after = self.pos;
                             self.pos = save_arrow_start;
@@ -6280,14 +6284,14 @@ impl<'a> Parser<'a> {
                         self.skip_inline_arrow_body();
                         let end_byte = self.tokens[self.pos.saturating_sub(1)].end;
                         if let Some(src_slice) = self.src.get(start_byte..end_byte) {
-                            let touches_react_setter = self
-                                .states
-                                .iter()
-                                .any(|st| !st.setter_name.is_empty() && src_slice.contains(&st.setter_name));
+                            let touches_react_setter = self.states.iter().any(|st| {
+                                !st.setter_name.is_empty() && src_slice.contains(&st.setter_name)
+                            });
                             if touches_react_setter {
                                 let end_after = self.pos;
                                 self.pos = save_arrow_start;
-                                if let Ok((ev_id, param_slot)) = self.parse_inline_event_callback() {
+                                if let Ok((ev_id, param_slot)) = self.parse_inline_event_callback()
+                                {
                                     let tag = match param_slot {
                                         Some(slot) => format!("__pn_ev__:{ev_id}:{slot}"),
                                         None => format!("__pn_ev__:{ev_id}"),

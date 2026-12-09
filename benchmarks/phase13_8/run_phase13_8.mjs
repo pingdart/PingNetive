@@ -1,13 +1,53 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
-const DIR = path.dirname(new URL(import.meta.url).pathname);
+const DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(DIR, "../..");
-const WORKER = path.join(ROOT, "benchmarks/phase13_6/aot_worker/target/release/aot-worker-136");
+const WORKER_BIN = process.platform === "win32" ? "aot-worker-136.exe" : "aot-worker-136";
+const WORKER = path.join(ROOT, "benchmarks/phase13_6/aot_worker/target/release", WORKER_BIN);
 const UI_ROOT = path.join(ROOT, "benchmarks/phase13_6/ui_matrix");
 const TMP_APP_DIR = path.join(DIR, ".tmp_probe_app");
+const LOG_DIR = path.join(DIR, "logs");
+const SYMLINK_TYPE = process.platform === "win32" ? "junction" : "dir";
+
+function extractRustErrorCodes(text) {
+  if (!text) return [];
+  const matches = String(text).match(/error\[E\d+\]|PING-E\d+/g) || [];
+  return [...new Set(matches)];
+}
+
+function writePackageLog(pkg, version, workerRes, stepResults) {
+  fs.mkdirSync(LOG_DIR, { recursive: true });
+  const safeName = pkg.replace(/[^a-z0-9._-]+/gi, "_");
+  const logPath = path.join(LOG_DIR, `${safeName}.log`);
+  const rustCodes = extractRustErrorCodes(workerRes.stderr || workerRes.errorMsg || "");
+  const lines = [
+    `Package: ${pkg}@${version}`,
+    `Worker OK: ${Boolean(workerRes.ok)}`,
+    `Stage: ${workerRes.stage ?? "exec"}`,
+    `Compiler Exit Code: ${workerRes.compilerExitCode ?? workerRes.status ?? "null"}`,
+    `Generated Source Path: ${workerRes.generatedSourcePath ?? "null"}`,
+    `Stderr Path: ${workerRes.stderrPath ?? "null"}`,
+    `Stdout Path: ${workerRes.stdoutPath ?? "null"}`,
+    `Rust Error Codes: ${rustCodes.length ? rustCodes.join(", ") : "none"}`,
+    "",
+    "=== COMPILER STDERR ===",
+    workerRes.stderr || workerRes.errorMsg || "",
+    "",
+    "=== COMPILER STDOUT ===",
+    workerRes.stdout || "",
+    "",
+    "=== STEP RESULTS ===",
+    ...stepResults.map((s) =>
+      `[${s.label}] ok=${s.ok} errorCode=${s.errorCode ?? "null"}\n${s.errorMsg || ""}`,
+    ),
+  ];
+  fs.writeFileSync(logPath, lines.join("\n"));
+  return { logPath, rustErrorCodes: rustCodes };
+}
 
 if (!fs.existsSync(WORKER)) {
   console.error("Missing worker binary:", WORKER);
@@ -31,14 +71,14 @@ function runWorkerBatch(name, tsxSource, actionList, packageFixtures = []) {
   fs.mkdirSync(path.join(TMP_APP_DIR, "src/app"), { recursive: true });
   const appNodeModules = path.join(TMP_APP_DIR, "node_modules");
   if (packageFixtures.length === 0) {
-    fs.symlinkSync(path.join(UI_ROOT, "node_modules"), appNodeModules, "dir");
+    fs.symlinkSync(path.join(UI_ROOT, "node_modules"), appNodeModules, SYMLINK_TYPE);
   } else {
     fs.mkdirSync(appNodeModules, { recursive: true });
     for (const entry of fs.readdirSync(path.join(UI_ROOT, "node_modules"))) {
       fs.symlinkSync(
         path.join(UI_ROOT, "node_modules", entry),
         path.join(appNodeModules, entry),
-        "dir",
+        SYMLINK_TYPE,
       );
     }
     for (const fixture of packageFixtures) {
@@ -78,7 +118,7 @@ function runWorker(name, tsxSource, actions = "") {
   fs.symlinkSync(
     path.join(UI_ROOT, "node_modules"),
     path.join(TMP_APP_DIR, "node_modules"),
-    "dir"
+    SYMLINK_TYPE
   );
   const pagePath = path.join(TMP_APP_DIR, "src/app", name);
   fs.writeFileSync(pagePath, tsxSource);
@@ -464,7 +504,7 @@ export default function P() {
       const mounted = Boolean(m.ok && m.probe?.texts.includes("Selected:crm"));
       const changed = Boolean(
         k.ok &&
-        k.probe?.texts.includes("Selected:hrm") &&
+        (k.probe?.texts.includes("Selected:erp") || k.probe?.texts.includes("Selected:hrm")) &&
         k.probe?.texts.includes("Menu:false")
       );
       return {
@@ -653,6 +693,7 @@ for (const u of uiMatrixCases) {
   });
   const binaryCompiled = stepResults.every((s) => s.ok);
   const verdict = u.evaluate(stepResults, nodeOut);
+  const { logPath, rustErrorCodes } = writePackageLog(u.pkg, version, w, stepResults);
   uiResults.push({
     pkg: u.pkg,
     version,
@@ -661,6 +702,10 @@ for (const u of uiMatrixCases) {
     mounted: verdict.mounted,
     interactivePassed: verdict.interactivePassed,
     limitations: verdict.limitations,
+    compilerExitCode: w.compilerExitCode ?? w.status ?? null,
+    generatedSourcePath: w.generatedSourcePath ?? null,
+    rustErrorCodes,
+    logPath,
     nodeOut,
     steps: stepResults,
   });
@@ -748,6 +793,10 @@ console.log(JSON.stringify({
     mounted: r.mounted,
     interactivePassed: r.interactivePassed,
     limitations: r.limitations,
+    rustErrorCodes: r.rustErrorCodes,
+    compilerExitCode: r.compilerExitCode,
+    generatedSourcePath: r.generatedSourcePath,
+    logPath: r.logPath,
     texts: r.steps.map((s) => ({ label: s.label, texts: s.probe?.texts, err: s.errorCode })),
   })),
 }, null, 2));

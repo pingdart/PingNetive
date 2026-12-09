@@ -986,7 +986,15 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
         ExprIr::EventValue => state.event_value(),
         ExprIr::UnaryTypeof(inner) => {
             let v = eval_expr_env(inner, state, env);
-            if matches!(&v, StateValue::Text(t) if t.starts_with("__ping_fn__:") || t.starts_with("__pn_builtin:"))
+            if matches!(
+                &v,
+                StateValue::Text(t)
+                    if t.starts_with("__ping_fn__:")
+                        || t.starts_with("__pn_fn:")
+                        || t.starts_with("__pn_builtin:")
+                        || t.starts_with("__pn_ev__:")
+                        || t.starts_with("__pn_react_set:")
+            ) || matches!(&v, StateValue::Object(m) if m.contains_key("__pn_callable"))
             {
                 StateValue::Text("function".into())
             } else {
@@ -1081,7 +1089,10 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
                     pingnative_runtime::web_apis::js_math_call(&other["Math.".len()..], &eval_args)
                 }
                 other if other.starts_with("Object.") => {
-                    pingnative_runtime::web_apis::js_object_call(&other["Object.".len()..], &eval_args)
+                    pingnative_runtime::web_apis::js_object_call(
+                        &other["Object.".len()..],
+                        &eval_args,
+                    )
                 }
                 _ => StateValue::Null,
             }

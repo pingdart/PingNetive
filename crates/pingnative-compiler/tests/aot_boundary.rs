@@ -746,3 +746,239 @@ pub fn probe_stress_gc() -> usize {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aot_react_hook_and_closure_runtime_parity() {
+    let dir = std::env::temp_dir().join(format!("pn_aot_hooks_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mod_dir = dir.join("node_modules/hook-suite");
+    std::fs::create_dir_all(&mod_dir).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"hook-suite-app","dependencies":{"hook-suite":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        mod_dir.join("package.json"),
+        r#"{"name":"hook-suite","version":"1.0.0","type":"module","main":"./index.js"}"#,
+    )
+    .unwrap();
+    // Covers: multiple useState, stable hook ordering, setter identity across renders,
+    // nested closure capture, functional updates, destructured hook results, conditional
+    // callbacks, useCallback dependencies, component isolation, callback lifetime after rerender.
+    std::fs::write(
+        mod_dir.join("index.js"),
+        r#"
+import * as React from "react";
+
+function _slicedToArray(arr, i) {
+  return Array.isArray(arr) ? arr : [];
+}
+
+function CounterBlock(props) {
+  var _s1 = _slicedToArray(React.useState(0), 2);
+  var count = _s1[0];
+  var setCount = _s1[1];
+  var _s2 = _slicedToArray(React.useState(1), 2);
+  var step = _s2[0];
+  var setStep = _s2[1];
+  var setterRef = React.useRef(null);
+  if (setterRef.current === null) {
+    setterRef.current = setCount;
+  }
+  var setterSame = setterRef.current === setCount;
+
+  var memoCb = React.useCallback(function () {
+    return step * 10;
+  }, [step]);
+  var cbRef = React.useRef(null);
+  var prevCbSame = cbRef.current === memoCb;
+  cbRef.current = memoCb;
+
+  var nestedTrigger = function (enabled) {
+    return function () {
+      if (enabled) {
+        setCount(function (prev) { return prev + step; });
+      }
+    };
+  };
+
+  return React.createElement(
+    "div",
+    null,
+    React.createElement("text", null, props.label + ":" + count + "|step:" + step + "|sameSetter:" + setterSame + "|sameCb:" + prevCbSame + "|memo:" + memoCb()),
+    React.createElement("button", { id: props.id + "-inc", onClick: nestedTrigger(true) }, "Inc-" + props.label),
+    React.createElement("button", { id: props.id + "-noop", onClick: nestedTrigger(false) }, "Noop-" + props.label),
+    React.createElement("button", { id: props.id + "-step", onClick: function () { setStep(function (s) { return s + 1; }); } }, "Step-" + props.label)
+  );
+}
+
+export function HookSuite() {
+  var _v = _slicedToArray(React.useState(true), 2);
+  var show = _v[0];
+  var setShow = _v[1];
+  return React.createElement(
+    "div",
+    null,
+    show ? React.createElement(CounterBlock, { id: "a", label: "A" }) : null,
+    React.createElement(CounterBlock, { id: "b", label: "B" }),
+    React.createElement("button", { id: "toggle-a", onClick: function () { setShow(function (x) { return !x; }); } }, "ToggleA")
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    let page_tsx = dir.join("app/page.tsx");
+    std::fs::create_dir_all(page_tsx.parent().unwrap()).unwrap();
+    std::fs::write(
+        &page_tsx,
+        r#"import { HookSuite } from "hook-suite";
+export default function Page() {
+  return (
+    <div className="p-4">
+      <HookSuite />
+    </div>
+  );
+}
+"#,
+    )
+    .unwrap();
+
+    let ir = compile_tsx_file(&page_tsx).expect("compile hook suite page");
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let generated_dir = dir.join("gen_crate");
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "HookSuite".into(),
+            aot_ir: Some(ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &generated_dir,
+        &crates_dir,
+    )
+    .expect("emit_full_app_crate");
+
+    let bin_dir = generated_dir.join("src/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let mut toml = std::fs::read_to_string(generated_dir.join("Cargo.toml")).unwrap();
+    toml.push_str("\n[[bin]]\nname = \"hook_probe\"\npath = \"src/bin/hook_probe.rs\"\n");
+    std::fs::write(generated_dir.join("Cargo.toml"), toml).unwrap();
+    std::fs::write(
+        bin_dir.join("hook_probe.rs"),
+        r#"
+use pingnative_renderer::PingEngine;
+
+fn collect_texts(node: &pingnative_runtime::RenderNode, out: &mut Vec<String>) {
+    if let Some(t) = &node.text {
+        if !t.is_empty() {
+            out.push(t.clone());
+        }
+    }
+    for ch in &node.children {
+        collect_texts(ch, out);
+    }
+}
+
+fn find_click_center(layout: &pingnative_renderer::LayoutNode, dom_id: &str) -> Option<(f32, f32)> {
+    if layout.dom_id.as_deref() == Some(dom_id) {
+        return Some((layout.rect.x + layout.rect.width * 0.5, layout.rect.y + layout.rect.height * 0.5));
+    }
+    for ch in &layout.children {
+        if let Some(pt) = find_click_center(ch, dom_id) {
+            return Some(pt);
+        }
+    }
+    None
+}
+
+fn click_id(engine: &mut PingEngine<pingnative_app_aot::PingNativeMobileApp>, dom_id: &str) {
+    engine.relayout();
+    if let Some((x, y)) = engine.layout().and_then(|l| find_click_center(l, dom_id)) {
+        let _ = engine.touch_down(x, y);
+        engine.relayout();
+    } else {
+        panic!("dom_id not found in layout: {dom_id}");
+    }
+}
+
+fn main() {
+    let mut engine = PingEngine::new(pingnative_app_aot::PingNativeMobileApp::new(), 1280.0, 800.0);
+    engine.relayout();
+    click_id(&mut engine, "a-inc");
+    click_id(&mut engine, "a-noop");
+    click_id(&mut engine, "a-step");
+    click_id(&mut engine, "a-inc");
+    click_id(&mut engine, "b-inc");
+    let mut t1 = Vec::new();
+    collect_texts(engine.host.tree(), &mut t1);
+    let before_unmount = pingnative_app_aot::__ping_js_active_closure_count();
+    click_id(&mut engine, "toggle-a");
+    let mut t2 = Vec::new();
+    collect_texts(engine.host.tree(), &mut t2);
+    engine.host.unmount();
+    let _ = pingnative_app_aot::gc_closures();
+    let after_unmount = pingnative_app_aot::__ping_js_active_closure_count();
+    println!("T1={};T2={};GC={}>={}", t1.join(","), t2.join(","), before_unmount, after_unmount);
+}
+"#,
+    )
+    .unwrap();
+
+    // Ensure __ping_js_active_closure_count is reachable from the binary
+    let lib_path = generated_dir.join("src/lib.rs");
+    let mut lib_src = std::fs::read_to_string(&lib_path).unwrap();
+    if !lib_src.contains("pub fn active_closures") {
+        lib_src.push_str("\npub fn active_closures() -> usize { route_0::__ping_js_active_closure_count() }\npub fn gc_closures() -> usize { route_0::__ping_js_gc_closures() }\n");
+        std::fs::write(&lib_path, lib_src).unwrap();
+    }
+    let probe_path = bin_dir.join("hook_probe.rs");
+    let probe_src = std::fs::read_to_string(&probe_path)
+        .unwrap()
+        .replace("__ping_js_active_closure_count", "active_closures");
+    std::fs::write(&probe_path, probe_src).unwrap();
+
+    let build = std::process::Command::new("cargo")
+        .args(["build", "--offline", "--bin", "hook_probe"])
+        .current_dir(&generated_dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "hook_probe build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let exe_name = if cfg!(target_os = "windows") {
+        "hook_probe.exe"
+    } else {
+        "hook_probe"
+    };
+    let out = std::process::Command::new(generated_dir.join("target/debug").join(exe_name))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // A: 0 -> +1 -> noop -> step=2 (cb invalidated: sameCb=false) -> +2 = 3 (sameCb=true)
+    assert!(
+        stdout.contains("A:3|step:2|sameSetter:true|sameCb:true|memo:20"),
+        "expected counter A state in: {stdout}"
+    );
+    // B stays isolated: count=1, step=1
+    assert!(
+        stdout.contains("B:1|step:1|sameSetter:true|sameCb:true|memo:10"),
+        "expected isolated counter B state in: {stdout}"
+    );
+    // After toggling A off, A is unmounted while B stays
+    let t2_part = stdout.split("T2=").nth(1).unwrap_or("");
+    assert!(
+        !t2_part.contains("A:3") && t2_part.contains("B:1"),
+        "expected A unmounted and B preserved in: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

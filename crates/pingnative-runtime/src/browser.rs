@@ -420,6 +420,7 @@ pub struct BrowserHost {
     react_hook_stack: Vec<(String, usize)>,
     react_class_states: HashMap<String, BTreeMap<String, StateValue>>,
     react_class_states_live: std::collections::HashSet<String>,
+    react_class_props: HashMap<String, BTreeMap<String, StateValue>>,
     react_dirty: bool,
     react_context_stack: Vec<(String, StateValue)>,
     vnode_dom_nodes: HashMap<String, i64>,
@@ -495,6 +496,7 @@ impl BrowserHost {
             react_hook_stack: Vec::new(),
             react_class_states: HashMap::new(),
             react_class_states_live: std::collections::HashSet::new(),
+            react_class_props: HashMap::new(),
             react_dirty: false,
             react_context_stack: Vec::new(),
             vnode_dom_nodes: HashMap::new(),
@@ -615,6 +617,11 @@ impl BrowserHost {
         }
         for st in self.react_class_states.values() {
             for v in st.values() {
+                collect_fn_ids_from_value(v, out);
+            }
+        }
+        for props in self.react_class_props.values() {
+            for v in props.values() {
                 collect_fn_ids_from_value(v, out);
             }
         }
@@ -1709,10 +1716,7 @@ pub fn aot_react_use_state(init: &StateValue) -> StateValue {
                 vec.resize(slot + 1, StateValue::Null);
                 vec[slot] = init.clone();
             }
-            (
-                format!("__pn_react_set:{key}:{slot}"),
-                vec[slot].clone(),
-            )
+            (format!("__pn_react_set:{key}:{slot}"), vec[slot].clone())
         } else {
             ("__pn_builtin:noop".to_string(), init.clone())
         }
@@ -1774,11 +1778,15 @@ pub fn aot_react_use_ref(init: &StateValue) -> StateValue {
             let key = fkey.clone();
             let slot = *cursor;
             *cursor += 1;
-            let vec = h.react_hooks.entry(key).or_default();
+            let vec = h.react_hooks.entry(key.clone()).or_default();
             if slot >= vec.len() {
                 vec.resize(slot + 1, StateValue::Null);
                 let mut r = BTreeMap::new();
                 r.insert("current".into(), init.clone());
+                r.insert(
+                    "__pn_ref_key".into(),
+                    StateValue::Text(format!("{key}:{slot}")),
+                );
                 vec[slot] = StateValue::Object(r);
             }
             vec[slot].clone()
@@ -1809,13 +1817,49 @@ pub fn aot_react_class_state_init(inst_key: &str, init_state: &StateValue) -> St
     })
 }
 
+pub fn aot_react_use_callback(cb: &StateValue, deps: &StateValue) -> StateValue {
+    with_current_browser(|h| {
+        if let Some((key, cursor)) = h.react_hook_stack.last_mut() {
+            let slot = *cursor;
+            *cursor += 1;
+            let vec = h.react_hooks.entry(key.clone()).or_default();
+            if slot >= vec.len() {
+                vec.resize(slot + 1, StateValue::Null);
+            }
+            if let (StateValue::Array(prev_pair), StateValue::Array(cur_deps)) = (&vec[slot], deps)
+            {
+                if prev_pair.len() == 2 {
+                    if let StateValue::Array(prev_deps) = &prev_pair[1] {
+                        if prev_deps.len() == cur_deps.len()
+                            && prev_deps.iter().zip(cur_deps.iter()).all(|(a, b)| a == b)
+                        {
+                            return prev_pair[0].clone();
+                        }
+                    }
+                }
+            }
+            vec[slot] = StateValue::Array(vec![cb.clone(), deps.clone()]);
+            cb.clone()
+        } else {
+            cb.clone()
+        }
+    })
+}
+
 pub fn aot_react_class_state_commit(inst_key: &str, state: &StateValue) {
     with_current_browser(|h| {
         if let StateValue::Object(m) = state {
-            h.react_class_states
-                .insert(inst_key.to_string(), m.clone());
+            h.react_class_states.insert(inst_key.to_string(), m.clone());
         }
         h.react_class_states_live.insert(inst_key.to_string());
+    });
+}
+
+pub fn aot_react_class_props_commit(inst_key: &str, props: &StateValue) {
+    with_current_browser(|h| {
+        if let StateValue::Object(m) = props {
+            h.react_class_props.insert(inst_key.to_string(), m.clone());
+        }
     });
 }
 
@@ -1868,7 +1912,11 @@ pub fn aot_react_take_dirty() -> bool {
     with_current_browser(|h| std::mem::take(&mut h.react_dirty))
 }
 
-pub fn aot_fn_define_property(obj: &StateValue, prop: &str, desc: &StateValue) -> Option<StateValue> {
+pub fn aot_fn_define_property(
+    obj: &StateValue,
+    prop: &str,
+    desc: &StateValue,
+) -> Option<StateValue> {
     let val_opt = match desc {
         StateValue::Object(dm) => dm.get("value").cloned(),
         _ => None,
@@ -1918,7 +1966,9 @@ pub fn aot_fn_define_property(obj: &StateValue, prop: &str, desc: &StateValue) -
 }
 
 fn is_fn_tag(tag: &str) -> bool {
-    tag.starts_with("__ping_fn__:") || tag.starts_with("__pn_fn:") || tag.starts_with("__pn_builtin:")
+    tag.starts_with("__ping_fn__:")
+        || tag.starts_with("__pn_fn:")
+        || tag.starts_with("__pn_builtin:")
 }
 
 fn fn_props_key(tag: &str) -> String {
@@ -2024,21 +2074,13 @@ fn invoke_aot_callback_result(
             .strip_prefix("__pn_promise_resolve:")
             .and_then(|s| s.parse::<i64>().ok())
         {
-            return aot_promise_settle_by_id(
-                pid,
-                true,
-                args.first().unwrap_or(&StateValue::Null),
-            );
+            return aot_promise_settle_by_id(pid, true, args.first().unwrap_or(&StateValue::Null));
         }
         if let Some(pid) = tag
             .strip_prefix("__pn_promise_reject:")
             .and_then(|s| s.parse::<i64>().ok())
         {
-            return aot_promise_settle_by_id(
-                pid,
-                false,
-                args.first().unwrap_or(&StateValue::Null),
-            );
+            return aot_promise_settle_by_id(pid, false, args.first().unwrap_or(&StateValue::Null));
         }
         if tag.starts_with("__pn_ev__:") {
             aot_queue_event_callback(tag, args.first().unwrap_or(&StateValue::Null));
@@ -2078,11 +2120,7 @@ fn is_promise_callable(v: &StateValue) -> bool {
     }
 }
 
-fn make_promise_handle_with_snapshot(
-    id: i64,
-    status: &str,
-    val: StateValue,
-) -> StateValue {
+fn make_promise_handle_with_snapshot(id: i64, status: &str, val: StateValue) -> StateValue {
     let mut m = BTreeMap::new();
     m.insert("__type".into(), StateValue::Text("Promise".into()));
     m.insert("__promise_id".into(), StateValue::Int(id));
@@ -2148,7 +2186,8 @@ impl BrowserHost {
                         }
                         Some(PromiseStateKind::Pending) => {
                             if let Some(ip) = self.promises.get_mut(&inner_id) {
-                                ip.waiters.push(PromiseAggregateWaiter::Adopt { child_id: id });
+                                ip.waiters
+                                    .push(PromiseAggregateWaiter::Adopt { child_id: id });
                             }
                         }
                         None => {}
@@ -2194,7 +2233,11 @@ impl BrowserHost {
                 PromiseAggregateWaiter::Race { agg_id } => {
                     self.settle_promise(agg_id, ok, val.clone());
                 }
-                PromiseAggregateWaiter::All { agg_id, index, total } => {
+                PromiseAggregateWaiter::All {
+                    agg_id,
+                    index,
+                    total,
+                } => {
                     if !ok {
                         if let Some(buf) = self.agg_buffers.get_mut(&agg_id) {
                             buf.done = true;
@@ -2276,11 +2319,10 @@ impl BrowserHost {
 
 fn extract_promise_id(v: &StateValue) -> Option<i64> {
     match v {
-        StateValue::Object(m)
-            if m.get("__type").is_some_and(|t| t.display() == "Promise") =>
-        {
-            m.get("__promise_id").map(StateValue::as_i64).filter(|id| *id > 0)
-        }
+        StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Promise") => m
+            .get("__promise_id")
+            .map(StateValue::as_i64)
+            .filter(|id| *id > 0),
         _ => None,
     }
 }
@@ -2338,7 +2380,8 @@ pub fn flush_host_microtasks(host: &Arc<Mutex<BrowserHost>>) -> usize {
                         if let Some(err) = aot_take_thrown() {
                             let mut guard = host.lock().unwrap_or_else(|e| e.into_inner());
                             guard.settle_promise(child_id, false, err);
-                        } else if matches!(&fin_res, StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Promise") && m.get("__status").is_some_and(|s| s.display() == "rejected")) {
+                        } else if matches!(&fin_res, StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Promise") && m.get("__status").is_some_and(|s| s.display() == "rejected"))
+                        {
                             let mut guard = host.lock().unwrap_or_else(|e| e.into_inner());
                             guard.settle_promise(child_id, false, fin_res.get_prop("__value"));
                         } else {
@@ -2532,7 +2575,10 @@ pub fn aot_window_handle_from(h: &BrowserHost) -> StateValue {
         "getComputedStyle".into(),
         StateValue::Text("__pn_builtin:window.getComputedStyle".into()),
     );
-    m.insert("Element".into(), StateValue::Text("__pn_ctor:Element".into()));
+    m.insert(
+        "Element".into(),
+        StateValue::Text("__pn_ctor:Element".into()),
+    );
     m.insert(
         "HTMLElement".into(),
         StateValue::Text("__pn_ctor:HTMLElement".into()),
@@ -3337,7 +3383,10 @@ pub fn dispatch_event_on_host(
                 make_dom_event_handle(&cloned_ev, &h.dom)
             };
             if std::env::var("PN_TRACE_VNODE").is_ok() {
-                eprintln!("[PN_TRACE_EV] ev={ev_type} phase={phase} nid={nid} target={target_id} cb={:?}", l.callback);
+                eprintln!(
+                    "[PN_TRACE_EV] ev={ev_type} phase={phase} nid={nid} target={target_id} cb={:?}",
+                    l.callback
+                );
             }
             invoke_aot_callback(disp, &l.callback, &[arg]);
             let imm_stopped = {
@@ -4485,24 +4534,24 @@ pub fn aot_browser_method(
 pub fn aot_browser_prop(recv: &StateValue, prop: &str) -> Option<StateValue> {
     if let StateValue::Text(tag) = recv {
         if is_fn_tag(tag) {
-            if tag == "__pn_builtin:React.Component" || tag == "__pn_builtin:React.PureComponent" {
-                if prop == "prototype" {
-                    let mut m = BTreeMap::new();
-                    m.insert("__pn_proto_owner".into(), StateValue::Text(tag.clone()));
-                    m.insert(
-                        "isReactComponent".into(),
-                        StateValue::Object(BTreeMap::new()),
-                    );
-                    m.insert(
-                        "setState".into(),
-                        StateValue::Text("__pn_builtin:React.Component.setState".into()),
-                    );
-                    m.insert(
-                        "forceUpdate".into(),
-                        StateValue::Text("__pn_builtin:React.Component.forceUpdate".into()),
-                    );
-                    return Some(StateValue::Object(m));
-                }
+            if (tag == "__pn_builtin:React.Component" || tag == "__pn_builtin:React.PureComponent")
+                && prop == "prototype"
+            {
+                let mut m = BTreeMap::new();
+                m.insert("__pn_proto_owner".into(), StateValue::Text(tag.clone()));
+                m.insert(
+                    "isReactComponent".into(),
+                    StateValue::Object(BTreeMap::new()),
+                );
+                m.insert(
+                    "setState".into(),
+                    StateValue::Text("__pn_builtin:React.Component.setState".into()),
+                );
+                m.insert(
+                    "forceUpdate".into(),
+                    StateValue::Text("__pn_builtin:React.Component.forceUpdate".into()),
+                );
+                return Some(StateValue::Object(m));
             }
             let key = fn_props_key(tag);
             return with_current_browser(|h| {
@@ -4522,17 +4571,49 @@ pub fn aot_browser_prop(recv: &StateValue, prop: &str) -> Option<StateValue> {
             });
         }
     }
+    if prop == "current" {
+        if let StateValue::Object(m) = recv {
+            if let Some(StateValue::Text(rk)) = m.get("__pn_ref_key") {
+                if let Some((key, slot_s)) = rk.rsplit_once(':') {
+                    if let Ok(slot) = slot_s.parse::<usize>() {
+                        if let Some(cur) = with_current_browser(|h| {
+                            h.react_hooks
+                                .get(key)
+                                .and_then(|v| v.get(slot))
+                                .map(|o| o.get_prop("current"))
+                        }) {
+                            return Some(cur);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if prop == "state" {
         if let StateValue::Object(m) = recv {
             if let Some(StateValue::Text(ik)) = m.get("__inst_key") {
                 if let Some(live_st) = with_current_browser(|h| {
                     if h.react_class_states_live.contains(ik) {
-                        h.react_class_states.get(ik).cloned().map(StateValue::Object)
+                        h.react_class_states
+                            .get(ik)
+                            .cloned()
+                            .map(StateValue::Object)
                     } else {
                         None
                     }
                 }) {
                     return Some(live_st);
+                }
+            }
+        }
+    }
+    if prop == "props" {
+        if let StateValue::Object(m) = recv {
+            if let Some(StateValue::Text(ik)) = m.get("__inst_key") {
+                if let Some(live_props) = with_current_browser(|h| {
+                    h.react_class_props.get(ik).cloned().map(StateValue::Object)
+                }) {
+                    return Some(live_props);
                 }
             }
         }
@@ -4889,10 +4970,7 @@ pub fn aot_browser_prop(recv: &StateValue, prop: &str) -> Option<StateValue> {
                 }),
                 "nodeName" => with_current_browser(|h| {
                     Some(StateValue::Text(
-                        h.dom
-                            .node(eid)
-                            .map(|n| n.node_name())
-                            .unwrap_or_default(),
+                        h.dom.node(eid).map(|n| n.node_name()).unwrap_or_default(),
                     ))
                 }),
                 "tagName" => with_current_browser(|h| {
@@ -4910,6 +4988,24 @@ pub fn aot_browser_prop(recv: &StateValue, prop: &str) -> Option<StateValue> {
 
 /// Applies live property writes on `Element` / `Text` / `CSSStyleDeclaration` inside `BrowserHost`.
 pub fn aot_browser_set_prop(recv: &StateValue, prop: &str, val: &StateValue) -> bool {
+    if prop == "current" {
+        if let StateValue::Object(m) = recv {
+            if let Some(StateValue::Text(rk)) = m.get("__pn_ref_key") {
+                if let Some((key, slot_s)) = rk.rsplit_once(':') {
+                    if let Ok(slot) = slot_s.parse::<usize>() {
+                        with_current_browser(|h| {
+                            if let Some(vec) = h.react_hooks.get_mut(key) {
+                                if let Some(StateValue::Object(ref mut obj)) = vec.get_mut(slot) {
+                                    obj.insert("current".into(), val.clone());
+                                }
+                            }
+                        });
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     if let StateValue::Text(tag) = recv {
         if is_fn_tag(tag) {
             let key = fn_props_key(tag);
@@ -5668,7 +5764,10 @@ mod tests {
             }
             809 => {
                 let items = args.first().map(|v| v.items().to_vec()).unwrap_or_default();
-                PROMISE_LOG.lock().unwrap().push(format!("all:{}", items.len()));
+                PROMISE_LOG
+                    .lock()
+                    .unwrap()
+                    .push(format!("all:{}", items.len()));
                 StateValue::Null
             }
             _ => StateValue::Null,
@@ -5679,7 +5778,9 @@ mod tests {
     fn promise_microtask_timer_and_dom_geometry_parity() {
         PROMISE_LOG.lock().unwrap().clear();
         let host = Arc::new(Mutex::new(BrowserHost::new()));
-        host.lock().unwrap().set_dispatcher(Some(promise_geometry_dispatcher));
+        host.lock()
+            .unwrap()
+            .set_dispatcher(Some(promise_geometry_dispatcher));
         let _scope = BrowserContextScope::enter(Arc::clone(&host));
 
         // Schedule setTimeout(0) BEFORE queueMicrotask; microtask must run first!
@@ -5694,17 +5795,31 @@ mod tests {
         let p4 = aot_promise_finally(&p3, Some(&StateValue::Text("__ping_fn__:805".into())));
 
         // Before stepping frames, promise chain is still pending & microtask hasn't flushed.
-        assert_eq!(aot_browser_prop(&p, "__status").unwrap(), StateValue::Text("pending".into()));
+        assert_eq!(
+            aot_browser_prop(&p, "__status").unwrap(),
+            StateValue::Text("pending".into())
+        );
 
         // t=0 frame runs microtask ("mt") BEFORE timer0, while p awaits t=10ms.
         let _ = step_host_frame(&host, 0.0);
-        assert_eq!(PROMISE_LOG.lock().unwrap().as_slice(), &["exec", "mt", "timer0"]);
+        assert_eq!(
+            PROMISE_LOG.lock().unwrap().as_slice(),
+            &["exec", "mt", "timer0"]
+        );
 
         // t=10 frame settles p -> cascades through microtasks 802 -> 803 (throws) -> 804 (catches) -> 805 (finally).
         let _ = step_host_frame(&host, 10.0);
         assert_eq!(
             PROMISE_LOG.lock().unwrap().as_slice(),
-            &["exec", "mt", "timer0", "then1:21", "then2:42", "catch:boom", "finally"]
+            &[
+                "exec",
+                "mt",
+                "timer0",
+                "then1:21",
+                "then2:42",
+                "catch:boom",
+                "finally"
+            ]
         );
         assert_eq!(
             aot_browser_prop(&p4, "__value").unwrap(),
@@ -5716,19 +5831,33 @@ mod tests {
             aot_promise_new(&StateValue::Text("__ping_fn__:999".into())),
             aot_promise_resolve(&StateValue::Text("fast".into())),
         ]));
-        aot_promise_then(&raced, Some(&StateValue::Text("__ping_fn__:808".into())), None);
+        aot_promise_then(
+            &raced,
+            Some(&StateValue::Text("__ping_fn__:808".into())),
+            None,
+        );
         let all_p = aot_promise_all(&StateValue::Array(vec![
             aot_promise_resolve(&StateValue::Int(1)),
             aot_promise_resolve(&StateValue::Int(2)),
         ]));
-        aot_promise_then(&all_p, Some(&StateValue::Text("__ping_fn__:809".into())), None);
+        aot_promise_then(
+            &all_p,
+            Some(&StateValue::Text("__ping_fn__:809".into())),
+            None,
+        );
         let settled = aot_promise_all_settled(&StateValue::Array(vec![
             aot_promise_resolve(&StateValue::Int(7)),
             aot_promise_reject(&StateValue::Text("err7".into())),
         ]));
         let _ = aot_flush_microtasks();
-        assert_eq!(settled.get_prop("__value").get_index(0).get_prop("status"), StateValue::Text("fulfilled".into()));
-        assert_eq!(settled.get_prop("__value").get_index(1).get_prop("reason"), StateValue::Text("err7".into()));
+        assert_eq!(
+            settled.get_prop("__value").get_index(0).get_prop("status"),
+            StateValue::Text("fulfilled".into())
+        );
+        assert_eq!(
+            settled.get_prop("__value").get_index(1).get_prop("reason"),
+            StateValue::Text("err7".into())
+        );
         assert!(PROMISE_LOG.lock().unwrap().contains(&"race:fast".into()));
         assert!(PROMISE_LOG.lock().unwrap().contains(&"all:2".into()));
 
@@ -5742,7 +5871,7 @@ mod tests {
         aot_browser_set_prop(&p_style, "left", &StateValue::Text("40px".into()));
         aot_browser_set_prop(&p_style, "top", &StateValue::Text("20px".into()));
         let body = aot_browser_prop(&doc, "body").unwrap();
-        aot_browser_method(&body, "appendChild", &[parent.clone()]);
+        aot_browser_method(&body, "appendChild", std::slice::from_ref(&parent));
         let child = aot_document_create_element(&StateValue::Text("button".into()));
         let c_style = aot_browser_prop(&child, "style").unwrap();
         aot_browser_set_prop(&c_style, "left", &StateValue::Text("15px".into()));
@@ -5750,20 +5879,45 @@ mod tests {
         aot_browser_set_prop(&c_style, "width", &StateValue::Text("120px".into()));
         aot_browser_set_prop(&c_style, "height", &StateValue::Text("40px".into()));
         aot_browser_set_prop(&c_style, "borderWidth", &StateValue::Text("2px".into()));
-        aot_browser_method(&child, "setAttribute", &[StateValue::Text("aria-modal".into()), StateValue::Text("true".into())]);
-        aot_browser_method(&parent, "appendChild", &[child.clone()]);
+        aot_browser_method(
+            &child,
+            "setAttribute",
+            &[
+                StateValue::Text("aria-modal".into()),
+                StateValue::Text("true".into()),
+            ],
+        );
+        aot_browser_method(&parent, "appendChild", std::slice::from_ref(&child));
 
         let rect = aot_get_bounding_client_rect(&child);
         assert_eq!(rect.get_prop("left"), StateValue::Float(55.0));
         assert_eq!(rect.get_prop("top"), StateValue::Float(30.0));
         assert_eq!(aot_browser_prop(&child, "offsetParent").unwrap(), parent);
-        assert_eq!(aot_browser_prop(&child, "offsetLeft").unwrap(), StateValue::Float(15.0));
-        assert_eq!(aot_browser_prop(&child, "offsetTop").unwrap(), StateValue::Float(10.0));
-        assert_eq!(aot_browser_prop(&child, "offsetWidth").unwrap(), StateValue::Float(120.0));
-        assert_eq!(aot_browser_prop(&child, "clientWidth").unwrap(), StateValue::Float(116.0));
-        assert_eq!(aot_browser_prop(&child, "clientLeft").unwrap(), StateValue::Float(2.0));
-        assert_eq!(aot_browser_method(&child, "matches", &[StateValue::Text(":modal".into())]).unwrap(), StateValue::Bool(true));
-        let cs = aot_browser_method(&dv, "getComputedStyle", &[child.clone()]).unwrap();
+        assert_eq!(
+            aot_browser_prop(&child, "offsetLeft").unwrap(),
+            StateValue::Float(15.0)
+        );
+        assert_eq!(
+            aot_browser_prop(&child, "offsetTop").unwrap(),
+            StateValue::Float(10.0)
+        );
+        assert_eq!(
+            aot_browser_prop(&child, "offsetWidth").unwrap(),
+            StateValue::Float(120.0)
+        );
+        assert_eq!(
+            aot_browser_prop(&child, "clientWidth").unwrap(),
+            StateValue::Float(116.0)
+        );
+        assert_eq!(
+            aot_browser_prop(&child, "clientLeft").unwrap(),
+            StateValue::Float(2.0)
+        );
+        assert_eq!(
+            aot_browser_method(&child, "matches", &[StateValue::Text(":modal".into())]).unwrap(),
+            StateValue::Bool(true)
+        );
+        let cs = aot_browser_method(&dv, "getComputedStyle", std::slice::from_ref(&child)).unwrap();
         assert_eq!(cs.get_prop("position"), StateValue::Text("static".into()));
     }
 }

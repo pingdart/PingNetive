@@ -110,7 +110,7 @@ fn main() {
     let manifest = fs::read_to_string(work_dir.join("Cargo.toml")).unwrap_or_default();
     let lib_src = fs::read_to_string(work_dir.join("src/lib.rs")).unwrap_or_default();
     if std::env::var("PN_TRACE_VNODE").is_ok() {
-        let _ = fs::write("/tmp/pn_aot_lib_dump.rs", &lib_src);
+        let _ = fs::write(std::env::temp_dir().join("pn_aot_lib_dump.rs"), &lib_src);
     }
     // Production evaluator exclusion checks
     let boundary_clean = !manifest.contains("pingnative-compiler")
@@ -200,6 +200,9 @@ fn find_click_center(layout: &LayoutNode, needle: &str) -> Option<(f32, f32)> {
 }
 
 fn main() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
     let actions_raw = std::env::args().nth(1).unwrap_or_default();
     let mut engine = PingEngine::new(pingnative_app_aot::PingNativeMobileApp::new(), 1280.0, 800.0);
     for act in actions_raw.split(',').filter(|s| !s.is_empty()) {
@@ -279,6 +282,10 @@ fn main() {
         j_texts.join(","),
         a11y
     );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 "#,
     );

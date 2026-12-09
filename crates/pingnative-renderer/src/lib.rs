@@ -1319,6 +1319,7 @@ impl<A: NativeApp> PingEngine<A> {
         let vw = self.viewport_width;
         let vh = self.viewport_height;
         let vp_q = ((vw * 10.0).round() as i32, (vh * 10.0).round() as i32);
+        let browser_arc = std::sync::Arc::clone(&self.host.state.browser);
         let tree: &RenderNode = self.host.tree();
         let has_virtual = virtualize::has_virtual_nodes(tree);
         let v_hash = if has_virtual {
@@ -1333,6 +1334,9 @@ impl<A: NativeApp> PingEngine<A> {
             && self.last_virtual_hash == v_hash
             && self.last_layout.is_some()
         {
+            if let Ok(mut b) = browser_arc.lock() {
+                b.sync_vnode_tree_listeners(tree);
+            }
             let draw_state = (
                 self.focused_input_id,
                 self.cursor_char_idx,
@@ -1777,20 +1781,37 @@ impl<A: NativeApp> PingEngine<A> {
                     if let Some(pf) = prev_dom_focus {
                         if pf != pingnative_runtime::dom::BODY_ID {
                             let mut bi = std::collections::BTreeMap::new();
-                            bi.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(false));
-                            let (_, d1) = self.host.dispatch_browser_event(pf, "FocusEvent", "blur", bi);
+                            bi.insert(
+                                "bubbles".into(),
+                                pingnative_runtime::StateValue::Bool(false),
+                            );
+                            let (_, d1) =
+                                self.host
+                                    .dispatch_browser_event(pf, "FocusEvent", "blur", bi);
                             let mut foi = std::collections::BTreeMap::new();
-                            foi.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(true));
-                            let (_, d2) = self.host.dispatch_browser_event(pf, "FocusEvent", "focusout", foi);
+                            foi.insert(
+                                "bubbles".into(),
+                                pingnative_runtime::StateValue::Bool(true),
+                            );
+                            let (_, d2) =
+                                self.host
+                                    .dispatch_browser_event(pf, "FocusEvent", "focusout", foi);
                             dom_dirty |= d1 | d2;
                         }
                     }
                     let mut fi = std::collections::BTreeMap::new();
-                    fi.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(false));
-                    let (_, d1) = self.host.dispatch_browser_event(eid, "FocusEvent", "focus", fi);
+                    fi.insert(
+                        "bubbles".into(),
+                        pingnative_runtime::StateValue::Bool(false),
+                    );
+                    let (_, d1) = self
+                        .host
+                        .dispatch_browser_event(eid, "FocusEvent", "focus", fi);
                     let mut fii = std::collections::BTreeMap::new();
                     fii.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(true));
-                    let (_, d2) = self.host.dispatch_browser_event(eid, "FocusEvent", "focusin", fii);
+                    let (_, d2) =
+                        self.host
+                            .dispatch_browser_event(eid, "FocusEvent", "focusin", fii);
                     dom_dirty |= d1 | d2;
                 }
             }

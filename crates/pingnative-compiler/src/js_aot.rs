@@ -643,9 +643,12 @@ impl JsCompilerSession {
             {
                 break;
             }
-            if let Ok(val) =
-                eval_top_expr_frozen_res(&expr, &mut self.bundle, &state.env_consts, &state.local_fns)
-            {
+            if let Ok(val) = eval_top_expr_frozen_res(
+                &expr,
+                &mut self.bundle,
+                &state.env_consts,
+                &state.local_fns,
+            ) {
                 state.env_consts.insert(name.clone(), val.clone());
                 if is_export {
                     if let Some(fid) = decode_fn_val(&val) {
@@ -676,7 +679,9 @@ impl JsCompilerSession {
                 ) {
                     let _ = pingnative_runtime::browser::aot_browser_set_prop(&ov, &prop, &val);
                     if let Some(fid) = decode_fn_val(&ov) {
-                        self.bundle.fn_props.insert((fid, prop.clone()), val.clone());
+                        self.bundle
+                            .fn_props
+                            .insert((fid, prop.clone()), val.clone());
                     }
                     state.env_consts.insert(format!("{lhs}.{prop}"), val);
                 }
@@ -1534,12 +1539,12 @@ impl JsCompilerSession {
                             &state.env_consts,
                             &state.local_classes,
                         ) {
-                            let eff_owner_val = state
-                                .env_consts
-                                .get(&lhs)
-                                .cloned()
-                                .or_else(|| state.local_fns.get(&lhs).map(|&id| encode_fn_val(id)));
-                            if let Some(owner_fid) = eff_owner_val.as_ref().and_then(decode_fn_val) {
+                            let eff_owner_val =
+                                state.env_consts.get(&lhs).cloned().or_else(|| {
+                                    state.local_fns.get(&lhs).map(|&id| encode_fn_val(id))
+                                });
+                            if let Some(owner_fid) = eff_owner_val.as_ref().and_then(decode_fn_val)
+                            {
                                 let prop_tgt = match &rhs_expr {
                                     JsExpr::FnRef(fid) => Some(JsExportTarget::Function(*fid)),
                                     JsExpr::Var(v) => state
@@ -1579,7 +1584,9 @@ impl JsCompilerSession {
                                             );
                                         }
                                         JsExportTarget::Const(v) => {
-                                            state.env_consts.insert(format!("{lhs}.{prop}"), v.clone());
+                                            state
+                                                .env_consts
+                                                .insert(format!("{lhs}.{prop}"), v.clone());
                                             self.bundle
                                                 .fn_props
                                                 .insert((owner_fid, prop.clone()), v.clone());
@@ -1596,16 +1603,25 @@ impl JsCompilerSession {
                                         .or_default()
                                         .insert(prop.clone(), tgt);
                                 } else if state.pending_prop_assigns.len() < 128 {
-                                    state.pending_prop_assigns.push((lhs.clone(), prop.clone(), rhs_expr.clone()));
+                                    state.pending_prop_assigns.push((
+                                        lhs.clone(),
+                                        prop.clone(),
+                                        rhs_expr.clone(),
+                                    ));
                                 }
                             } else if state.pending_prop_assigns.len() < 128 {
-                                state.pending_prop_assigns.push((lhs.clone(), prop.clone(), rhs_expr.clone()));
+                                state.pending_prop_assigns.push((
+                                    lhs.clone(),
+                                    prop.clone(),
+                                    rhs_expr.clone(),
+                                ));
                             }
                             match rhs_expr {
                                 JsExpr::FnRef(fid) => {
-                                    state
-                                        .exports
-                                        .insert(format!("{lhs}.{prop}"), JsExportTarget::Function(fid));
+                                    state.exports.insert(
+                                        format!("{lhs}.{prop}"),
+                                        JsExportTarget::Function(fid),
+                                    );
                                 }
                                 JsExpr::Var(ref v) => {
                                     if let Some(&fid) = state.local_fns.get(v) {
@@ -1620,7 +1636,10 @@ impl JsCompilerSession {
                         }
                         p.skip_semi();
                         continue;
-                    } else if lhs != "exports" && lhs != "module" && state.pending_prop_assigns.len() < 128 {
+                    } else if lhs != "exports"
+                        && lhs != "module"
+                        && state.pending_prop_assigns.len() < 128
+                    {
                         p.bump();
                         p.bump();
                         let prop = p.try_ident().unwrap_or_default();
@@ -5154,6 +5173,7 @@ impl<'a> JsParser<'a> {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_arrow_body(
         &mut self,
         params: Vec<JsParam>,
@@ -5812,7 +5832,7 @@ fn encode_fn_val_in(id: usize, scope_id: usize) -> StateValue {
 
 fn decode_fn_val_scope(v: &StateValue) -> Option<(usize, Option<usize>)> {
     if let StateValue::Object(m) = v {
-        if let Some(inner) = m.get("__pn_forward_ref") {
+        if let Some(inner) = m.get("__pn_callable").or_else(|| m.get("__pn_forward_ref")) {
             return decode_fn_val_scope(inner);
         }
     }
@@ -5837,7 +5857,8 @@ fn is_callable_val(v: &StateValue) -> bool {
     if let StateValue::Object(m) = v {
         return m.contains_key("__pn_bound_fn")
             || m.contains_key("__pn_react_dispatch")
-            || m.contains_key("__pn_forward_ref");
+            || m.contains_key("__pn_forward_ref")
+            || m.contains_key("__pn_callable");
     }
     matches!(v, StateValue::Text(t) if t.starts_with("__pn_builtin:"))
 }
@@ -5854,6 +5875,9 @@ fn invoke_callable_val(
         return eval_js_fn_in_frame(bundle, fid, parent_scope, this_override, args, frame, depth);
     }
     if let StateValue::Object(m) = callee_val {
+        if let Some(inner_fn) = m.get("__pn_callable") {
+            return invoke_callable_val(bundle, frame, inner_fn, this_override, args, depth);
+        }
         if let Some(render_fn) = m.get("__pn_forward_ref") {
             let props = args.first().cloned().unwrap_or(StateValue::Null);
             let fwd_ref = props.get_prop("ref");
@@ -6338,7 +6362,8 @@ fn invoke_callable_val(
                 "Promise.race" => {
                     let items = args.first().map(|v| v.items().to_vec()).unwrap_or_default();
                     let first = items.into_iter().next().unwrap_or(StateValue::Null);
-                    if matches!(&first, StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Promise")) {
+                    if matches!(&first, StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Promise"))
+                    {
                         first
                     } else {
                         make_resolved_promise(first)
@@ -6819,7 +6844,7 @@ fn write_path_in_val(
                 if pingnative_runtime::browser::aot_browser_set_prop(&container, prop, &next_p) {
                     return container;
                 }
-                container.with_prop(prop, next_p)
+                return set_prop_preserving_callable(container, prop, next_p);
             }
             RuntimePathKey::Index(idx_val) => match container {
                 StateValue::Object(mut map) => {
@@ -6857,10 +6882,7 @@ fn write_path_in_val(
             let child = pingnative_runtime::browser::aot_browser_prop(&container, prop)
                 .unwrap_or_else(|| container.get_prop(prop));
             let next_child = write_path_in_val(child, rest, op, rhs);
-            if pingnative_runtime::browser::aot_browser_set_prop(&container, prop, &next_child) {
-                return container;
-            }
-            container.with_prop(prop, next_child)
+            set_prop_preserving_callable(container, prop, next_child)
         }
         RuntimePathKey::Index(idx_val) => match container {
             StateValue::Object(mut map) => {
@@ -6881,6 +6903,19 @@ fn write_path_in_val(
             other => other,
         },
     }
+}
+
+fn set_prop_preserving_callable(recv: StateValue, prop: &str, val: StateValue) -> StateValue {
+    if pingnative_runtime::browser::aot_browser_set_prop(&recv, prop, &val) {
+        return recv;
+    }
+    if is_callable_val(&recv) {
+        let mut m = BTreeMap::new();
+        m.insert("__pn_callable".to_string(), recv);
+        m.insert(prop.to_string(), val);
+        return StateValue::Object(m);
+    }
+    recv.with_prop(prop, val)
 }
 
 fn assign_target_with_alias(
@@ -6907,7 +6942,7 @@ fn assign_target_with_alias(
         } => {
             if let JsExpr::Var(root) = inner.as_ref() {
                 let cur = frame.get_var(root).unwrap_or(StateValue::Null);
-                frame.set_var(root, cur.with_prop(prop, val));
+                frame.set_var(root, set_prop_preserving_callable(cur, prop, val));
             }
         }
         _ => {}
@@ -6957,11 +6992,25 @@ fn exec_block(
                         }
                     }
                     JsAssignTarget::Prop { object, prop } => {
-                        let recv = frame.get_var(object).unwrap_or(StateValue::Null);
+                        let mut recv = frame.get_var(object).unwrap_or(StateValue::Null);
+                        if matches!(recv, StateValue::Null) {
+                            if let Some(f) = bundle.functions.iter().rfind(|f| f.name == *object) {
+                                recv = encode_fn_val_in(f.id, frame.scope_id);
+                            }
+                        }
                         if !pingnative_runtime::browser::aot_browser_set_prop(&recv, prop, &rhs) {
-                            let mut al = frame.resolve_var_target(object);
-                            al.path.push(RuntimePathKey::Prop(prop.clone()));
-                            frame.write_alias_path(&al, *op, &rhs);
+                            if is_callable_val(&recv) {
+                                let updated = set_prop_preserving_callable(recv, prop, rhs);
+                                if frame.get_var(object).is_some() {
+                                    frame.set_var(object, updated);
+                                } else {
+                                    frame.decl_var(object.clone(), updated);
+                                }
+                            } else {
+                                let mut al = frame.resolve_var_target(object);
+                                al.path.push(RuntimePathKey::Prop(prop.clone()));
+                                frame.write_alias_path(&al, *op, &rhs);
+                            }
                         }
                     }
                     JsAssignTarget::Index { object, index } => {
@@ -7505,8 +7554,24 @@ fn eval_js_expr_inner(
                     target: inner,
                     prop,
                 } => {
-                    let parent_v = eval_js_expr_in(inner, bundle, frame)?;
+                    let mut parent_v = eval_js_expr_in(inner, bundle, frame)?;
+                    if matches!(parent_v, StateValue::Null) {
+                        if let JsExpr::Var(root_name) = inner.as_ref() {
+                            if let Some(f) = bundle.functions.iter().rfind(|f| f.name == *root_name)
+                            {
+                                parent_v = encode_fn_val_in(f.id, frame.scope_id);
+                            }
+                        }
+                    }
                     if pingnative_runtime::browser::aot_browser_set_prop(&parent_v, prop, &rhs) {
+                        Ok(rhs)
+                    } else if is_callable_val(&parent_v) {
+                        if let JsExpr::Var(root_name) = inner.as_ref() {
+                            frame.set_var(
+                                root_name,
+                                set_prop_preserving_callable(parent_v, prop, rhs.clone()),
+                            );
+                        }
                         Ok(rhs)
                     } else if let Some(al) = resolve_expr_alias(target, bundle, frame) {
                         let next = if *op == JsAssignOp::Set {
@@ -7815,7 +7880,14 @@ fn eval_js_expr_inner(
                     }
                     if matches!(
                         prop.as_str(),
-                        "keys" | "values" | "entries" | "assign" | "hasOwn" | "freeze" | "getPrototypeOf" | "fromEntries"
+                        "keys"
+                            | "values"
+                            | "entries"
+                            | "assign"
+                            | "hasOwn"
+                            | "freeze"
+                            | "getPrototypeOf"
+                            | "fromEntries"
                     ) {
                         return Ok(StateValue::Text(format!("__pn_builtin:Object.{prop}")));
                     }
@@ -7948,8 +8020,10 @@ fn eval_js_expr_inner(
                     StateValue::Null => StateValue::Null,
                 });
             }
-            if matches!(prop.as_str(), "valueOf" | "toString" | "hasOwnProperty" | "propertyIsEnumerable")
-                && matches!(&tgt, StateValue::Object(m) if !m.contains_key(prop))
+            if matches!(
+                prop.as_str(),
+                "valueOf" | "toString" | "hasOwnProperty" | "propertyIsEnumerable"
+            ) && matches!(&tgt, StateValue::Object(m) if !m.contains_key(prop))
                 && is_js_date_object(&tgt).is_none()
             {
                 return Ok(StateValue::Text(format!("__pn_builtin:Object.{prop}")));
@@ -8330,8 +8404,7 @@ fn eval_js_call(
             if let Some(f) = bundle.functions.get(*fid) {
                 if !f.name.is_empty() && !f.name.starts_with('<') {
                     if let Some(v) = frame.get_var(&f.name) {
-                        if decode_fn_val_scope(&v)
-                            .is_none_or(|(vf, vs)| vf != *fid || vs.is_some())
+                        if decode_fn_val_scope(&v).is_none_or(|(vf, vs)| vf != *fid || vs.is_some())
                         {
                             return invoke_callable_val(
                                 bundle,
@@ -10277,10 +10350,47 @@ pub fn __ping_js_active_closure_count() -> usize {
     let g = __ping_js_closures().lock().unwrap_or_else(|e| e.into_inner());
     g.slots.iter().filter(|s| s.is_some()).count()
 }
+thread_local! {
+    static __PING_RECONCILE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static __PING_CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+struct __PingCallDepthGuard;
+impl __PingCallDepthGuard {
+    fn enter() -> Option<Self> {
+        let d = __PING_CALL_DEPTH.with(|c| {
+            let v = c.get();
+            if v >= 96 {
+                None
+            } else {
+                c.set(v + 1);
+                Some(v)
+            }
+        });
+        d.map(|_| Self)
+    }
+}
+impl Drop for __PingCallDepthGuard {
+    fn drop(&mut self) {
+        __PING_CALL_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+struct __PingReconcileGuard;
+impl __PingReconcileGuard {
+    fn enter() -> Self {
+        __PING_RECONCILE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+impl Drop for __PingReconcileGuard {
+    fn drop(&mut self) {
+        __PING_RECONCILE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
 fn __ping_js_mk_cl(fn_id: usize, env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>) -> StateValue {
-    let needs_gc = {
+    let in_reconcile = __PING_RECONCILE_DEPTH.with(|d| d.get() > 0);
+    let needs_gc = !in_reconcile && {
         let g = __ping_js_closures().lock().unwrap_or_else(|e| e.into_inner());
-        g.free.is_empty() && g.slots.len() >= 128
+        g.free.is_empty() && g.slots.len() >= 256
     };
     if needs_gc {
         let _ = __ping_js_gc_closures();
@@ -10314,6 +10424,9 @@ fn __ping_js_try_get(env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>, name: 
             return Some(v.clone());
         }
         cur = g.parent.as_ref().map(std::sync::Arc::clone);
+    }
+    if let Some(gid) = __ping_js_lookup_global_fn(name) {
+        return Some(StateValue::Text(format!("__ping_fn__:{gid}")));
     }
     None
 }
@@ -10396,6 +10509,9 @@ fn __ping_js_binop(op: &str, l: &StateValue, r: &StateValue) -> StateValue {
     }
 }
 fn __ping_js_dispatch_this_fn(packed: usize, this_val: StateValue, args: &[StateValue]) -> (StateValue, StateValue) {
+    let Some(_call_depth_guard) = __PingCallDepthGuard::enter() else {
+        return (StateValue::Null, this_val);
+    };
     let cl_idx = packed >> 20;
     let raw_id = packed & 0xF_FFFF;
     let (id, parent) = if let Some((fid, penv)) = __ping_js_lookup_cl(cl_idx) {
@@ -10437,6 +10553,22 @@ fn __ping_js_dispatch_this_fn(packed: usize, this_val: StateValue, args: &[State
         if !func.name.is_empty() && !func.name.starts_with('<') {
             out.push_str(&format!("        {} => Some({:?}),\n", func.id, func.name));
         }
+    }
+    out.push_str("        _ => None,\n    }\n}\n#[allow(unused_variables)]\nfn __ping_js_lookup_global_fn(name: &str) -> Option<usize> {\n    match name {\n");
+    let mut method_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for cdef in bundle.classes.values() {
+        for &mid in cdef.methods.values() {
+            method_ids.insert(mid);
+        }
+    }
+    let mut global_fns_map: BTreeMap<&str, usize> = BTreeMap::new();
+    for func in &bundle.functions {
+        if !func.name.is_empty() && !func.name.starts_with('<') && !method_ids.contains(&func.id) {
+            global_fns_map.insert(func.name.as_str(), func.id);
+        }
+    }
+    for (fname, fid) in global_fns_map {
+        out.push_str(&format!("        {fname:?} => Some({fid}),\n"));
     }
     out.push_str("        _ => None,\n    }\n}\n");
     let mut fn_props_seed = String::new();
@@ -10506,6 +10638,9 @@ fn __ping_js_instanceof(val: &StateValue, rhs: &StateValue, static_name: Option<
 #[allow(dead_code, unused_variables)]
 fn __ping_js_invoke_val(__callee: StateValue, __this: StateValue, __args: &[StateValue]) -> StateValue {{
     if let StateValue::Object(ref __fm) = __callee {{
+        if let Some(__cf) = __fm.get("__pn_callable") {{
+            return __ping_js_invoke_val(__cf.clone(), __this, __args);
+        }}
         if let Some(__rf) = __fm.get("__pn_forward_ref") {{
             return __ping_js_invoke_val(__rf.clone(), __this, __args);
         }}
@@ -10691,7 +10826,10 @@ fn __ping_js_invoke_val(__callee: StateValue, __this: StateValue, __args: &[Stat
                     __ping_js_invoke_val(f, StateValue::Null, &[])
                 }} else {{ f }}
             }}
-            "React.useCallback" => __args.first().cloned().unwrap_or(StateValue::Null),
+            "React.useCallback" => pingnative_runtime::browser::aot_react_use_callback(
+                __args.first().unwrap_or(&StateValue::Null),
+                __args.get(1).unwrap_or(&StateValue::Null),
+            ),
             "React.useLayoutEffect" => {{
                 let f = __args.first().cloned().unwrap_or(StateValue::Null);
                 if matches!(&f, StateValue::Text(s) if s.starts_with({FN_TAG_PREFIX:?})) {{
@@ -10700,6 +10838,7 @@ fn __ping_js_invoke_val(__callee: StateValue, __this: StateValue, __args: &[Stat
                 StateValue::Null
             }}
             "React.useId" => StateValue::Text("pn-id-1".into()),
+            "React.Fragment" => __args.first().map(|p| p.get_prop("children")).unwrap_or(StateValue::Null),
             "React.isValidElement" => StateValue::Bool(matches!(__args.first(), Some(StateValue::Object(m)) if m.get("__pn_jsx").is_some_and(StateValue::as_bool))),
             "React.Children.toArray" => match __args.first() {{
                 Some(StateValue::Array(a)) => StateValue::Array(a.clone()),
@@ -10748,6 +10887,7 @@ fn __ping_js_init_fn_props() {{
 }}
 #[allow(dead_code, unused_variables)]
 fn __ping_js_reconcile_vnode(val: StateValue, path: &str, depth: usize) -> StateValue {{
+    let _reconcile_guard = __PingReconcileGuard::enter();
     __ping_js_init_fn_props();
     if std::env::var("PN_TRACE_VNODE").is_ok() {{
         eprintln!("[PN_TRACE_VNODE] TOP path={{}} depth={{}} is_obj={{}} jsx={{:?}} ty={{:?}}", path, depth, matches!(val, StateValue::Object(_)), val.get_prop("__pn_jsx"), val.get_prop("type"));
@@ -10788,6 +10928,19 @@ fn __ping_js_reconcile_vnode(val: StateValue, path: &str, depth: usize) -> State
         None
     }};
     if let Some(ctag) = callable_ty {{
+        if matches!(&ctag, StateValue::Text(s) if s == "__pn_builtin:React.Fragment") {{
+            let frag_ch = if !children.is_empty() {{
+                children
+            }} else {{
+                match props.get_prop("children") {{
+                    StateValue::Array(a) => a,
+                    StateValue::Null => Vec::new(),
+                    other => vec![other],
+                }}
+            }};
+            let out_ch: Vec<StateValue> = frag_ch.into_iter().enumerate().map(|(i, c)| __ping_js_reconcile_vnode(c, &format!("{{path}}_c{{i}}"), depth + 1)).collect();
+            return if out_ch.len() == 1 {{ out_ch.into_iter().next().unwrap_or(StateValue::Null) }} else {{ StateValue::Array(out_ch) }};
+        }}
         let proto = pingnative_runtime::browser::aot_browser_prop(&ctag, "prototype").unwrap_or(StateValue::Null);
         let render_fn = proto.get_prop("render");
         let is_class = !matches!(render_fn, StateValue::Null) || !matches!(proto.get_prop("isReactComponent"), StateValue::Null);
@@ -10831,6 +10984,7 @@ fn __ping_js_reconcile_vnode(val: StateValue, path: &str, depth: usize) -> State
                     }}
                     let __final_st = StateValue::Object(st_map);
                     pingnative_runtime::browser::aot_react_class_state_commit(path, &__final_st);
+                    pingnative_runtime::browser::aot_react_class_props_commit(path, &props_val);
                     built_this = built_this.with_prop("state", __final_st).with_prop("props", props_val);
                     let rendered = if matches!(&render_fn, StateValue::Text(s) if s.starts_with({FN_TAG_PREFIX:?})) {{
                         __ping_js_invoke_val(render_fn, built_this, &[])
@@ -10875,6 +11029,12 @@ fn __ping_js_call_method(__r: StateValue, prop: &str, __args: &[StateValue]) -> 
         _ => None,
     }});
     let __res = match prop {{
+        "isArray" => StateValue::Bool(matches!(__args.first(), Some(StateValue::Array(_)))),
+        "from" => match __args.first() {{
+            Some(StateValue::Array(a)) => StateValue::Array(a.clone()),
+            Some(StateValue::Text(s)) => StateValue::Array(s.chars().map(|c| StateValue::Text(c.to_string())).collect()),
+            _ => StateValue::Array(Vec::new()),
+        }},
         "trim" => StateValue::Text(__r.display().trim().to_string()),
         "toLowerCase" => StateValue::Text(__r.display().to_lowercase()),
         "toUpperCase" => StateValue::Text(__r.display().to_uppercase()),
@@ -10912,10 +11072,24 @@ fn __ping_js_call_method(__r: StateValue, prop: &str, __args: &[StateValue]) -> 
             StateValue::Array(a) => a.contains(__args.first().unwrap_or(&StateValue::Null)),
             _ => __r.display().contains(&__args.first().map(StateValue::display).unwrap_or_default()),
         }}),
-        "indexOf" => {{
-            let __n = __args.first().unwrap_or(&StateValue::Null);
-            StateValue::Int(__r.items().iter().position(|x| x == __n).map(|i| i as i64).unwrap_or(-1))
-        }}
+        "indexOf" => match &__r {{
+            StateValue::Text(s) => {{
+                let __n = __args.first().map(StateValue::display).unwrap_or_default();
+                let __from = __args.get(1).map(|v| v.as_i64().max(0) as usize).unwrap_or(0);
+                let __idx = if __n.is_empty() {{
+                    Some(__from.min(s.len()))
+                }} else if __from <= s.len() {{
+                    s[__from..].find(&__n).map(|i| __from + i)
+                }} else {{
+                    None
+                }};
+                StateValue::Int(__idx.map(|i| i as i64).unwrap_or(-1))
+            }}
+            _ => {{
+                let __n = __args.first().unwrap_or(&StateValue::Null);
+                StateValue::Int(__r.items().iter().position(|x| x == __n).map(|i| i as i64).unwrap_or(-1))
+            }}
+        }},
         "flat" => pingnative_runtime::web_apis::lodash_flatten(&__r),
         "push" => {{
             let mut __v = __r.items().to_vec();
