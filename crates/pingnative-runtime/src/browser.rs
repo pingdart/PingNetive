@@ -7,12 +7,15 @@
 //! frame pacing.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use pingnative_css::{parse_tag_with_classes, Color, FlexDirection, Style};
 
+use crate::dom::{
+    DomMutationEvent, DomTree, MutationObserverEngine, BODY_ID, DOC_ID, HEAD_ID, HTML_ID,
+};
 use crate::StateValue;
 
 pub type AotFnDispatcher = fn(usize, &[StateValue]) -> StateValue;
@@ -250,6 +253,8 @@ struct QueuedCallback {
 
 pub struct BrowserHost {
     pub viewport: BrowserViewport,
+    pub dom: DomTree,
+    pub mutation_observers: MutationObserverEngine,
     dispatcher: Option<AotFnDispatcher>,
     frame_epoch: u64,
     next_raf_id: i64,
@@ -262,6 +267,7 @@ pub struct BrowserHost {
     media_queries: BTreeMap<i64, MediaQueryRecord>,
     elements_by_key: HashMap<String, ElementLayoutSnapshot>,
     pending_callbacks: Vec<QueuedCallback>,
+    pending_mutation_deliveries: Vec<i64>,
     layout_generation: u64,
 }
 
@@ -269,10 +275,15 @@ impl std::fmt::Debug for BrowserHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserHost")
             .field("viewport", &self.viewport)
+            .field("dom_nodes", &self.dom.node_count())
             .field("frame_epoch", &self.frame_epoch)
             .field("raf_queue_len", &self.raf_queue.len())
             .field("resize_observers", &self.resize_observers.len())
             .field("intersection_observers", &self.intersection_observers.len())
+            .field(
+                "mutation_observers",
+                &self.mutation_observers.observer_count(),
+            )
             .field("layout_generation", &self.layout_generation)
             .finish()
     }
@@ -288,6 +299,8 @@ impl BrowserHost {
     pub fn new() -> Self {
         Self {
             viewport: BrowserViewport::default(),
+            dom: DomTree::new(),
+            mutation_observers: MutationObserverEngine::new(),
             dispatcher: None,
             frame_epoch: 0,
             next_raf_id: 1,
@@ -300,8 +313,57 @@ impl BrowserHost {
             media_queries: BTreeMap::new(),
             elements_by_key: HashMap::new(),
             pending_callbacks: Vec::new(),
+            pending_mutation_deliveries: Vec::new(),
             layout_generation: 0,
         }
+    }
+
+    pub fn record_dom_mutations(&mut self, events: Vec<DomMutationEvent>) {
+        for ev in &events {
+            let scheduled = self.mutation_observers.record_event(&self.dom, ev);
+            for obs_id in scheduled {
+                if !self.pending_mutation_deliveries.contains(&obs_id) {
+                    self.pending_mutation_deliveries.push(obs_id);
+                }
+            }
+        }
+    }
+
+    pub fn take_pending_mutation_batches(&mut self) -> Vec<(i64, StateValue, Vec<StateValue>)> {
+        let obs_ids = std::mem::take(&mut self.pending_mutation_deliveries);
+        let mut out = Vec::new();
+        for obs_id in obs_ids {
+            if let Some((cb, records)) = self.mutation_observers.take_scheduled_batch(obs_id) {
+                out.push((obs_id, cb, records));
+            }
+        }
+        out
+    }
+
+    pub fn collect_live_fn_ids(&self, out: &mut HashSet<usize>) {
+        for r in &self.raf_queue {
+            collect_fn_ids_from_value(&r.cb, out);
+        }
+        for rec in self.resize_observers.values() {
+            if !rec.targets.is_empty() {
+                collect_fn_ids_from_value(&rec.cb, out);
+            }
+        }
+        for rec in self.intersection_observers.values() {
+            if !rec.targets.is_empty() {
+                collect_fn_ids_from_value(&rec.cb, out);
+            }
+        }
+        for rec in self.media_queries.values() {
+            for cb in &rec.listeners {
+                collect_fn_ids_from_value(cb, out);
+            }
+        }
+        for q in &self.pending_callbacks {
+            collect_fn_ids_from_value(&q.cb, out);
+        }
+        self.mutation_observers.collect_live_fn_ids(out);
+        self.dom.collect_live_fn_ids(out);
     }
 
     pub fn set_dispatcher(&mut self, dispatcher: Option<AotFnDispatcher>) {
@@ -545,6 +607,69 @@ impl BrowserHost {
     }
 
     pub fn lookup_dom_rect(&self, target: &StateValue) -> StateValue {
+        if let Some(dom_id) = extract_dom_id(target) {
+            if let Some(dn) = self.dom.node(dom_id) {
+                if let Some(ref attr_id) = dn.dom_id_attr {
+                    if let Some(snap) = self.elements_by_key.get(attr_id) {
+                        return snap.dom_rect();
+                    }
+                }
+                if let Some(snap) = self.elements_by_key.get(&dom_id.to_string()) {
+                    return snap.dom_rect();
+                }
+                let disp_none = dn.inline_style.get("display").map(String::as_str) == Some("none");
+                if disp_none || !self.dom.is_connected(dom_id) {
+                    return make_dom_rect(0.0, 0.0, 0.0, 0.0);
+                }
+                let x = dn
+                    .inline_style
+                    .get("left")
+                    .and_then(|s| parse_css_px(s))
+                    .unwrap_or(0.0);
+                let y = dn
+                    .inline_style
+                    .get("top")
+                    .and_then(|s| parse_css_px(s))
+                    .unwrap_or(0.0);
+                let cls_joined = dn.class_list.join(" ");
+                let parsed = parse_tag_with_classes(&dn.tag, &cls_joined);
+                let parsed_w = match parsed.width {
+                    pingnative_css::Dimension::Px(px) => Some(f64::from(px)),
+                    pingnative_css::Dimension::Percent(pct) => {
+                        Some(self.viewport.width * f64::from(pct) / 100.0)
+                    }
+                    pingnative_css::Dimension::Auto => None,
+                };
+                let parsed_h = match parsed.height {
+                    pingnative_css::Dimension::Px(px) => Some(f64::from(px)),
+                    pingnative_css::Dimension::Percent(pct) => {
+                        Some(self.viewport.height * f64::from(pct) / 100.0)
+                    }
+                    pingnative_css::Dimension::Auto => None,
+                };
+                let w = dn
+                    .inline_style
+                    .get("width")
+                    .and_then(|s| parse_css_px(s))
+                    .or(parsed_w)
+                    .unwrap_or(if dom_id == BODY_ID || dom_id == HTML_ID {
+                        self.viewport.width
+                    } else {
+                        0.0
+                    });
+                let h = dn
+                    .inline_style
+                    .get("height")
+                    .and_then(|s| parse_css_px(s))
+                    .or(parsed_h)
+                    .unwrap_or(if dom_id == BODY_ID || dom_id == HTML_ID {
+                        self.viewport.height
+                    } else {
+                        0.0
+                    });
+                return make_dom_rect(x, y, w, h);
+            }
+        }
         if let Some(key) = extract_target_key(target) {
             if let Some(snap) = self.elements_by_key.get(&key) {
                 return snap.dom_rect();
@@ -557,6 +682,26 @@ impl BrowserHost {
     }
 
     pub fn lookup_computed_style(&self, target: &StateValue) -> StateValue {
+        if let Some(dom_id) = extract_dom_id(target) {
+            if let Some(dn) = self.dom.node(dom_id) {
+                let layout_rect = dn
+                    .dom_id_attr
+                    .as_deref()
+                    .and_then(|k| self.elements_by_key.get(k))
+                    .or_else(|| self.elements_by_key.get(&dom_id.to_string()))
+                    .map(|s| (s.width, s.height));
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "__type".into(),
+                    StateValue::Text("CSSStyleDeclaration".into()),
+                );
+                m.insert("__el_id".into(), StateValue::Int(dom_id));
+                for (k, v) in dn.computed_style_props(layout_rect) {
+                    m.insert(k, StateValue::Text(v));
+                }
+                return StateValue::Object(m);
+            }
+        }
         if let Some(key) = extract_target_key(target) {
             if let Some(snap) = self.elements_by_key.get(&key) {
                 return snap.computed_style_object();
@@ -1092,7 +1237,42 @@ pub fn monotonic_now_ms() -> f64 {
 
 thread_local! {
     static ACTIVE_HOST: RefCell<Vec<Arc<Mutex<BrowserHost>>>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_EXTRA_ROOTS: RefCell<Vec<HashSet<usize>>> = const { RefCell::new(Vec::new()) };
     static FALLBACK_THREAD_HOST: Arc<Mutex<BrowserHost>> = Arc::new(Mutex::new(BrowserHost::new()));
+}
+
+/// RAII scope supplying external closure root IDs (e.g. `StateStore` slots/refs)
+/// while native AOT closures execute or allocate.
+pub struct StateRootsScope {
+    pushed: bool,
+}
+
+impl StateRootsScope {
+    pub fn enter(roots: HashSet<usize>) -> Self {
+        ACTIVE_EXTRA_ROOTS.with(|stack| stack.borrow_mut().push(roots));
+        Self { pushed: true }
+    }
+}
+
+impl Drop for StateRootsScope {
+    fn drop(&mut self) {
+        if self.pushed {
+            ACTIVE_EXTRA_ROOTS.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+pub fn aot_live_fn_ids() -> HashSet<usize> {
+    let mut out = HashSet::new();
+    with_current_browser(|h| h.collect_live_fn_ids(&mut out));
+    ACTIVE_EXTRA_ROOTS.with(|stack| {
+        for r in stack.borrow().iter() {
+            out.extend(r.iter().copied());
+        }
+    });
+    out
 }
 
 /// RAII scope binding a `BrowserHost` to the current thread while an app renders,
@@ -1181,16 +1361,37 @@ fn invoke_aot_callback(dispatcher: Option<AotFnDispatcher>, cb: &StateValue, arg
     }
 }
 
+/// Flushes queued `MutationObserver` batched microtask callbacks on `host`.
+pub fn flush_host_microtasks(host: &Arc<Mutex<BrowserHost>>) -> usize {
+    let mut executed = 0usize;
+    let _scope = BrowserContextScope::enter(Arc::clone(host));
+    for _pass in 0..16 {
+        let (batches, disp) = {
+            let mut guard = host.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.take_pending_mutation_batches(), guard.dispatcher())
+        };
+        if batches.is_empty() {
+            break;
+        }
+        for (obs_id, cb, records) in batches {
+            let obs_handle = make_mutation_observer_handle(obs_id);
+            invoke_aot_callback(disp, &cb, &[StateValue::Array(records), obs_handle]);
+            executed += 1;
+        }
+    }
+    executed
+}
+
 /// Steps all queued `requestAnimationFrame` callbacks due for the current frame and any
-/// queued layout/media observer callbacks using the registered AOT dispatcher.
+/// queued layout/media/mutation observer callbacks using the registered AOT dispatcher.
 pub fn step_host_frame(host: &Arc<Mutex<BrowserHost>>, now_ms: f64) -> usize {
+    let mut executed = flush_host_microtasks(host);
     let (due_raf, queued_obs, disp) = {
         let mut guard = host.lock().unwrap_or_else(|e| e.into_inner());
         let raf = guard.take_due_animation_frames();
         let obs = guard.drain_queued_callbacks();
         (raf, obs, guard.dispatcher())
     };
-    let mut executed = 0usize;
     let _scope = BrowserContextScope::enter(Arc::clone(host));
     for (cb, args) in queued_obs {
         invoke_aot_callback(disp, &cb, &args);
@@ -1208,6 +1409,7 @@ pub fn step_host_frame(host: &Arc<Mutex<BrowserHost>>, now_ms: f64) -> usize {
         invoke_aot_callback(disp, &cb, &ts_arg);
         executed += 1;
     }
+    executed += flush_host_microtasks(host);
     // Drain any synchronous observer registrations caused by the frame callbacks.
     let trailing = {
         let mut guard = host.lock().unwrap_or_else(|e| e.into_inner());
@@ -1220,9 +1422,225 @@ pub fn step_host_frame(host: &Arc<Mutex<BrowserHost>>, now_ms: f64) -> usize {
     executed
 }
 
+fn make_mutation_observer_handle(id: i64) -> StateValue {
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("MutationObserver".into()));
+    m.insert("__obs_id".into(), StateValue::Int(id));
+    StateValue::Object(m)
+}
+
+fn extract_dom_id(v: &StateValue) -> Option<i64> {
+    match v {
+        StateValue::Object(m) => {
+            if let Some(idv) = m.get("__el_id") {
+                let id = idv.as_i64();
+                if id >= 0 {
+                    return Some(id);
+                }
+            }
+            if let Some(rv) = m.get("current") {
+                return extract_dom_id(rv);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub fn collect_fn_ids_from_value(v: &StateValue, out: &mut HashSet<usize>) {
+    match v {
+        StateValue::Text(tag) => {
+            if let Some(id) = tag
+                .strip_prefix("__ping_fn__:")
+                .or_else(|| tag.strip_prefix("__pn_fn:"))
+                .and_then(|s| s.split([':', '@']).next())
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                out.insert(id);
+            }
+        }
+        StateValue::Array(items) => {
+            for x in items {
+                collect_fn_ids_from_value(x, out);
+            }
+        }
+        StateValue::Object(m) => {
+            for val in m.values() {
+                collect_fn_ids_from_value(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Direct AOT-callable browser API entrypoints (zero JS VM)
+// Direct AOT-callable browser & DOM API entrypoints (zero JS VM)
 // ---------------------------------------------------------------------------
+
+pub fn aot_window_handle() -> StateValue {
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("Window".into()));
+    m.insert("document".into(), aot_document_handle());
+    m.insert("innerWidth".into(), aot_window_inner_width());
+    m.insert("innerHeight".into(), aot_window_inner_height());
+    m.insert("devicePixelRatio".into(), aot_window_device_pixel_ratio());
+    StateValue::Object(m)
+}
+
+pub fn aot_window_prop(prop: &str) -> StateValue {
+    match prop {
+        "document" => aot_document_handle(),
+        "innerWidth" => aot_window_inner_width(),
+        "innerHeight" => aot_window_inner_height(),
+        "devicePixelRatio" => aot_window_device_pixel_ratio(),
+        _ => StateValue::Null,
+    }
+}
+
+pub fn aot_document_handle() -> StateValue {
+    with_current_browser(|h| h.dom.handle(DOC_ID))
+}
+
+pub fn aot_document_create_element(tag: &StateValue) -> StateValue {
+    let t = tag.display();
+    with_current_browser(|h| {
+        let id = h.dom.create_element(&t, None);
+        h.dom.handle(id)
+    })
+}
+
+pub fn aot_document_create_element_ns(ns: &StateValue, tag: &StateValue) -> StateValue {
+    let ns_s = ns.display();
+    let tag_s = tag.display();
+    with_current_browser(|h| {
+        let ns_opt = if ns_s.is_empty() || ns_s == "null" {
+            None
+        } else {
+            Some(ns_s.as_str())
+        };
+        let id = h.dom.create_element(&tag_s, ns_opt);
+        h.dom.handle(id)
+    })
+}
+
+pub fn aot_document_create_text_node(text: &StateValue) -> StateValue {
+    let txt = text.display();
+    with_current_browser(|h| {
+        let id = h.dom.create_text_node(&txt);
+        h.dom.handle(id)
+    })
+}
+
+pub fn aot_document_create_fragment() -> StateValue {
+    with_current_browser(|h| {
+        let id = h.dom.create_document_fragment();
+        h.dom.handle(id)
+    })
+}
+
+pub fn aot_document_get_element_by_id(dom_id: &StateValue) -> StateValue {
+    let id_str = dom_id.display();
+    with_current_browser(|h| {
+        if let Some(id) = h.dom.get_element_by_id(&id_str) {
+            h.dom.handle(id)
+        } else {
+            StateValue::Null
+        }
+    })
+}
+
+pub fn aot_query_selector(scope: &StateValue, selector: &StateValue) -> StateValue {
+    let sel = selector.display();
+    let scope_id = extract_dom_id(scope).unwrap_or(DOC_ID);
+    with_current_browser(|h| {
+        h.dom
+            .query_selector(scope_id, &sel)
+            .map(|id| h.dom.handle(id))
+            .unwrap_or(StateValue::Null)
+    })
+}
+
+pub fn aot_query_selector_all(scope: &StateValue, selector: &StateValue) -> StateValue {
+    let sel = selector.display();
+    let scope_id = extract_dom_id(scope).unwrap_or(DOC_ID);
+    with_current_browser(|h| {
+        let ids = h.dom.query_selector_all(scope_id, &sel);
+        StateValue::Array(ids.into_iter().map(|id| h.dom.handle(id)).collect())
+    })
+}
+
+pub fn aot_document_prop(prop: &str) -> StateValue {
+    with_current_browser(|h| match prop {
+        "documentElement" => h.dom.handle(HTML_ID),
+        "body" => h.dom.handle(BODY_ID),
+        "head" => h.dom.handle(HEAD_ID),
+        "activeElement" => h.dom.handle(h.dom.active_element_id()),
+        "nodeType" => StateValue::Int(9),
+        "nodeName" => StateValue::Text("#document".into()),
+        _ => StateValue::Null,
+    })
+}
+
+pub fn aot_new_mutation_observer(cb: &StateValue) -> StateValue {
+    with_current_browser(|h| {
+        let id = h.next_obs_id;
+        h.next_obs_id += 1;
+        h.mutation_observers.create(id, cb.clone());
+        make_mutation_observer_handle(id)
+    })
+}
+
+pub fn aot_flush_microtasks() -> StateValue {
+    let host = current_browser_host();
+    let count = flush_host_microtasks(&host);
+    StateValue::Int(count as i64)
+}
+
+pub fn aot_get_selection() -> StateValue {
+    with_current_browser(|h| {
+        let active_id = h.dom.active_element_id();
+        let active_handle = h.dom.handle(active_id);
+        let text = h.dom.get_text_content(active_id);
+        let has_focus = h.dom.focused_id().is_some();
+        let mut m = BTreeMap::new();
+        m.insert("__type".into(), StateValue::Text("Selection".into()));
+        m.insert(
+            "anchorNode".into(),
+            if has_focus {
+                active_handle.clone()
+            } else {
+                StateValue::Null
+            },
+        );
+        m.insert(
+            "focusNode".into(),
+            if has_focus {
+                active_handle
+            } else {
+                StateValue::Null
+            },
+        );
+        m.insert("anchorOffset".into(), StateValue::Int(0));
+        m.insert(
+            "focusOffset".into(),
+            StateValue::Int(text.chars().count() as i64),
+        );
+        m.insert(
+            "isCollapsed".into(),
+            StateValue::Bool(!has_focus || text.is_empty()),
+        );
+        m.insert(
+            "rangeCount".into(),
+            StateValue::Int(if has_focus { 1 } else { 0 }),
+        );
+        m.insert(
+            "type".into(),
+            StateValue::Text(if has_focus { "Caret" } else { "None" }.into()),
+        );
+        m.insert("__text".into(), StateValue::Text(text));
+        StateValue::Object(m)
+    })
+}
 
 pub fn aot_performance_now() -> StateValue {
     StateValue::Float(monotonic_now_ms())
@@ -1272,8 +1690,8 @@ pub fn aot_new_intersection_observer(cb: &StateValue, options: &StateValue) -> S
     with_current_browser(|h| h.create_intersection_observer(cb.clone(), options))
 }
 
-/// Dispatches instance methods on `MediaQueryList`, `CSSStyleDeclaration`,
-/// `ResizeObserver`, `IntersectionObserver`, and element `getBoundingClientRect()`.
+/// Dispatches instance methods on `Document`, `Element`, `DOMTokenList`, `CSSStyleDeclaration`,
+/// `MediaQueryList`, `ResizeObserver`, `IntersectionObserver`, and `MutationObserver`.
 pub fn aot_browser_method(
     recv: &StateValue,
     method: &str,
@@ -1283,9 +1701,220 @@ pub fn aot_browser_method(
         return Some(aot_get_bounding_client_rect(recv));
     }
     let ty = recv.get_prop("__type").display();
+    let el_id_opt = extract_dom_id(recv);
     match (ty.as_str(), method) {
+        ("Document", "createElement") => Some(aot_document_create_element(
+            args.first().unwrap_or(&StateValue::Null),
+        )),
+        ("Document", "createElementNS") => Some(aot_document_create_element_ns(
+            args.first().unwrap_or(&StateValue::Null),
+            args.get(1).unwrap_or(&StateValue::Null),
+        )),
+        ("Document", "createTextNode") => Some(aot_document_create_text_node(
+            args.first().unwrap_or(&StateValue::Null),
+        )),
+        ("Document", "createDocumentFragment") => Some(aot_document_create_fragment()),
+        ("Document", "getElementById") => Some(aot_document_get_element_by_id(
+            args.first().unwrap_or(&StateValue::Null),
+        )),
+        ("Document" | "Element" | "DocumentFragment", "querySelector") => Some(aot_query_selector(
+            recv,
+            args.first().unwrap_or(&StateValue::Null),
+        )),
+        ("Document" | "Element" | "DocumentFragment", "querySelectorAll") => Some(
+            aot_query_selector_all(recv, args.first().unwrap_or(&StateValue::Null)),
+        ),
+        ("Document" | "Element" | "DocumentFragment" | "Text", "contains") => {
+            let Some(pid) = el_id_opt else {
+                return Some(StateValue::Bool(false));
+            };
+            let Some(cid) = args.first().and_then(extract_dom_id) else {
+                return Some(StateValue::Bool(false));
+            };
+            Some(StateValue::Bool(with_current_browser(|h| {
+                h.dom.contains(pid, cid)
+            })))
+        }
+        ("Document" | "Element" | "DocumentFragment", "appendChild") => {
+            let Some(pid) = el_id_opt else {
+                return Some(StateValue::Null);
+            };
+            let child = args.first().cloned().unwrap_or(StateValue::Null);
+            let Some(cid) = extract_dom_id(&child) else {
+                return Some(StateValue::Null);
+            };
+            with_current_browser(|h| {
+                if let Ok(evs) = h.dom.append_child(pid, cid) {
+                    h.record_dom_mutations(evs);
+                }
+            });
+            Some(child)
+        }
+        ("Document" | "Element" | "DocumentFragment", "insertBefore") => {
+            let Some(pid) = el_id_opt else {
+                return Some(StateValue::Null);
+            };
+            let child = args.first().cloned().unwrap_or(StateValue::Null);
+            let Some(cid) = extract_dom_id(&child) else {
+                return Some(StateValue::Null);
+            };
+            let ref_id = args.get(1).and_then(extract_dom_id);
+            with_current_browser(|h| {
+                if let Ok(evs) = h.dom.insert_before(pid, cid, ref_id) {
+                    h.record_dom_mutations(evs);
+                }
+            });
+            Some(child)
+        }
+        ("Document" | "Element" | "DocumentFragment", "removeChild") => {
+            let Some(pid) = el_id_opt else {
+                return Some(StateValue::Null);
+            };
+            let child = args.first().cloned().unwrap_or(StateValue::Null);
+            let Some(cid) = extract_dom_id(&child) else {
+                return Some(StateValue::Null);
+            };
+            with_current_browser(|h| {
+                if let Ok(evs) = h.dom.remove_child(pid, cid) {
+                    h.record_dom_mutations(evs);
+                }
+            });
+            Some(child)
+        }
+        ("Element" | "Text", "remove") => {
+            if let Some(eid) = el_id_opt {
+                with_current_browser(|h| {
+                    let evs = h.dom.remove_node(eid);
+                    h.record_dom_mutations(evs);
+                });
+            }
+            Some(StateValue::Null)
+        }
+        ("Element", "setAttribute") => {
+            let Some(eid) = el_id_opt else {
+                return Some(StateValue::Null);
+            };
+            let k = args.first().map(StateValue::display).unwrap_or_default();
+            let v = args.get(1).map(StateValue::display).unwrap_or_default();
+            with_current_browser(|h| {
+                if let Some(ev) = h.dom.set_attribute(eid, &k, &v) {
+                    h.record_dom_mutations(vec![ev]);
+                }
+            });
+            Some(StateValue::Null)
+        }
+        ("Element", "getAttribute") => {
+            let Some(eid) = el_id_opt else {
+                return Some(StateValue::Null);
+            };
+            let k = args.first().map(StateValue::display).unwrap_or_default();
+            Some(with_current_browser(|h| {
+                h.dom
+                    .get_attribute(eid, &k)
+                    .map(StateValue::Text)
+                    .unwrap_or(StateValue::Null)
+            }))
+        }
+        ("Element", "hasAttribute") => {
+            let Some(eid) = el_id_opt else {
+                return Some(StateValue::Bool(false));
+            };
+            let k = args.first().map(StateValue::display).unwrap_or_default();
+            Some(StateValue::Bool(with_current_browser(|h| {
+                h.dom.has_attribute(eid, &k)
+            })))
+        }
+        ("Element", "removeAttribute") => {
+            let Some(eid) = el_id_opt else {
+                return Some(StateValue::Null);
+            };
+            let k = args.first().map(StateValue::display).unwrap_or_default();
+            with_current_browser(|h| {
+                if let Some(ev) = h.dom.remove_attribute(eid, &k) {
+                    h.record_dom_mutations(vec![ev]);
+                }
+            });
+            Some(StateValue::Null)
+        }
+        ("Element", "focus") => {
+            if let Some(eid) = el_id_opt {
+                with_current_browser(|h| {
+                    h.dom.focus(eid);
+                });
+            }
+            Some(StateValue::Null)
+        }
+        ("Element", "blur") => {
+            if let Some(eid) = el_id_opt {
+                with_current_browser(|h| {
+                    h.dom.blur(eid);
+                });
+            }
+            Some(StateValue::Null)
+        }
+        ("Element", "matches") => {
+            let Some(eid) = el_id_opt else {
+                return Some(StateValue::Bool(false));
+            };
+            let sel = args.first().map(StateValue::display).unwrap_or_default();
+            Some(StateValue::Bool(with_current_browser(|h| {
+                h.dom.query_selector_all(DOC_ID, &sel).contains(&eid)
+            })))
+        }
+        ("Element", "closest") => {
+            let Some(eid) = el_id_opt else {
+                return Some(StateValue::Null);
+            };
+            let sel = args.first().map(StateValue::display).unwrap_or_default();
+            Some(with_current_browser(|h| {
+                let matched = h.dom.query_selector_all(DOC_ID, &sel);
+                for aid in h.dom.ancestor_chain(eid) {
+                    if matched.contains(&aid) {
+                        return h.dom.handle(aid);
+                    }
+                }
+                StateValue::Null
+            }))
+        }
+        ("Document" | "Element" | "Text", "addEventListener") => {
+            if let Some(eid) = el_id_opt {
+                let ev_name = args.first().map(StateValue::display).unwrap_or_default();
+                let cb = args.get(1).cloned().unwrap_or(StateValue::Null);
+                with_current_browser(|h| h.dom.add_event_listener(eid, &ev_name, cb));
+            }
+            Some(StateValue::Null)
+        }
+        ("Document" | "Element" | "Text", "removeEventListener") => {
+            if let Some(eid) = el_id_opt {
+                let ev_name = args.first().map(StateValue::display).unwrap_or_default();
+                let cb = args.get(1).unwrap_or(&StateValue::Null);
+                with_current_browser(|h| h.dom.remove_event_listener(eid, &ev_name, cb));
+            }
+            Some(StateValue::Null)
+        }
+        (
+            "DOMTokenList",
+            op @ ("add" | "remove" | "toggle" | "contains" | "replace" | "item" | "toString"),
+        ) => {
+            let Some(eid) = el_id_opt else {
+                return Some(StateValue::Null);
+            };
+            Some(with_current_browser(|h| {
+                let (ret, ev) = h.dom.class_list_op(eid, op, args);
+                if let Some(m) = ev {
+                    h.record_dom_mutations(vec![m]);
+                }
+                ret
+            }))
+        }
         ("CSSStyleDeclaration", "getPropertyValue") => {
             let prop = args.first().map(StateValue::display).unwrap_or_default();
+            if let Some(eid) = el_id_opt {
+                let live = with_current_browser(|h| h.dom.style_get(eid, &prop));
+                if !live.is_empty() {
+                    return Some(StateValue::Text(live));
+                }
+            }
             if let StateValue::Object(m) = recv {
                 if let Some(v) = m.get(&prop) {
                     return Some(StateValue::Text(v.display()));
@@ -1296,6 +1925,54 @@ pub fn aot_browser_method(
                 }
             }
             Some(StateValue::Text(String::new()))
+        }
+        ("CSSStyleDeclaration", "setProperty") => {
+            if let Some(eid) = el_id_opt {
+                let prop = args.first().map(StateValue::display).unwrap_or_default();
+                let val = args.get(1).map(StateValue::display).unwrap_or_default();
+                with_current_browser(|h| {
+                    if let Some(ev) = h.dom.style_set(eid, &prop, &val) {
+                        h.record_dom_mutations(vec![ev]);
+                    }
+                });
+            }
+            Some(StateValue::Null)
+        }
+        ("CSSStyleDeclaration", "removeProperty") => {
+            if let Some(eid) = el_id_opt {
+                let prop = args.first().map(StateValue::display).unwrap_or_default();
+                let prev = with_current_browser(|h| {
+                    let old = h.dom.style_get(eid, &prop);
+                    if let Some(ev) = h.dom.style_remove(eid, &prop) {
+                        h.record_dom_mutations(vec![ev]);
+                    }
+                    old
+                });
+                return Some(StateValue::Text(prev));
+            }
+            Some(StateValue::Text(String::new()))
+        }
+        ("MutationObserver", "observe") => {
+            let obs_id = recv.get_prop("__obs_id").as_i64();
+            let target_id = args.first().and_then(extract_dom_id);
+            let opts = args.get(1).unwrap_or(&StateValue::Null);
+            if let Some(tid) = target_id {
+                with_current_browser(|h| {
+                    let _ = h.mutation_observers.observe(obs_id, tid, opts);
+                });
+            }
+            Some(StateValue::Null)
+        }
+        ("MutationObserver", "disconnect") => {
+            let obs_id = recv.get_prop("__obs_id").as_i64();
+            with_current_browser(|h| h.mutation_observers.disconnect(obs_id));
+            Some(StateValue::Null)
+        }
+        ("MutationObserver", "takeRecords") => {
+            let obs_id = recv.get_prop("__obs_id").as_i64();
+            Some(StateValue::Array(with_current_browser(|h| {
+                h.mutation_observers.take_records(obs_id)
+            })))
         }
         ("MediaQueryList", "addEventListener" | "addListener") => {
             let mql_id = recv.get_prop("__pn_mql_id").as_i64();
@@ -1361,8 +2038,324 @@ pub fn aot_browser_method(
                 h.intersection_observer_take_records(obs_id)
             }))
         }
+        ("Selection", "removeAllRanges" | "empty") => Some(StateValue::Null),
+        ("Selection", "toString") => Some(StateValue::Text(recv.get_prop("__text").display())),
         _ => None,
     }
+}
+
+/// Resolves live DOM / CSSStyleDeclaration / DOMTokenList property reads against `BrowserHost`.
+pub fn aot_browser_prop(recv: &StateValue, prop: &str) -> Option<StateValue> {
+    let ty = recv.get_prop("__type").display();
+    let eid_opt = extract_dom_id(recv);
+    match ty.as_str() {
+        "Window" => Some(aot_window_prop(prop)),
+        "Document" => match prop {
+            "body" | "documentElement" | "head" | "activeElement" | "nodeType" | "nodeName" => {
+                Some(aot_document_prop(prop))
+            }
+            _ => None,
+        },
+        "DOMStringMap" => {
+            let eid = eid_opt?;
+            let attr = format!("data-{}", camel_to_kebab(prop));
+            with_current_browser(|h| {
+                Some(
+                    h.dom
+                        .get_attribute(eid, &attr)
+                        .map(StateValue::Text)
+                        .unwrap_or(StateValue::Null),
+                )
+            })
+        }
+        "DOMTokenList" => {
+            let eid = eid_opt?;
+            with_current_browser(|h| {
+                let n = h.dom.node(eid)?;
+                match prop {
+                    "length" => Some(StateValue::Int(n.class_list.len() as i64)),
+                    "value" => Some(StateValue::Text(n.class_list.join(" "))),
+                    _ => None,
+                }
+            })
+        }
+        "CSSStyleDeclaration" => {
+            let eid = eid_opt?;
+            with_current_browser(|h| {
+                if h.dom.node(eid).is_some() {
+                    let v = h.dom.style_get(eid, prop);
+                    if !v.is_empty() {
+                        return Some(StateValue::Text(v));
+                    }
+                    if let StateValue::Object(m) = recv {
+                        if let Some(existing) = m.get(prop) {
+                            return Some(existing.clone());
+                        }
+                    }
+                    return Some(StateValue::Text(String::new()));
+                }
+                None
+            })
+        }
+        "Element" | "Text" | "DocumentFragment" => {
+            let eid = eid_opt?;
+            match prop {
+                "isConnected" => Some(StateValue::Bool(with_current_browser(|h| {
+                    h.dom.is_connected(eid)
+                }))),
+                "ownerDocument" => Some(aot_document_handle()),
+                "classList" => Some(StateValue::Object(BTreeMap::from([
+                    ("__type".into(), StateValue::Text("DOMTokenList".into())),
+                    ("__el_id".into(), StateValue::Int(eid)),
+                ]))),
+                "style" => Some(StateValue::Object(BTreeMap::from([
+                    (
+                        "__type".into(),
+                        StateValue::Text("CSSStyleDeclaration".into()),
+                    ),
+                    ("__el_id".into(), StateValue::Int(eid)),
+                ]))),
+                "dataset" => Some(StateValue::Object(BTreeMap::from([
+                    ("__type".into(), StateValue::Text("DOMStringMap".into())),
+                    ("__el_id".into(), StateValue::Int(eid)),
+                ]))),
+                "src" | "type" => with_current_browser(|h| {
+                    Some(
+                        h.dom
+                            .get_attribute(eid, prop)
+                            .map(StateValue::Text)
+                            .unwrap_or(StateValue::Text(String::new())),
+                    )
+                }),
+                "async" => with_current_browser(|h| {
+                    Some(StateValue::Bool(
+                        h.dom
+                            .get_attribute(eid, "async")
+                            .is_some_and(|v| v == "true"),
+                    ))
+                }),
+                "id" => with_current_browser(|h| {
+                    h.dom
+                        .node(eid)
+                        .map(|n| StateValue::Text(n.dom_id_attr.clone().unwrap_or_default()))
+                }),
+                "className" => with_current_browser(|h| {
+                    h.dom
+                        .node(eid)
+                        .map(|n| StateValue::Text(n.class_list.join(" ")))
+                }),
+                "textContent" | "innerText" => Some(StateValue::Text(with_current_browser(|h| {
+                    h.dom.get_text_content(eid)
+                }))),
+                "parentNode" | "parentElement" => with_current_browser(|h| {
+                    Some(
+                        h.dom
+                            .node(eid)
+                            .and_then(|n| n.parent)
+                            .map(|pid| h.dom.handle(pid))
+                            .unwrap_or(StateValue::Null),
+                    )
+                }),
+                "children" | "childNodes" => with_current_browser(|h| {
+                    let list = h
+                        .dom
+                        .node(eid)
+                        .map(|n| {
+                            n.children
+                                .iter()
+                                .filter(|cid| {
+                                    prop == "childNodes"
+                                        || h.dom.node(**cid).is_some_and(|c| c.node_type == 1)
+                                })
+                                .map(|cid| h.dom.handle(*cid))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    Some(StateValue::Array(list))
+                }),
+                "firstChild" => with_current_browser(|h| {
+                    Some(
+                        h.dom
+                            .node(eid)
+                            .and_then(|n| n.children.first().copied())
+                            .map(|cid| h.dom.handle(cid))
+                            .unwrap_or(StateValue::Null),
+                    )
+                }),
+                "lastChild" => with_current_browser(|h| {
+                    Some(
+                        h.dom
+                            .node(eid)
+                            .and_then(|n| n.children.last().copied())
+                            .map(|cid| h.dom.handle(cid))
+                            .unwrap_or(StateValue::Null),
+                    )
+                }),
+                "nextSibling" => with_current_browser(|h| {
+                    let pid = h.dom.node(eid).and_then(|n| n.parent);
+                    let res = pid
+                        .and_then(|p| h.dom.node(p))
+                        .and_then(|pnode| {
+                            pnode
+                                .children
+                                .iter()
+                                .position(|c| *c == eid)
+                                .and_then(|i| pnode.children.get(i + 1).copied())
+                        })
+                        .map(|cid| h.dom.handle(cid))
+                        .unwrap_or(StateValue::Null);
+                    Some(res)
+                }),
+                "previousSibling" => with_current_browser(|h| {
+                    let pid = h.dom.node(eid).and_then(|n| n.parent);
+                    let res = pid
+                        .and_then(|p| h.dom.node(p))
+                        .and_then(|pnode| {
+                            pnode.children.iter().position(|c| *c == eid).and_then(|i| {
+                                i.checked_sub(1)
+                                    .and_then(|j| pnode.children.get(j).copied())
+                            })
+                        })
+                        .map(|cid| h.dom.handle(cid))
+                        .unwrap_or(StateValue::Null);
+                    Some(res)
+                }),
+                "offsetWidth" | "clientWidth" => {
+                    Some(aot_get_bounding_client_rect(recv).get_prop("width"))
+                }
+                "offsetHeight" | "clientHeight" => {
+                    Some(aot_get_bounding_client_rect(recv).get_prop("height"))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Applies live property writes on `Element` / `Text` / `CSSStyleDeclaration` inside `BrowserHost`.
+pub fn aot_browser_set_prop(recv: &StateValue, prop: &str, val: &StateValue) -> bool {
+    let ty = recv.get_prop("__type").display();
+    let Some(eid) = extract_dom_id(recv) else {
+        return false;
+    };
+    match ty.as_str() {
+        "CSSStyleDeclaration" => {
+            let v = if matches!(val, StateValue::Null) {
+                String::new()
+            } else {
+                val.display()
+            };
+            with_current_browser(|h| {
+                if let Some(ev) = h.dom.style_set(eid, prop, &v) {
+                    h.record_dom_mutations(vec![ev]);
+                }
+            });
+            true
+        }
+        "DOMStringMap" => {
+            let attr = format!("data-{}", camel_to_kebab(prop));
+            let s = val.display();
+            with_current_browser(|h| {
+                if let Some(ev) = h.dom.set_attribute(eid, &attr, &s) {
+                    h.record_dom_mutations(vec![ev]);
+                }
+            });
+            true
+        }
+        "Element" | "Text" => match prop {
+            "id" => {
+                let s = val.display();
+                with_current_browser(|h| {
+                    if let Some(ev) = h.dom.set_attribute(eid, "id", &s) {
+                        h.record_dom_mutations(vec![ev]);
+                    }
+                });
+                true
+            }
+            "src" | "type" => {
+                let s = val.display();
+                with_current_browser(|h| {
+                    if let Some(ev) = h.dom.set_attribute(eid, prop, &s) {
+                        h.record_dom_mutations(vec![ev]);
+                    }
+                });
+                true
+            }
+            "async" => {
+                let s = if val.as_bool() { "true" } else { "false" };
+                with_current_browser(|h| {
+                    if let Some(ev) = h.dom.set_attribute(eid, "async", s) {
+                        h.record_dom_mutations(vec![ev]);
+                    }
+                });
+                true
+            }
+            "onload" | "onerror" => {
+                let key = if prop == "onload" {
+                    "__pn_onload"
+                } else {
+                    "__pn_onerror"
+                };
+                with_current_browser(|h| {
+                    h.dom.add_event_listener(eid, key, val.clone());
+                });
+                true
+            }
+            "className" => {
+                let s = val.display();
+                with_current_browser(|h| {
+                    if let Some(ev) = h.dom.set_attribute(eid, "class", &s) {
+                        h.record_dom_mutations(vec![ev]);
+                    }
+                });
+                true
+            }
+            "textContent" | "innerText" => {
+                let s = if matches!(val, StateValue::Null) {
+                    String::new()
+                } else {
+                    val.display()
+                };
+                with_current_browser(|h| {
+                    let evs = h.dom.set_text_content(eid, &s);
+                    h.record_dom_mutations(evs);
+                });
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn aot_browser_set_nested_prop(recv: &StateValue, path: &[&str], val: &StateValue) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut cur = recv.clone();
+    for &seg in &path[..path.len() - 1] {
+        let Some(next) = aot_browser_prop(&cur, seg) else {
+            return false;
+        };
+        cur = next;
+    }
+    aot_browser_set_prop(&cur, path[path.len() - 1], val)
+}
+
+fn camel_to_kebab(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for (idx, ch) in s.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn kebab_to_camel(s: &str) -> String {
@@ -1515,5 +2508,76 @@ mod tests {
                 .get_prop("width"),
             StateValue::Float(480.0)
         );
+    }
+
+    static MO_TEST_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static MO_LAST_LEN: AtomicUsize = AtomicUsize::new(0);
+
+    fn mo_dispatcher(fn_id: usize, args: &[StateValue]) -> StateValue {
+        if fn_id == 99 {
+            MO_TEST_COUNT.fetch_add(1, Ordering::SeqCst);
+            let records = args.first().map(|v| v.items().len()).unwrap_or(0);
+            MO_LAST_LEN.store(records, Ordering::SeqCst);
+        }
+        StateValue::Null
+    }
+
+    #[test]
+    fn mutation_observer_batches_async_microtasks_and_tracks_live_closure_roots() {
+        MO_TEST_COUNT.store(0, Ordering::SeqCst);
+        MO_LAST_LEN.store(0, Ordering::SeqCst);
+
+        let host = Arc::new(Mutex::new(BrowserHost::new()));
+        host.lock().unwrap().set_dispatcher(Some(mo_dispatcher));
+        let _scope = BrowserContextScope::enter(Arc::clone(&host));
+
+        let doc = aot_document_handle();
+        let body = aot_browser_prop(&doc, "body").unwrap();
+        let el = aot_document_create_element(&StateValue::Text("section".into()));
+        let mo = aot_new_mutation_observer(&StateValue::Text("__ping_fn__:99".into()));
+
+        aot_browser_method(
+            &mo,
+            "observe",
+            &[
+                body.clone(),
+                StateValue::Object(BTreeMap::from([
+                    ("childList".into(), StateValue::Bool(true)),
+                    ("attributes".into(), StateValue::Bool(true)),
+                    ("subtree".into(), StateValue::Bool(true)),
+                ])),
+            ],
+        );
+
+        aot_browser_method(&body, "appendChild", std::slice::from_ref(&el));
+        aot_browser_method(
+            &el,
+            "setAttribute",
+            &[
+                StateValue::Text("data-state".into()),
+                StateValue::Text("open".into()),
+            ],
+        );
+        let style_obj = aot_browser_prop(&el, "style").unwrap();
+        aot_browser_set_prop(&style_obj, "width", &StateValue::Text("320px".into()));
+
+        // Mutations are queued synchronously and NOT delivered until microtask flush.
+        assert_eq!(MO_TEST_COUNT.load(Ordering::SeqCst), 0);
+        assert!(aot_live_fn_ids().contains(&99));
+
+        let flushed = aot_flush_microtasks().as_i64();
+        assert_eq!(flushed, 1);
+        assert_eq!(MO_TEST_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(MO_LAST_LEN.load(Ordering::SeqCst), 3);
+
+        // Rect reflects inline style + live connected element.
+        assert_eq!(
+            aot_get_bounding_client_rect(&el).get_prop("width"),
+            StateValue::Float(320.0)
+        );
+
+        // Disconnecting clears observer registrations and releases live closure root.
+        aot_browser_method(&mo, "disconnect", &[]);
+        assert!(!aot_live_fn_ids().contains(&99));
     }
 }

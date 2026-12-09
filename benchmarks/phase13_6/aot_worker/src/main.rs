@@ -162,7 +162,11 @@ fn count_portals(node: &pingnative_runtime::RenderNode) -> usize {
 }
 
 fn find_click_center(layout: &LayoutNode, needle: &str) -> Option<(f32, f32)> {
-    if layout.text.as_deref().is_some_and(|t| t.contains(needle)) && layout.on_click.is_some() {
+    let text_match = layout.text.as_deref().is_some_and(|t| t.contains(needle));
+    let id_match = layout.dom_id.as_deref() == Some(needle);
+    if (id_match && (layout.on_click.is_some() || layout.tag == "input"))
+        || (text_match && layout.on_click.is_some())
+    {
         return Some((
             layout.rect.x + layout.rect.width * 0.5,
             layout.rect.y + layout.rect.height * 0.5,
@@ -182,6 +186,16 @@ fn main() {
     for act in actions_raw.split(',').filter(|s| !s.is_empty()) {
         if act == "step_frame" {
             let _ = engine.step_frame(16.67, 16);
+        } else if act == "flush_microtasks" {
+            let _ = engine.flush_microtasks();
+        } else if let Some(txt) = act.strip_prefix("type:") {
+            let _ = engine.text_input(txt);
+        } else if let Some(sc) = act.strip_prefix("scroll:") {
+            if let Ok(dy) = sc.parse::<f32>() {
+                let _ = engine.scroll_by(dy);
+            }
+        } else if act == "tab" {
+            let _ = engine.key_down("Tab");
         } else if let Some(sz) = act.strip_prefix("resize:") {
             let parts: Vec<&str> = sz.split('x').collect();
             if parts.len() == 2 {
@@ -204,16 +218,23 @@ fn main() {
     collect_texts(engine.host.tree(), &mut texts);
     let portals = count_portals(engine.host.tree());
     let a11y = ErasedEngine::accessibility_json(&engine);
-    let (vp_w, vp_h) = {
+    let (vp_w, vp_h, dom_nodes, mo_count) = {
         let b = engine.host.state.browser.lock().unwrap();
-        (b.viewport.width, b.viewport.height)
+        (
+            b.viewport.width,
+            b.viewport.height,
+            b.dom.node_count(),
+            b.mutation_observers.observer_count(),
+        )
     };
     let j_texts: Vec<String> = texts.iter().map(|s| esc(s)).collect();
     println!(
-        "{{\"ok\":true,\"evaluatorExcluded\":true,\"portals\":{},\"vpW\":{},\"vpH\":{},\"texts\":[{}],\"a11y\":{}}}",
+        "{{\"ok\":true,\"evaluatorExcluded\":true,\"portals\":{},\"vpW\":{},\"vpH\":{},\"domNodes\":{},\"moCount\":{},\"texts\":[{}],\"a11y\":{}}}",
         portals,
         vp_w,
         vp_h,
+        dom_nodes,
+        mo_count,
         j_texts.join(","),
         a11y
     );

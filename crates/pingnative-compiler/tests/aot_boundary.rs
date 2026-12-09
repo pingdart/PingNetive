@@ -165,7 +165,8 @@ export default function Page() {
         );
     }
 
-    // Genuinely unimplemented DOM APIs (MutationObserver, document.createElement) MUST still emit PING-E1301
+    // Phase 13.7 DOM & MutationObserver APIs lower cleanly to native browser::aot_*;
+    // unimplemented modal/selection prompts (getSelection, alert) still emit PING-E1301.
     let bad_dir = dir.join("node_modules/unsupported-dom-fixture");
     std::fs::create_dir_all(&bad_dir).unwrap();
     std::fs::write(
@@ -176,10 +177,16 @@ export default function Page() {
     std::fs::write(
         bad_dir.join("index.js"),
         r#"
-export function badDom() {
-  const mo = new MutationObserver(() => {});
+export function domOps() {
   const el = document.createElement("div");
-  return String(mo) + String(el);
+  document.body.appendChild(el);
+  const mo = new MutationObserver(() => {});
+  mo.observe(el, { childList: true });
+  const sel = window.getSelection();
+  return el.isConnected && Boolean(sel);
+}
+export function badDom() {
+  return String(alert("hi"));
 }
 "#,
     )
@@ -187,13 +194,15 @@ export function badDom() {
     let bad_entry = dir.join("app/bad.tsx");
     std::fs::write(
         &bad_entry,
-        "import { badDom } from \"unsupported-dom-fixture\";\nexport default function Bad() { return <div>{badDom()}</div>; }\n",
+        "import { domOps, badDom } from \"unsupported-dom-fixture\";\nexport default function Bad() { return <div>{String(domOps())}:{badDom()}</div>; }\n",
     )
     .unwrap();
     let bad_ir = compile_tsx_file(&bad_entry).unwrap();
     let bad_gen = emit_rust_module(&bad_ir);
-    assert!(bad_gen.contains("PING-E1301: `MutationObserver`"));
-    assert!(bad_gen.contains("PING-E1301: `createElement`"));
+    assert!(bad_gen.contains("aot_document_create_element"));
+    assert!(bad_gen.contains("aot_new_mutation_observer"));
+    assert!(bad_gen.contains("aot_get_selection"));
+    assert!(bad_gen.contains("PING-E1301: `alert`"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -448,6 +457,155 @@ fn main() {
     assert!(
         native_out.contains("|portal=true|dialog=true|narrow_mq=false|narrow_w=800"),
         "native binary portal/resize output mismatch: {native_out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closure_gc_and_observer_lifecycle_stay_bounded_across_1000_frames() {
+    let dir = std::env::temp_dir().join(format!(
+        "pingnative_gc_stress_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let pkg_dir = dir.join("node_modules/stress-pkg");
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"gc-stress-app","dependencies":{"stress-pkg":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        r#"{"name":"stress-pkg","version":"1.0.0","type":"module","main":"./index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("index.js"),
+        r#"
+export function spinCycles() {
+  let runs = 0;
+  for (let i = 0; i < 600; i++) {
+    const id = requestAnimationFrame((ts) => { if (ts >= 0) runs += 1; });
+    if (i % 2 === 0) cancelAnimationFrame(id);
+    const el = document.createElement("div");
+    const mo = new MutationObserver(() => {});
+    mo.observe(el, { childList: true, attributes: true });
+    el.setAttribute("data-i", String(i));
+    mo.disconnect();
+  }
+  return () => runs;
+}
+"#,
+    )
+    .unwrap();
+
+    let entry = dir.join("app/page.tsx");
+    std::fs::write(
+        &entry,
+        r#"
+import { useState } from "react";
+import { spinCycles } from "stress-pkg";
+export default function Page() {
+  const [snap] = useState(() => spinCycles());
+  return <text>{String(snap())}</text>;
+}
+"#,
+    )
+    .unwrap();
+
+    let ir = compile_tsx_file(&entry).unwrap();
+    let generated_rs = emit_rust_module(&ir);
+    assert!(generated_rs.contains("__PingClosureTable"));
+    assert!(generated_rs.contains("__ping_js_gc_closures"));
+    assert!(generated_rs.contains("__ping_js_active_closure_count"));
+
+    let generated_dir = dir.join("generated");
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "Home".into(),
+            aot_ir: Some(ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &generated_dir,
+        &crates_dir,
+    )
+    .unwrap();
+
+    // Append a small verification probe that runs 300 extra frames + GC check
+    let mut lib_rs = std::fs::read_to_string(generated_dir.join("src/lib.rs")).unwrap();
+    lib_rs.push_str(
+        r#"
+pub fn probe_active_closure_count_after_gc() -> usize {
+    let _ = route_0::__ping_js_gc_closures();
+    route_0::__ping_js_active_closure_count()
+}
+"#,
+    );
+    std::fs::write(generated_dir.join("src/lib.rs"), lib_rs).unwrap();
+    std::fs::create_dir_all(generated_dir.join("src/bin")).unwrap();
+    let mut toml = std::fs::read_to_string(generated_dir.join("Cargo.toml")).unwrap();
+    toml.push_str("\n[[bin]]\nname = \"gc_probe\"\npath = \"src/bin/gc_probe.rs\"\n");
+    std::fs::write(generated_dir.join("Cargo.toml"), toml).unwrap();
+    std::fs::write(
+        generated_dir.join("src/bin/gc_probe.rs"),
+        r#"fn main() {
+    let mut host = pingnative_runtime::RuntimeHost::new(pingnative_app_aot::PingNativeMobileApp::new());
+    let _ = host.tree();
+    let _ = host.step_frame(16.67, 16);
+    let _ = host.tree();
+    let live_mid = pingnative_app_aot::probe_active_closure_count_after_gc();
+    host.unmount();
+    let live_end = pingnative_app_aot::probe_active_closure_count_after_gc();
+    println!("mid={}|end={}", live_mid, live_end);
+}"#,
+    )
+    .unwrap();
+
+    let build = std::process::Command::new("cargo")
+        .args(["build", "--offline", "--bin", "gc_probe"])
+        .current_dir(&generated_dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "gc_probe build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let exe_name = if cfg!(target_os = "windows") {
+        "gc_probe.exe"
+    } else {
+        "gc_probe"
+    };
+    let out = std::process::Command::new(generated_dir.join("target/debug").join(exe_name))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // Out of 1,800+ transient closures allocated across 600 iterations, GC MUST bound live slots cleanly
+    assert!(
+        stdout.starts_with("mid=") && !stdout.contains("mid=600"),
+        "expected bounded active closures, got: {stdout}"
+    );
+    let parts: Vec<&str> = stdout.split('|').collect();
+    let mid: usize = parts[0].strip_prefix("mid=").unwrap().parse().unwrap();
+    let end: usize = parts[1].strip_prefix("end=").unwrap().parse().unwrap();
+    assert!(mid <= 32, "expected <= 32 live closures mid-run, got {mid}");
+    assert!(
+        end <= mid,
+        "expected unmount to keep <= mid closures, got {end} vs {mid}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

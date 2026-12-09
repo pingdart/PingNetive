@@ -9,7 +9,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static uint64_t pn_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return 0;
+}
 
 typedef struct {
     void *ctx;
@@ -917,9 +926,11 @@ static int pn_try_run_wayland(const char *title, int32_t width, int32_t height, 
 
     if (cb.on_resize) cb.on_resize(cb.ctx, (float)st.cur_w, (float)st.cur_h, scale);
 
-    uint64_t elapsed_ms = 0;
+    uint64_t start_ms = pn_monotonic_ms();
     st.dirty = 1;
     while (!st.closed) {
+        uint64_t elapsed_ms = pn_monotonic_ms() - start_ms;
+        if (smoke_exit_ms > 0 && elapsed_ms >= smoke_exit_ms) break;
         wl_display_roundtrip(st.display);
         wl_display_dispatch_pending(st.display);
         if (cb.on_poll_reload && cb.on_poll_reload(cb.ctx)) st.dirty = 1;
@@ -968,9 +979,8 @@ static int pn_try_run_wayland(const char *title, int32_t width, int32_t height, 
             if (wl_display_flush) wl_display_flush(st.display);
             st.dirty = 0;
         }
-        if (smoke_exit_ms > 0 && elapsed_ms >= smoke_exit_ms) break;
+        if (smoke_exit_ms > 0 && (pn_monotonic_ms() - start_ms) >= smoke_exit_ms) break;
         usleep(16000);
-        elapsed_ms += 16;
     }
 
     if (st.xkb_state && st.xkb_state_unref) st.xkb_state_unref(st.xkb_state);
@@ -1105,6 +1115,7 @@ int32_t pn_linux_run_window(
         int (*XFlush)(void *) = dlsym(xlib, "XFlush");
         int (*XLookupString)(void *, char *, int, unsigned long *, void *) = dlsym(xlib, "XLookupString");
         void *(*XOpenIM)(void *, void *, char *, char *) = dlsym(xlib, "XOpenIM");
+        char *(*XSetLocaleModifiers)(const char *) = dlsym(xlib, "XSetLocaleModifiers");
         int (*XCloseIM)(void *) = dlsym(xlib, "XCloseIM");
         void *(*XCreateIC)(void *, ...) = dlsym(xlib, "XCreateIC");
         void (*XDestroyIC)(void *) = dlsym(xlib, "XDestroyIC");
@@ -1128,6 +1139,7 @@ int32_t pn_linux_run_window(
             unsigned long wm_delete = XInternAtom ? XInternAtom(dpy, "WM_DELETE_WINDOW", 0) : 0;
             if (wm_delete && XSetWMProtocols) XSetWMProtocols(dpy, win, &wm_delete, 1);
 
+            if (XSetLocaleModifiers) XSetLocaleModifiers("@im=none");
             void *xim = XOpenIM ? XOpenIM(dpy, NULL, NULL, NULL) : NULL;
             void *xic = (xim && XCreateIC)
                 ? XCreateIC(xim, "inputStyle", 0x0400 | 0x0008 /* XIMPreeditNothing | XIMStatusNothing */, "clientWindow", win, "focusWindow", win, NULL)
@@ -1154,10 +1166,15 @@ int32_t pn_linux_run_window(
                 if (XFlush) XFlush(dpy);
             }
 
-            uint64_t elapsed_ms = 0;
+            uint64_t start_ms = pn_monotonic_ms();
             int running = 1;
             while (running) {
-                while (XPending && XPending(dpy) > 0) {
+                if (smoke_exit_ms > 0 && (pn_monotonic_ms() - start_ms) >= smoke_exit_ms) {
+                    running = 0;
+                    break;
+                }
+                int ev_budget = 64;
+                while (ev_budget-- > 0 && XPending && XPending(dpy) > 0) {
                     PnXEvent ev;
                     memset(&ev, 0, sizeof(ev));
                     XNextEvent(dpy, &ev);
@@ -1244,12 +1261,11 @@ int32_t pn_linux_run_window(
                         if (XFlush) XFlush(dpy);
                     }
                 }
-                if (smoke_exit_ms > 0 && elapsed_ms >= smoke_exit_ms) {
+                if (smoke_exit_ms > 0 && (pn_monotonic_ms() - start_ms) >= smoke_exit_ms) {
                     running = 0;
                     break;
                 }
                 usleep(16000);
-                elapsed_ms += 16;
             }
             if (xic && XDestroyIC) XDestroyIC(xic);
             if (xim && XCloseIM) XCloseIM(xim);

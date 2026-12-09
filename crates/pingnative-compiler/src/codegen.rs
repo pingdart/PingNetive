@@ -1913,7 +1913,47 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
                 arg_rs.join(", ")
             )
         }
+        ExprIr::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } if expr_may_be_text(left) || expr_may_be_text(right) => {
+            let lv = emit_expr_value(left, ir);
+            let rv = emit_expr_value(right, ir);
+            format!(
+                "{{ let __al = {lv}; let __ar = {rv}; if matches!(&__al, StateValue::Text(_)) || matches!(&__ar, StateValue::Text(_)) {{ StateValue::Text(format!(\"{{}}{{}}\", __al.display(), __ar.display())) }} else {{ StateValue::Int(__al.as_i64() + __ar.as_i64()) }} }}"
+            )
+        }
         _ => format!("StateValue::Int({})", emit_int_or_bool_expr_top(expr, ir)),
+    }
+}
+
+fn expr_may_be_text(expr: &ExprIr) -> bool {
+    match expr {
+        ExprIr::Literal(StateValue::Text(_))
+        | ExprIr::Template(_)
+        | ExprIr::PropAccess { .. }
+        | ExprIr::IndexAccess { .. }
+        | ExprIr::LocalVar(_)
+        | ExprIr::StringMethod { .. }
+        | ExprIr::EventValue
+        | ExprIr::RandomUuid
+        | ExprIr::StorGet { .. }
+        | ExprIr::OsProp(_)
+        | ExprIr::JsModuleCall { .. }
+        | ExprIr::JsMethodCall { .. }
+        | ExprIr::JsBuiltinCall { .. } => true,
+        ExprIr::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } => expr_may_be_text(left) || expr_may_be_text(right),
+        ExprIr::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => expr_may_be_text(then_expr) || expr_may_be_text(else_expr),
+        _ => false,
     }
 }
 

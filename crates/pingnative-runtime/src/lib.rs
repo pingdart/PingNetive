@@ -1,6 +1,7 @@
 //! PingRuntime: Zero-JS-engine reactive state and RenderNode tree runtime.
 
 pub mod browser;
+pub mod dom;
 pub mod json;
 pub mod native;
 pub mod os;
@@ -403,6 +404,20 @@ impl StateStore {
         }
         self.motions = next_motions;
         changed
+    }
+
+    pub fn collect_live_fn_ids(&self) -> std::collections::HashSet<usize> {
+        let mut out = std::collections::HashSet::new();
+        for v in &self.slots {
+            browser::collect_fn_ids_from_value(v, &mut out);
+        }
+        for v in &self.refs {
+            browser::collect_fn_ids_from_value(v, &mut out);
+        }
+        if let Ok(b) = self.browser.lock() {
+            b.collect_live_fn_ids(&mut out);
+        }
+        out
     }
 
     pub fn native_available(&self, module: &str) -> bool {
@@ -1174,6 +1189,7 @@ impl<A: NativeApp> RuntimeHost<A> {
     pub fn tree(&mut self) -> &RenderNode {
         let _scope =
             browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
+        let _roots = browser::StateRootsScope::enter(self.state.collect_live_fn_ids());
         self.pump_deferred();
         self.app.sync_effects(&mut self.state);
         self.pump_deferred();
@@ -1187,6 +1203,7 @@ impl<A: NativeApp> RuntimeHost<A> {
     pub fn trigger(&mut self, event: EventId) -> bool {
         let _scope =
             browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
+        let _roots = browser::StateRootsScope::enter(self.state.collect_live_fn_ids());
         self.state.begin_batch();
         self.app.dispatch(event, &mut self.state);
         self.pump_deferred();
@@ -1210,6 +1227,7 @@ impl<A: NativeApp> RuntimeHost<A> {
     pub fn step_frame(&mut self, now_ms: f64, dt_ms: u32) -> bool {
         let _scope =
             browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
+        let _roots = browser::StateRootsScope::enter(self.state.collect_live_fn_ids());
         let mut changed = false;
         if browser::step_host_frame(&self.state.browser, now_ms) > 0 {
             self.pump_deferred();
@@ -1235,6 +1253,34 @@ impl<A: NativeApp> RuntimeHost<A> {
             .lock()
             .map(|b| b.pending_raf_count() > 0 || b.pending_callback_count() > 0)
             .unwrap_or(false)
+    }
+
+    pub fn flush_microtasks(&mut self) -> bool {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
+        let _roots = browser::StateRootsScope::enter(self.state.collect_live_fn_ids());
+        if browser::flush_host_microtasks(&self.state.browser) > 0 {
+            self.pump_deferred();
+            self.app.sync_effects(&mut self.state);
+            self.pump_deferred();
+            self.state.dirty = true;
+            self.cached_tree = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn collect_live_fn_ids(&self) -> std::collections::HashSet<usize> {
+        self.state.collect_live_fn_ids()
+    }
+
+    pub fn unmount(&mut self) {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
+        self.app.unmount_effects(&mut self.state);
+        self.state.native.cancel_all_async();
+        self.state.reset_effects();
+        self.cached_tree = None;
     }
 
     pub fn poll_reload(&mut self) -> bool {

@@ -2239,6 +2239,8 @@ fn synthetic_react_module(spec: &str) -> Option<LoadedJsModule> {
         "useCallback",
         "useEffect",
         "useLayoutEffect",
+        "useImperativeHandle",
+        "flushSync",
         "useContext",
         "useId",
         "useSyncExternalStore",
@@ -3956,13 +3958,11 @@ impl<'a> JsParser<'a> {
                 } else {
                     JsExpr::Lit(StateValue::Null)
                 };
-                if let (JsPattern::Ident(n), JsExpr::FnRef(fid)) = (&pat, &init) {
-                    local_fns.insert(n.clone(), *fid);
-                }
-                decls.push(JsStmt::VarDecl { pattern: pat, init });
                 if !self.eat_kind(&JsTokKind::Comma) {
+                    decls.push(JsStmt::VarDecl { pattern: pat, init });
                     break;
                 }
+                decls.push(JsStmt::VarDecl { pattern: pat, init });
             }
             self.skip_semi();
             return Ok(if decls.len() == 1 {
@@ -4715,6 +4715,7 @@ impl<'a> JsParser<'a> {
                         | "Promise"
                         | "ResizeObserver"
                         | "IntersectionObserver"
+                        | "MutationObserver"
                         | "Date"
                         | "Error"
                         | "TypeError"
@@ -5581,7 +5582,9 @@ fn is_callable_val(v: &StateValue) -> bool {
         return true;
     }
     if let StateValue::Object(m) = v {
-        return m.contains_key("__pn_bound_fn") || m.contains_key("__pn_react_dispatch");
+        return m.contains_key("__pn_bound_fn")
+            || m.contains_key("__pn_react_dispatch")
+            || m.contains_key("__pn_forward_ref");
     }
     matches!(v, StateValue::Text(t) if t.starts_with("__pn_builtin:"))
 }
@@ -5598,6 +5601,18 @@ fn invoke_callable_val(
         return eval_js_fn_in_frame(bundle, fid, parent_scope, this_override, args, frame, depth);
     }
     if let StateValue::Object(m) = callee_val {
+        if let Some(render_fn) = m.get("__pn_forward_ref") {
+            let props = args.first().cloned().unwrap_or(StateValue::Null);
+            let fwd_ref = props.get_prop("ref");
+            return invoke_callable_val(
+                bundle,
+                frame,
+                render_fn,
+                this_override,
+                &[props, fwd_ref],
+                depth + 1,
+            );
+        }
         if let Some(StateValue::Int(fid)) = m.get("__pn_bound_fn") {
             let bound_this = m.get("__pn_this").cloned().unwrap_or(StateValue::Null);
             let mut full_args = m
@@ -5784,8 +5799,63 @@ fn invoke_callable_val(
                             StateValue::Null
                         }
                     }
-                    "useCallback" | "forwardRef" | "memo" => {
-                        args.first().cloned().unwrap_or(StateValue::Null)
+                    "useCallback" | "memo" => args.first().cloned().unwrap_or(StateValue::Null),
+                    "forwardRef" => {
+                        let render_fn = args.first().cloned().unwrap_or(StateValue::Null);
+                        let mut wrap = BTreeMap::new();
+                        wrap.insert("__pn_forward_ref".into(), render_fn);
+                        StateValue::Object(wrap)
+                    }
+                    "useImperativeHandle" => {
+                        let ref_arg = args.first().cloned().unwrap_or(StateValue::Null);
+                        let handle_val =
+                            if let Some(create_fn) = args.get(1).filter(|f| is_callable_val(f)) {
+                                invoke_callable_val(
+                                    bundle,
+                                    frame,
+                                    create_fn,
+                                    StateValue::Null,
+                                    &[],
+                                    depth + 1,
+                                )?
+                                .0
+                            } else {
+                                args.get(1).cloned().unwrap_or(StateValue::Null)
+                            };
+                        if is_callable_val(&ref_arg) {
+                            let _ = invoke_callable_val(
+                                bundle,
+                                frame,
+                                &ref_arg,
+                                StateValue::Null,
+                                &[handle_val],
+                                depth + 1,
+                            )?;
+                        } else if matches!(ref_arg, StateValue::Object(_)) {
+                            if let Some(StateValue::Text(ns_k)) = match &ref_arg {
+                                StateValue::Object(m) => m.get("__pn_ref_slot"),
+                                _ => None,
+                            } {
+                                let _ = ns_k;
+                            }
+                            return Ok((handle_val, this_override));
+                        }
+                        StateValue::Null
+                    }
+                    "flushSync" => {
+                        if let Some(cb) = args.first().filter(|v| is_callable_val(v)) {
+                            invoke_callable_val(
+                                bundle,
+                                frame,
+                                cb,
+                                StateValue::Null,
+                                &[],
+                                depth + 1,
+                            )?
+                            .0
+                        } else {
+                            StateValue::Null
+                        }
                     }
                     "useSyncExternalStore" => {
                         if let Some(snap) = args.get(1).filter(|v| is_callable_val(v)) {
@@ -5905,7 +5975,20 @@ fn invoke_callable_val(
                         StateValue::Int(n as i64)
                     }
                     "Children.only" => args.first().cloned().unwrap_or(StateValue::Null),
-                    "useEffect" | "useLayoutEffect" => StateValue::Null,
+                    "useEffect" => StateValue::Null,
+                    "useLayoutEffect" => {
+                        if let Some(cb) = args.first().filter(|v| is_callable_val(v)) {
+                            let _ = invoke_callable_val(
+                                bundle,
+                                frame,
+                                cb,
+                                StateValue::Null,
+                                &[],
+                                depth + 1,
+                            )?;
+                        }
+                        StateValue::Null
+                    }
                     _ => StateValue::Null,
                 };
                 return Ok((res, this_override));
@@ -6127,6 +6210,10 @@ fn invoke_callable_val(
                     m.insert("__observed".into(), StateValue::Array(Vec::new()));
                     StateValue::Object(m)
                 }
+                "MutationObserver" => pingnative_runtime::browser::aot_new_mutation_observer(
+                    args.first().unwrap_or(&StateValue::Null),
+                ),
+                "getSelection" => pingnative_runtime::browser::aot_get_selection(),
                 other => {
                     if let Some(m) = other.strip_prefix("Reflect.") {
                         js_reflect_call(m, args)
@@ -6881,6 +6968,8 @@ fn js_global_this_obj() -> StateValue {
         "Promise",
         "ResizeObserver",
         "IntersectionObserver",
+        "MutationObserver",
+        "getSelection",
         "requestAnimationFrame",
         "cancelAnimationFrame",
         "matchMedia",
@@ -7013,6 +7102,8 @@ fn js_global_var(name: &str) -> StateValue {
         | "Promise"
         | "ResizeObserver"
         | "IntersectionObserver"
+        | "MutationObserver"
+        | "getSelection"
         | "requestAnimationFrame"
         | "cancelAnimationFrame"
         | "matchMedia"
@@ -7028,6 +7119,7 @@ fn js_global_var(name: &str) -> StateValue {
         | "parseFloat"
         | "isNaN"
         | "isFinite" => StateValue::Text(format!("__pn_builtin:{name}")),
+        "document" => pingnative_runtime::browser::aot_document_handle(),
         _ => StateValue::Null,
     }
 }
@@ -7410,6 +7502,9 @@ fn eval_js_expr_inner(
                 }
             }
             let tgt = eval_js_expr_in(target, bundle, frame)?;
+            if let Some(bv) = pingnative_runtime::browser::aot_browser_prop(&tgt, prop) {
+                return Ok(bv);
+            }
             if matches!(tgt, StateValue::Null) {
                 return Ok(StateValue::Null);
             }
@@ -8006,6 +8101,8 @@ fn eval_js_call(
                     || name == "clearInterval"
                     || name == "ResizeObserver"
                     || name == "IntersectionObserver"
+                    || name == "MutationObserver"
+                    || name == "getSelection"
                     || name == "requestAnimationFrame"
                     || name == "cancelAnimationFrame"
                     || name == "matchMedia"
@@ -8398,8 +8495,26 @@ fn eval_js_call(
                             return Ok(StateValue::Null);
                         }
                         "CSSStyleDeclaration" if prop == "getPropertyValue" => {
+                            if let Some(bv) =
+                                pingnative_runtime::browser::aot_browser_method(&recv, prop, &args)
+                            {
+                                return Ok(bv);
+                            }
                             let k = args.first().map(StateValue::display).unwrap_or_default();
                             return Ok(recv.get_prop(&k));
+                        }
+                        "Document"
+                        | "Element"
+                        | "Text"
+                        | "DocumentFragment"
+                        | "DOMTokenList"
+                        | "CSSStyleDeclaration"
+                        | "MutationObserver" => {
+                            if let Some(bv) =
+                                pingnative_runtime::browser::aot_browser_method(&recv, prop, &args)
+                            {
+                                return Ok(bv);
+                            }
                         }
                         "MediaQueryList"
                             if prop == "addEventListener"
@@ -9611,14 +9726,139 @@ pub fn emit_rust_js_bundle(bundle: &JsAotBundle) -> String {
     vars: std::collections::BTreeMap<String, StateValue>,
     parent: Option<std::sync::Arc<std::sync::Mutex<__PingJsEnv>>>,
 }
-fn __ping_js_closures() -> &'static std::sync::Mutex<Vec<(usize, std::sync::Arc<std::sync::Mutex<__PingJsEnv>>)>> {
-    static CL: std::sync::OnceLock<std::sync::Mutex<Vec<(usize, std::sync::Arc<std::sync::Mutex<__PingJsEnv>>)>>> = std::sync::OnceLock::new();
-    CL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+struct __PingClosureTable {
+    slots: Vec<Option<(usize, std::sync::Arc<std::sync::Mutex<__PingJsEnv>>)>>,
+    free: Vec<usize>,
+}
+std::thread_local! {
+    static __PING_ACTIVE_CLS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static __PING_ACTIVE_ENVS: std::cell::RefCell<Vec<std::sync::Arc<std::sync::Mutex<__PingJsEnv>>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+struct __PingActiveEnvGuard {
+    pushed_cl: bool,
+}
+impl __PingActiveEnvGuard {
+    fn enter_cl(packed: Option<usize>) -> Self {
+        if let Some(p) = packed {
+            __PING_ACTIVE_CLS.with(|s| s.borrow_mut().push(p));
+            Self { pushed_cl: true }
+        } else {
+            Self { pushed_cl: false }
+        }
+    }
+}
+impl Drop for __PingActiveEnvGuard {
+    fn drop(&mut self) {
+        if self.pushed_cl {
+            __PING_ACTIVE_CLS.with(|s| {
+                let _ = s.borrow_mut().pop();
+            });
+        }
+    }
+}
+struct __PingScopeEnvGuard;
+impl __PingScopeEnvGuard {
+    fn enter(env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>) -> Self {
+        __PING_ACTIVE_ENVS.with(|s| s.borrow_mut().push(std::sync::Arc::clone(env)));
+        Self
+    }
+}
+impl Drop for __PingScopeEnvGuard {
+    fn drop(&mut self) {
+        __PING_ACTIVE_ENVS.with(|s| {
+            let _ = s.borrow_mut().pop();
+        });
+    }
+}
+fn __ping_js_closures() -> &'static std::sync::Mutex<__PingClosureTable> {
+    static CL: std::sync::OnceLock<std::sync::Mutex<__PingClosureTable>> = std::sync::OnceLock::new();
+    CL.get_or_init(|| {
+        std::sync::Mutex::new(__PingClosureTable {
+            slots: Vec::new(),
+            free: Vec::new(),
+        })
+    })
+}
+fn __ping_collect_env_roots(env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>, out: &mut std::collections::HashSet<usize>) {
+    let mut cur = Some(std::sync::Arc::clone(env));
+    let mut hops = 0usize;
+    while let Some(cell) = cur {
+        if hops > 256 {
+            break;
+        }
+        hops += 1;
+        let g = cell.lock().unwrap_or_else(|e| e.into_inner());
+        for v in g.vars.values() {
+            pingnative_runtime::browser::collect_fn_ids_from_value(v, out);
+        }
+        cur = g.parent.as_ref().map(std::sync::Arc::clone);
+    }
+}
+fn __ping_js_gc_sweep_locked(t: &mut __PingClosureTable, initial_roots: &std::collections::HashSet<usize>) -> usize {
+    let mut marked_slots = vec![false; t.slots.len()];
+    let mut queue: Vec<usize> = initial_roots.iter().copied().collect();
+    while let Some(raw) = queue.pop() {
+        let cl_idx = raw >> 20;
+        if cl_idx == 0 || cl_idx > t.slots.len() {
+            continue;
+        }
+        let slot_i = cl_idx - 1;
+        if marked_slots[slot_i] {
+            continue;
+        }
+        marked_slots[slot_i] = true;
+        if let Some((_, ref env)) = t.slots[slot_i] {
+            let mut nested = std::collections::HashSet::new();
+            __ping_collect_env_roots(env, &mut nested);
+            for nid in nested {
+                queue.push(nid);
+            }
+        }
+    }
+    let mut freed = 0usize;
+    for (i, slot) in t.slots.iter_mut().enumerate() {
+        if slot.is_some() && !marked_slots[i] {
+            *slot = None;
+            t.free.push(i);
+            freed += 1;
+        }
+    }
+    freed
+}
+#[allow(dead_code)]
+pub fn __ping_js_gc_closures() -> usize {
+    let mut roots = pingnative_runtime::browser::aot_live_fn_ids();
+    __PING_ACTIVE_CLS.with(|s| roots.extend(s.borrow().iter().copied()));
+    __PING_ACTIVE_ENVS.with(|s| {
+        for env in s.borrow().iter() {
+            __ping_collect_env_roots(env, &mut roots);
+        }
+    });
+    let mut g = __ping_js_closures().lock().unwrap_or_else(|e| e.into_inner());
+    __ping_js_gc_sweep_locked(&mut g, &roots)
+}
+#[allow(dead_code)]
+pub fn __ping_js_active_closure_count() -> usize {
+    let g = __ping_js_closures().lock().unwrap_or_else(|e| e.into_inner());
+    g.slots.iter().filter(|s| s.is_some()).count()
 }
 fn __ping_js_mk_cl(fn_id: usize, env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>) -> StateValue {
+    let needs_gc = {
+        let g = __ping_js_closures().lock().unwrap_or_else(|e| e.into_inner());
+        g.free.is_empty() && g.slots.len() >= 128
+    };
+    if needs_gc {
+        let _ = __ping_js_gc_closures();
+    }
     let mut g = __ping_js_closures().lock().unwrap_or_else(|e| e.into_inner());
-    let idx = g.len();
-    g.push((fn_id, std::sync::Arc::clone(env)));
+    let idx = if let Some(reused) = g.free.pop() {
+        g.slots[reused] = Some((fn_id, std::sync::Arc::clone(env)));
+        reused
+    } else {
+        let i = g.slots.len();
+        g.slots.push(Some((fn_id, std::sync::Arc::clone(env))));
+        i
+    };
     let packed = ((idx + 1) << 20) | (fn_id & 0xF_FFFF);
     StateValue::Text(format!("__ping_fn__:{packed}"))
 }
@@ -9627,7 +9867,9 @@ fn __ping_js_lookup_cl(cl_idx: usize) -> Option<(usize, std::sync::Arc<std::sync
         return None;
     }
     let g = __ping_js_closures().lock().unwrap_or_else(|e| e.into_inner());
-    g.get(cl_idx - 1).map(|(fid, env)| (*fid, std::sync::Arc::clone(env)))
+    g.slots
+        .get(cl_idx - 1)
+        .and_then(|opt| opt.as_ref().map(|(fid, env)| (*fid, std::sync::Arc::clone(env))))
 }
 fn __ping_js_try_get(env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>, name: &str) -> Option<StateValue> {
     let mut cur = Some(std::sync::Arc::clone(env));
@@ -9726,6 +9968,7 @@ fn __ping_js_dispatch_this_fn(packed: usize, this_val: StateValue, args: &[State
     } else {
         (raw_id, None)
     };
+    let _cl_guard = __PingActiveEnvGuard::enter_cl(if cl_idx > 0 { Some(packed) } else { None });
     match id {
 "#,
     );
@@ -9768,6 +10011,7 @@ fn emit_rust_single_fn(func: &JsFuncIr) -> String {
     }
     s.push_str("    if !matches!(__this, StateValue::Null) { __init_vars.insert(\"this\".to_string(), __this); }\n");
     s.push_str("    let __env = std::sync::Arc::new(std::sync::Mutex::new(__PingJsEnv { vars: __init_vars, parent: __parent }));\n");
+    s.push_str("    let _scope_guard = __PingScopeEnvGuard::enter(&__env);\n");
     for (idx, param) in func.params.iter().enumerate() {
         let get_expr = format!("args.get({idx}).cloned().unwrap_or(StateValue::Null)");
         let val_expr = if let Some(def) = &param.default {
@@ -9866,21 +10110,27 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
             match target {
                 JsAssignTarget::Var(name) => {
                     if *op == JsAssignOp::Set {
-                        format!("{pad}{{ let __v = {rhs}; __ping_js_set(&__env, {name:?}, __v); }}\n")
+                        format!(
+                            "{pad}{{ let __v = {rhs}; __ping_js_set(&__env, {name:?}, __v); }}\n"
+                        )
                     } else {
                         format!(
                             "{pad}{{ let __c = __ping_js_get(&__env, {name:?}); let __n = __ping_js_binop({op_sym:?}, &__c, &({rhs})); __ping_js_set(&__env, {name:?}, __n); }}\n"
                         )
                     }
                 }
-                JsAssignTarget::Prop { object, prop } => format!(
-                    "{pad}{{ let __co = __ping_js_get(&__env, {object:?}); let __nv = {}; __ping_js_set(&__env, {object:?}, __co.with_prop({prop:?}, __nv)); }}\n",
-                    if *op == JsAssignOp::Set {
+                JsAssignTarget::Prop { object, prop } => {
+                    let nv_rs = if *op == JsAssignOp::Set {
                         rhs
                     } else {
-                        format!("__ping_js_binop({op_sym:?}, &__co.get_prop({prop:?}), &({rhs}))")
-                    }
-                ),
+                        format!(
+                            "__ping_js_binop({op_sym:?}, &pingnative_runtime::browser::aot_browser_prop(&__co, {prop:?}).unwrap_or_else(|| __co.get_prop({prop:?})), &({rhs}))"
+                        )
+                    };
+                    format!(
+                        "{pad}{{ let __co = __ping_js_get(&__env, {object:?}); let __nv = {nv_rs}; if !pingnative_runtime::browser::aot_browser_set_prop(&__co, {prop:?}, &__nv) {{ __ping_js_set(&__env, {object:?}, __co.with_prop({prop:?}, __nv)); }} }}\n"
+                    )
+                }
                 JsAssignTarget::Index { object, index } => {
                     let idx_rs = emit_js_expr_rust(index);
                     format!(
@@ -9888,15 +10138,26 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
                     )
                 }
                 JsAssignTarget::Chain { root, segments } => {
-                    let mut chain_rs = format!("{pad}{{ let __co = __ping_js_get(&__env, {root:?}); let __rv = {rhs}; let _ = (__co, __rv); ");
+                    let mut chain_rs = format!("{pad}{{ let __co = __ping_js_get(&__env, {root:?}); let __rv = {rhs}; let _ = (&__co, &__rv); ");
                     if segments.len() == 2 {
                         let (s0, s1) = (&segments[0], &segments[1]);
                         if let (JsPathSeg::Prop(p0), JsPathSeg::Index(ix1)) = (s0, s1) {
                             let ix_rs = emit_js_expr_rust(ix1);
-                            chain_rs = format!(
+                            return format!(
                                 "{pad}{{ let mut __co = __ping_js_get(&__env, {root:?}); let __iv = {ix_rs}; let __rv = {rhs}; let __sub = match __co.get_prop({p0:?}) {{ StateValue::Object(mut m) => {{ m.insert(__iv.display(), __rv); StateValue::Object(m) }} StateValue::Array(mut a) => {{ let ii = __iv.as_i64().max(0) as usize; while a.len() <= ii {{ a.push(StateValue::Null); }} a[ii] = __rv; StateValue::Array(a) }} other => other }}; __ping_js_set(&__env, {root:?}, __co.with_prop({p0:?}, __sub)); }}\n"
                             );
-                            return chain_rs;
+                        }
+                        if let (JsPathSeg::Prop(p0), JsPathSeg::Prop(p1)) = (s0, s1) {
+                            let val_code = if *op == JsAssignOp::Set {
+                                "__rv".to_string()
+                            } else {
+                                format!(
+                                    "__ping_js_binop({op_sym:?}, &pingnative_runtime::browser::aot_browser_prop(&__parent, {p1:?}).unwrap_or_else(|| __parent.get_prop({p1:?})), &__rv)"
+                                )
+                            };
+                            return format!(
+                                "{pad}{{ let __co = __ping_js_get(&__env, {root:?}); let __rv = {rhs}; let __parent = pingnative_runtime::browser::aot_browser_prop(&__co, {p0:?}).unwrap_or_else(|| __co.get_prop({p0:?})); let __nv = {val_code}; if !pingnative_runtime::browser::aot_browser_set_prop(&__parent, {p1:?}, &__nv) {{ let __sub = __parent.with_prop({p1:?}, __nv); __ping_js_set(&__env, {root:?}, __co.with_prop({p0:?}, __sub)); }} }}\n"
+                            );
                         }
                     }
                     chain_rs.push_str("}\n");
@@ -10073,10 +10334,7 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
 }
 
 fn is_unsupported_dom_aot_api(name: &str) -> bool {
-    matches!(
-        name,
-        "MutationObserver" | "createElement" | "getSelection" | "alert" | "confirm" | "prompt"
-    )
+    matches!(name, "alert" | "confirm" | "prompt")
 }
 
 fn emit_unsupported_aot_error(name: &str) -> String {
@@ -10118,6 +10376,7 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             "innerWidth" => "__ping_js_try_get(&__env, \"innerWidth\").unwrap_or_else(pingnative_runtime::browser::aot_window_inner_width)".into(),
             "innerHeight" => "__ping_js_try_get(&__env, \"innerHeight\").unwrap_or_else(pingnative_runtime::browser::aot_window_inner_height)".into(),
             "devicePixelRatio" => "__ping_js_try_get(&__env, \"devicePixelRatio\").unwrap_or_else(pingnative_runtime::browser::aot_window_device_pixel_ratio)".into(),
+            "document" => "__ping_js_try_get(&__env, \"document\").unwrap_or_else(pingnative_runtime::browser::aot_document_handle)".into(),
             _ => format!("__ping_js_get(&__env, {name:?})"),
         },
         JsExpr::FnRef(id) => format!("__ping_js_mk_cl({id}, &__env)"),
@@ -10293,23 +10552,32 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                         "innerWidth" => return "pingnative_runtime::browser::aot_window_inner_width()".into(),
                         "innerHeight" => return "pingnative_runtime::browser::aot_window_inner_height()".into(),
                         "devicePixelRatio" => return "pingnative_runtime::browser::aot_window_device_pixel_ratio()".into(),
+                        "document" => return "pingnative_runtime::browser::aot_document_handle()".into(),
                         other if is_unsupported_dom_aot_api(other) => {
                             return emit_unsupported_aot_error(other);
                         }
                         _ => {}
                     }
                 }
-                if ns == "document" && is_unsupported_dom_aot_api(prop) {
-                    return emit_unsupported_aot_error(prop);
+                if ns == "document" {
+                    if matches!(prop.as_str(), "body" | "documentElement" | "head" | "activeElement" | "nodeType" | "nodeName") {
+                        return format!("pingnative_runtime::browser::aot_document_prop({prop:?})");
+                    }
+                    if is_unsupported_dom_aot_api(prop) {
+                        return emit_unsupported_aot_error(prop);
+                    }
                 }
             }
             if prop == "length" {
                 format!(
-                    "{{ let __p = {}; StateValue::Int(match &__p {{ StateValue::Text(s) => s.chars().count() as i64, StateValue::Array(a) => a.len() as i64, _ => __p.get_prop(\"length\").as_i64() }}) }}",
+                    "{{ let __p = {}; if let Some(__bv) = pingnative_runtime::browser::aot_browser_prop(&__p, \"length\") {{ __bv }} else {{ StateValue::Int(match &__p {{ StateValue::Text(s) => s.chars().count() as i64, StateValue::Array(a) => a.len() as i64, _ => __p.get_prop(\"length\").as_i64() }}) }} }}",
                     emit_js_expr_rust(target)
                 )
             } else {
-                format!("({}).get_prop({prop:?})", emit_js_expr_rust(target))
+                format!(
+                    "{{ let __p = {}; pingnative_runtime::browser::aot_browser_prop(&__p, {prop:?}).unwrap_or_else(|| __p.get_prop({prop:?})) }}",
+                    emit_js_expr_rust(target)
+                )
             }
         }
         JsExpr::Index { target, index } => format!(
@@ -10343,6 +10611,12 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                     .map(emit_js_expr_rust)
                     .unwrap_or_else(|| "StateValue::Null".into());
                 format!("pingnative_runtime::browser::aot_new_intersection_observer(&({cb}), &({opts}))")
+            } else if class_name == "MutationObserver" {
+                let cb = args
+                    .first()
+                    .map(emit_js_expr_rust)
+                    .unwrap_or_else(|| "StateValue::Null".into());
+                format!("pingnative_runtime::browser::aot_new_mutation_observer(&({cb}))")
             } else if is_unsupported_dom_aot_api(class_name) {
                 emit_unsupported_aot_error(class_name)
             } else if class_name == "Uint8Array" {
@@ -10377,6 +10651,13 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                     return format!(
                         "pingnative_runtime::browser::aot_new_intersection_observer(&({cb}), &({opts}))"
                     );
+                }
+                if name == "MutationObserver" {
+                    let cb = args
+                        .first()
+                        .map(emit_js_expr_rust)
+                        .unwrap_or_else(|| "StateValue::Null".into());
+                    return format!("pingnative_runtime::browser::aot_new_mutation_observer(&({cb}))");
                 }
                 if is_unsupported_dom_aot_api(name) {
                     return emit_unsupported_aot_error(name);
@@ -10471,6 +10752,9 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                                 "pingnative_runtime::browser::aot_get_computed_style(&({t}))"
                             );
                         }
+                        "getSelection" => {
+                            return "pingnative_runtime::browser::aot_get_selection()".into();
+                        }
                         "createPortal" => {
                             let ch = args
                                 .first()
@@ -10534,14 +10818,53 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                                         "pingnative_runtime::browser::aot_get_computed_style(&({t}))"
                                     );
                                 }
+                                "getSelection" => {
+                                    return "pingnative_runtime::browser::aot_get_selection()".into();
+                                }
                                 other if is_unsupported_dom_aot_api(other) => {
                                     return emit_unsupported_aot_error(other);
                                 }
                                 _ => {}
                             }
                         }
-                        if ns == "document" && is_unsupported_dom_aot_api(prop) {
-                            return emit_unsupported_aot_error(prop);
+                        if ns == "document" {
+                            match prop.as_str() {
+                                "createElement" => {
+                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
+                                    return format!("pingnative_runtime::browser::aot_document_create_element(&({a0}))");
+                                }
+                                "createElementNS" => {
+                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
+                                    let a1 = args.get(1).map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
+                                    return format!("pingnative_runtime::browser::aot_document_create_element_ns(&({a0}), &({a1}))");
+                                }
+                                "createTextNode" => {
+                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
+                                    return format!("pingnative_runtime::browser::aot_document_create_text_node(&({a0}))");
+                                }
+                                "createDocumentFragment" => {
+                                    return "pingnative_runtime::browser::aot_document_create_fragment()".into();
+                                }
+                                "getElementById" => {
+                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
+                                    return format!("pingnative_runtime::browser::aot_document_get_element_by_id(&({a0}))");
+                                }
+                                "querySelector" => {
+                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
+                                    return format!("pingnative_runtime::browser::aot_query_selector(&pingnative_runtime::browser::aot_document_handle(), &({a0}))");
+                                }
+                                "querySelectorAll" => {
+                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
+                                    return format!("pingnative_runtime::browser::aot_query_selector_all(&pingnative_runtime::browser::aot_document_handle(), &({a0}))");
+                                }
+                                "getSelection" => {
+                                    return "pingnative_runtime::browser::aot_get_selection()".into();
+                                }
+                                other if is_unsupported_dom_aot_api(other) => {
+                                    return emit_unsupported_aot_error(other);
+                                }
+                                _ => {}
+                            }
                         }
                         if matches!(ns.as_str(), "React" | "ReactDOM") && prop == "createPortal" {
                             let ch = args

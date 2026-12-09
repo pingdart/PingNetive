@@ -412,7 +412,7 @@ impl<'a> Parser<'a> {
                 } else {
                     self.try_parse_local_const_expr()?;
                 }
-            } else if self.eat_ident("useEffect") {
+            } else if self.eat_ident("useEffect") || self.eat_ident("useLayoutEffect") {
                 self.parse_use_effect()?;
             } else if self.eat_ident("function") {
                 self.try_parse_local_handler()?;
@@ -1224,7 +1224,7 @@ impl<'a> Parser<'a> {
                 } else {
                     sub.try_parse_local_const_expr()?;
                 }
-            } else if sub.eat_ident("useEffect") {
+            } else if sub.eat_ident("useEffect") || sub.eat_ident("useLayoutEffect") {
                 sub.parse_use_effect()?;
             } else if sub.eat_ident("function") {
                 sub.try_parse_local_handler()?;
@@ -3798,8 +3798,12 @@ impl<'a> Parser<'a> {
             self.bump();
         }
         let _ = self.eat_ident("async");
+        let mut first_param: Option<String> = None;
         if self.peek().kind == TokenKind::LParen {
             self.bump();
+            if let TokenKind::Ident(p) = self.peek().kind.clone() {
+                first_param = Some(p);
+            }
             let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
         }
         if self.peek().kind == TokenKind::Arrow {
@@ -3808,6 +3812,20 @@ impl<'a> Parser<'a> {
             self.bump();
             while self.peek().kind != TokenKind::LBrace && self.peek().kind != TokenKind::Eof {
                 self.bump();
+            }
+        }
+        let mut bound_rhf_param: Option<String> = None;
+        if let Some(p) = &first_param {
+            if let Some(form) = self.npm_ctx.rhf_forms.first() {
+                if !form.field_slots.is_empty() && !self.object_props.contains_key(p) {
+                    let props = form
+                        .field_slots
+                        .iter()
+                        .map(|(k, &vslot)| (k.clone(), ExprIr::StateRef(vslot)))
+                        .collect();
+                    self.object_props.insert(p.clone(), props);
+                    bound_rhf_param = Some(p.clone());
+                }
             }
         }
         if self.peek().kind != TokenKind::LBrace {
@@ -3819,9 +3837,15 @@ impl<'a> Parser<'a> {
             } else {
                 self.skip_statement();
             }
+            if let Some(bp) = bound_rhf_param {
+                self.object_props.remove(&bp);
+            }
             return Ok(());
         }
         let actions = self.parse_handler_block()?;
+        if let Some(bp) = bound_rhf_param {
+            self.object_props.remove(&bp);
+        }
         if !actions.is_empty() {
             self.local_handlers.insert(fn_name, actions);
         }
@@ -8122,6 +8146,65 @@ fn load_relative_imports_recursive(file: &Path, src: &str, out: &mut LoadedImpor
     extract_module_exports(src, &tokens, out);
 }
 
+fn try_parse_const_component(
+    scanner: &mut Parser<'_>,
+    src: &str,
+    tokens: &[Token],
+    out: &mut LoadedImports,
+) {
+    let saved = scanner.pos;
+    if let Ok(comp_name) = scanner.expect_ident() {
+        if scanner.peek().kind == TokenKind::Equal {
+            scanner.bump();
+            let is_fwd = scanner.eat_ident("forwardRef")
+                || (scanner.eat_ident("React") && scanner.peek().kind == TokenKind::Dot && {
+                    scanner.bump();
+                    scanner.eat_ident("forwardRef")
+                });
+            if is_fwd {
+                scanner.skip_generic_angle_brackets(&mut false);
+                if scanner.peek().kind == TokenKind::LParen {
+                    scanner.bump();
+                    let _ = scanner.eat_ident("function");
+                    let _ = scanner.expect_ident();
+                    if scanner.peek().kind == TokenKind::LParen {
+                        scanner.bump();
+                        let _ = scanner.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                    }
+                    if scanner.peek().kind == TokenKind::Arrow {
+                        scanner.bump();
+                    }
+                    if scanner.peek().kind == TokenKind::LBrace {
+                        scanner.bump();
+                        let body_start = scanner.pos;
+                        let _ = scanner.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                        let body_end = scanner.pos.saturating_sub(1);
+                        if tokens[body_start..body_end]
+                            .iter()
+                            .any(|t| matches!(&t.kind, TokenKind::LAngle))
+                        {
+                            out.components.insert(
+                                comp_name.clone(),
+                                LoadedComponent {
+                                    name: comp_name,
+                                    src: src.to_string(),
+                                    tokens: tokens.to_vec(),
+                                    body_start,
+                                    params: vec!["props".into(), "ref".into()],
+                                },
+                            );
+                        }
+                        let _ = scanner.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    scanner.pos = saved;
+    scanner.try_parse_array_const();
+}
+
 fn extract_module_exports(src: &str, tokens: &[Token], out: &mut LoadedImports) {
     let mut scanner = Parser {
         src,
@@ -8174,7 +8257,7 @@ fn extract_module_exports(src: &str, tokens: &[Token], out: &mut LoadedImports) 
         if scanner.eat_ident("export") {
             let _ = scanner.eat_ident("default");
             if scanner.eat_ident("const") {
-                scanner.try_parse_array_const();
+                try_parse_const_component(&mut scanner, src, tokens, out);
                 continue;
             }
             if scanner.eat_ident("function") {
@@ -8185,7 +8268,7 @@ fn extract_module_exports(src: &str, tokens: &[Token], out: &mut LoadedImports) 
             continue;
         }
         if scanner.eat_ident("const") {
-            scanner.try_parse_array_const();
+            try_parse_const_component(&mut scanner, src, tokens, out);
             continue;
         }
         if scanner.eat_ident("function") {

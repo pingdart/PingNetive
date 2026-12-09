@@ -1,0 +1,459 @@
+{
+  "generatedAt": "2026-12-09T02:24:27.277Z",
+  "platform": "win32-x64",
+  "nodeVersion": "v22.22.3",
+  "paritySummary": {
+    "total": 7,
+    "passed": 7,
+    "failed": 0
+  },
+  "diagnosticSummary": {
+    "total": 1,
+    "passed": 1,
+    "failed": 0
+  },
+  "diffResults": [
+    {
+      "id": "lodash_es_binary_parity",
+      "category": "parity",
+      "pkg": "lodash-es",
+      "nodeStdout": "helloWorld:foo-bar-baz:1,2,3",
+      "worker": {
+        "ok": true,
+        "binaryExecuted": true,
+        "evaluatorExcluded": true,
+        "compileAndRunMs": 5687.5,
+        "jsFns": 0,
+        "probe": {
+          "ok": true,
+          "evaluatorExcluded": true,
+          "portals": 0,
+          "vpW": 1280,
+          "vpH": 800,
+          "domNodes": 5,
+          "moCount": 0,
+          "texts": [
+            "Home",
+            "helloWorld:foo-bar-baz:1,2,3"
+          ],
+          "a11y": [
+            {
+              "id": 8100,
+              "role": "Button",
+              "name": "Home",
+              "x": 1217.99,
+              "y": 12,
+              "w": 50.01,
+              "h": 31.96,
+              "focused": false,
+              "clickable": true,
+              "posInSet": 0,
+              "setSize": 0
+            }
+          ]
+        }
+      },
+      "passed": true
+    },
+    {
+      "id": "zod_validation_binary_parity",
+      "category": "parity",
+      "pkg": "zod",
+      "nodeStdout": "true:false",
+      "worker": {
+        "ok": true,
+        "binaryExecuted": true,
+        "evaluatorExcluded": true,
+        "compileAndRunMs": 1750.76,
+        "jsFns": 0,
+        "probe": {
+          "ok": true,
+          "evaluatorExcluded": true,
+          "portals": 0,
+          "vpW": 1280,
+          "vpH": 800,
+          "domNodes": 5,
+          "moCount": 0,
+          "texts": [
+            "Home",
+            "true:false"
+          ],
+          "a11y": [
+            {
+              "id": 8100,
+              "role": "Button",
+              "name": "Home",
+              "x": 1217.99,
+              "y": 12,
+              "w": 50.01,
+              "h": 31.96,
+              "focused": false,
+              "clickable": true,
+              "posInSet": 0,
+              "setSize": 0
+            }
+          ]
+        }
+      },
+      "passed": true
+    },
+    {
+      "id": "dom_document_element_model_binary",
+      "category": "parity",
+      "pkg": "P0-001 Document/Element Model",
+      "nodeStdout": null,
+      "worker": {
+        "ok": true,
+        "binaryExecuted": true,
+        "evaluatorExcluded": true,
+        "compileAndRunMs": 2829.58,
+        "jsFns": 2,
+        "probe": {
+          "ok": true,
+          "evaluatorExcluded": true,
+          "portals": 0,
+          "vpW": 1280,
+          "vpH": 800,
+          "domNodes": 7,
+          "moCount": 0,
+          "texts": [
+            "Home",
+            "true|true|panel|true|1|180px|180|true|false|0"
+          ],
+          "a11y": [
+            {
+              "id": 8100,
+              "role": "Button",
+              "name": "Home",
+              "x": 1217.99,
+              "y": 12,
+              "w": 50.01,
+              "h": 31.96,
+              "focused": false,
+              "clickable": true,
+              "posInSet": 0,
+              "setSize": 0
+            }
+          ]
+        }
+      },
+      "passed": true
+    },
+    {
+      "id": "mutation_observer_microtask_binary",
+      "category": "parity",
+      "pkg": "P0-002 MutationObserver",
+      "nodeStdout": null,
+      "worker": {
+        "ok": true,
+        "binaryExecuted": true,
+        "evaluatorExcluded": true,
+        "compileAndRunMs": 2554.08,
+        "jsFns": 4,
+        "probe": {
+          "ok": true,
+          "evaluatorExcluded": true,
+          "portals": 0,
+          "vpW": 1280,
+          "vpH": 800,
+          "domNodes": 7,
+          "moCount": 1,
+          "texts": [
+            "Home",
+            "2|childList:data-open|1"
+          ],
+          "a11y": [
+            {
+              "id": 8100,
+              "role": "Button",
+              "name": "Home",
+              "x": 1217.99,
+              "y": 12,
+              "w": 50.01,
+              "h": 31.96,
+              "focused": false,
+              "clickable": true,
+              "posInSet": 0,
+              "setSize": 0
+            }
+          ]
+        }
+      },
+      "passed": true
+    },
+    {
+      "id": "raf_cancel_closure_binary",
+      "category": "parity",
+      "pkg": "P0-002/005 rAF + Closure GC",
+      "nodeStdout": null,
+      "worker": {
+        "ok": true,
+        "binaryExecuted": true,
+        "evaluatorExcluded": true,
+        "compileAndRunMs": 2062.08,
+        "jsFns": 6,
+        "probe": {
+          "ok": true,
+          "evaluatorExcluded": true,
+          "portals": 0,
+          "vpW": 1280,
+          "vpH": 800,
+          "domNodes": 5,
+          "moCount": 0,
+          "texts": [
+            "Home",
+            "raf:1:cancelled_skipped:49"
+          ],
+          "a11y": [
+            {
+              "id": 8100,
+              "role": "Button",
+              "name": "Home",
+              "x": 1217.99,
+              "y": 12,
+              "w": 50.01,
+              "h": 31.96,
+              "focused": false,
+              "clickable": true,
+              "posInSet": 0,
+              "setSize": 0
+            }
+          ]
+        }
+      },
+      "passed": true
+    },
+    {
+      "id": "layout_observers_computed_style_match_media_binary",
+      "category": "parity",
+      "pkg": "P0-003 Layout/Observers/Media",
+      "nodeStdout": null,
+      "worker": {
+        "ok": true,
+        "binaryExecuted": true,
+        "evaluatorExcluded": true,
+        "compileAndRunMs": 2321.27,
+        "jsFns": 5,
+        "probe": {
+          "ok": true,
+          "evaluatorExcluded": true,
+          "portals": 0,
+          "vpW": 800,
+          "vpH": 600,
+          "domNodes": 5,
+          "moCount": 0,
+          "texts": [
+            "Home",
+            "Box",
+            "256|true|false|16px|256|800"
+          ],
+          "a11y": [
+            {
+              "id": 8100,
+              "role": "Button",
+              "name": "Home",
+              "x": 737.99,
+              "y": 12,
+              "w": 50.01,
+              "h": 31.96,
+              "focused": false,
+              "clickable": true,
+              "posInSet": 0,
+              "setSize": 0
+            }
+          ]
+        }
+      },
+      "passed": true
+    },
+    {
+      "id": "native_portal_stacking_and_escape_dismiss",
+      "category": "parity",
+      "pkg": "P0-003/004 React Portal + Focus",
+      "nodeStdout": null,
+      "worker": {
+        "ok": true,
+        "binaryExecuted": true,
+        "evaluatorExcluded": true,
+        "compileAndRunMs": 2190.24,
+        "jsFns": 0,
+        "probe": {
+          "ok": true,
+          "evaluatorExcluded": true,
+          "portals": 0,
+          "vpW": 1280,
+          "vpH": 800,
+          "domNodes": 5,
+          "moCount": 0,
+          "texts": [
+            "Home",
+            "Reopen",
+            "Layout:mounted:State:false"
+          ],
+          "a11y": [
+            {
+              "id": 8100,
+              "role": "Button",
+              "name": "Home",
+              "x": 1217.99,
+              "y": 12,
+              "w": 50.01,
+              "h": 31.96,
+              "focused": false,
+              "clickable": true,
+              "posInSet": 0,
+              "setSize": 0
+            },
+            {
+              "id": 2,
+              "role": "Button",
+              "name": "Reopen",
+              "x": 545.17,
+              "y": 95.96,
+              "w": 189.66,
+              "h": 37.28,
+              "focused": false,
+              "clickable": true,
+              "posInSet": 0,
+              "setSize": 0
+            }
+          ]
+        }
+      },
+      "passed": true
+    },
+    {
+      "id": "unsupported_alert_emits_diagnostic",
+      "category": "expected_diagnostic",
+      "pkg": "P0-008 Diagnostic Boundary",
+      "nodeStdout": null,
+      "worker": {
+        "ok": false,
+        "stage": "rustc",
+        "compileMs": 621.9,
+        "jsFns": 1,
+        "errorCode": "error: PING-E1301: `alert` is not yet implemented for native AOT lowering",
+        "stderr": "     Locking 4 packages to highest compatible versions\n   Compiling pingnative-app-aot v0.1.0 (C:\\Users\\malle\\AppData\\Local\\Temp\\pn_aot_136_3276_1796782735351586500)\nerror: PING-E1301: `alert` is not yet implemented for native AOT lowering\n   --> src\\lib.rs:317:21\n    |\n317 |     { let __ret = { compile_error!(\"PING-E1301: `alert` is not yet implemented for native AOT lowering\"); StateValue::Null }; retur...\n    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror: could not compile `pingnative-app-aot` (lib) due to 1 previous error\n"
+      },
+      "passed": true
+    }
+  ],
+  "uiMatrix": [
+    {
+      "pkg": "react-hook-form",
+      "version": "7.93.0",
+      "api": "useForm + register + handleSubmit + live input",
+      "binaryCompiled": true,
+      "interactiveExecuted": true,
+      "evaluatorExcluded": true,
+      "errorCode": null,
+      "texts": [
+        "Home",
+        "ada@ping.dev",
+        "SubmitForm",
+        "Watch:ada@ping.dev:Sent:ok:ada@ping.dev"
+      ],
+      "stage": "binary_executed"
+    },
+    {
+      "pkg": "framer-motion",
+      "version": "15.0.2",
+      "api": "motion.div initial/animate frame advance",
+      "binaryCompiled": true,
+      "interactiveExecuted": true,
+      "evaluatorExcluded": true,
+      "errorCode": null,
+      "texts": [
+        "Home",
+        "MotionBox"
+      ],
+      "stage": "binary_executed"
+    },
+    {
+      "pkg": "@tanstack/react-virtual",
+      "version": "3.14.32",
+      "api": "useVirtualizer import + VirtualList runtime",
+      "binaryCompiled": true,
+      "interactiveExecuted": true,
+      "evaluatorExcluded": true,
+      "errorCode": null,
+      "texts": [
+        "Home",
+        "VirtualFn:function"
+      ],
+      "stage": "binary_executed"
+    },
+    {
+      "pkg": "@radix-ui/react-dialog",
+      "version": "1.3.4",
+      "api": "Dialog.Root + Dialog.Trigger + Dialog.Portal",
+      "binaryCompiled": true,
+      "interactiveExecuted": true,
+      "evaluatorExcluded": true,
+      "errorCode": null,
+      "texts": [
+        "Home",
+        "OpenDlg",
+        "RadixDlg"
+      ],
+      "stage": "binary_executed"
+    },
+    {
+      "pkg": "@radix-ui/react-popover",
+      "version": "1.3.4",
+      "api": "Popover.Root + Popover.Trigger + Popover.Portal",
+      "binaryCompiled": true,
+      "interactiveExecuted": true,
+      "evaluatorExcluded": true,
+      "errorCode": null,
+      "texts": [
+        "Home",
+        "OpenPop",
+        "RadixPop"
+      ],
+      "stage": "binary_executed"
+    },
+    {
+      "pkg": "@floating-ui/react",
+      "version": "0.27.20",
+      "api": "useFloating",
+      "binaryCompiled": true,
+      "interactiveExecuted": true,
+      "evaluatorExcluded": true,
+      "errorCode": null,
+      "texts": [
+        "Home",
+        "Floating:function"
+      ],
+      "stage": "binary_executed"
+    },
+    {
+      "pkg": "react-select",
+      "version": "5.10.2",
+      "api": "Select component",
+      "binaryCompiled": true,
+      "interactiveExecuted": true,
+      "evaluatorExcluded": true,
+      "errorCode": null,
+      "texts": [
+        "Home",
+        "Select:object"
+      ],
+      "stage": "binary_executed"
+    },
+    {
+      "pkg": "@mui/material",
+      "version": "9.6.0",
+      "api": "Button component",
+      "binaryCompiled": true,
+      "interactiveExecuted": true,
+      "evaluatorExcluded": true,
+      "errorCode": null,
+      "texts": [
+        "Home",
+        "MuiBtn:object"
+      ],
+      "stage": "binary_executed"
+    }
+  ]
+}

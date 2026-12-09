@@ -1004,6 +1004,18 @@ fn find_node_by_id(layout: &LayoutNode, id: u32) -> Option<&LayoutNode> {
     None
 }
 
+fn find_node_by_dom_id<'a>(layout: &'a LayoutNode, dom_id: &str) -> Option<&'a LayoutNode> {
+    if layout.dom_id.as_deref() == Some(dom_id) {
+        return Some(layout);
+    }
+    for child in &layout.children {
+        if let Some(found) = find_node_by_dom_id(child, dom_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn collect_input_ids(layout: &LayoutNode, out: &mut Vec<(u32, usize)>) {
     if layout.style.display_none {
         return;
@@ -1410,11 +1422,19 @@ impl<A: NativeApp> PingEngine<A> {
         false
     }
 
+    pub fn flush_microtasks(&mut self) -> bool {
+        if self.host.flush_microtasks() {
+            self.relayout();
+            return true;
+        }
+        false
+    }
+
     pub fn has_pending_frames(&self) -> bool {
         self.host.has_pending_frames()
     }
 
-    fn sync_browser_snapshot(&self, layout: &LayoutNode) {
+    fn sync_browser_snapshot(&mut self, layout: &LayoutNode) {
         let mut snaps = Vec::new();
         collect_layout_snapshots(layout, self.scroll_y, false, &mut snaps);
         let vp = pingnative_runtime::browser::BrowserViewport {
@@ -1424,8 +1444,23 @@ impl<A: NativeApp> PingEngine<A> {
             prefers_dark: self.prefers_dark,
             prefers_reduced_motion: self.prefers_reduced_motion,
         };
+        let focused_dom_id = self
+            .focused_input_id
+            .and_then(|fid| find_node_by_id(layout, fid))
+            .and_then(|n| n.dom_id.clone());
         if let Ok(mut b) = self.host.state.browser.lock() {
             b.sync_layout_state(vp, snaps);
+            if let Some(ref did) = focused_dom_id {
+                if let Some(eid) = b.dom.get_element_by_id(did) {
+                    b.dom.focus(eid);
+                }
+            } else if let Some(active_id) = b.dom.focused_id() {
+                if let Some(attr_id) = b.dom.node(active_id).and_then(|n| n.dom_id_attr.clone()) {
+                    if let Some(target_input) = find_node_by_dom_id(layout, &attr_id) {
+                        self.focused_input_id = Some(target_input.id);
+                    }
+                }
+            }
         }
     }
 

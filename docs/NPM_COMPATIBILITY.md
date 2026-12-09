@@ -6,18 +6,18 @@ Resolver classifications and implemented API subsets are not guarantees of compl
 
 ## Direct AOT execution boundary
 
-`eval_compiled_js_fn` is used by `IrNativeApp` for development/preview execution and compiler tests. Native app generation instead emits package functions as Rust source (`__ping_js_fn_*` with `__PingJsEnv` lexical closures) for compilation to machine code. The generated app manifest depends on the runtime, renderer, router, and CSS crates; it does not depend on `pingnative-compiler` or its IR evaluator. `generated_app_executes_package_aot_without_compiler_interpreter_dependency` verifies the generated source and manifest, and Phase 13.6 (`compiles_and_executes_real_native_binary_with_p0_browser_apis_and_node_parity` + `benchmarks/phase13_6/run_phase13_6_aot_diff.mjs`) compiles and executes standalone native binaries directly against `node`.
+`eval_compiled_js_fn` is used by `IrNativeApp` for development/preview execution and compiler tests. Native app generation instead emits package functions as Rust source (`__ping_js_fn_*` with `__PingJsEnv` lexical closures and `__PingClosureTable` mark-and-sweep GC) for compilation to machine code. The generated app manifest depends on the runtime, renderer, router, and CSS crates; it does not depend on `pingnative-compiler` or its IR evaluator. `generated_app_executes_package_aot_without_compiler_interpreter_dependency` verifies the generated source and manifest, while `aot_boundary` (`compiles_and_executes_real_native_binary_with_p0_browser_apis_and_node_parity`), `benchmarks/phase13_6/run_phase13_6_aot_diff.mjs`, and `benchmarks/phase13_7/run_phase13_7_diff.mjs` compile and execute standalone native binaries directly against `node` / DOM expectations.
 
-Most historical Phase 13.3/13.4 package tables below used `IrNativeApp`/`RuntimeHost` and are labeled accordingly as preview-runtime baselines. Unsupported browser/dynamic constructs (`MutationObserver`, `document.createElement`, `getSelection`, `alert`/`confirm`/`prompt`, `eval`, `new Proxy`) continue to fail compile-time validation explicitly with `PING-E1301`.
+Most historical Phase 13.3/13.4 package tables below used `IrNativeApp`/`RuntimeHost` and are labeled accordingly as preview-runtime baselines. Unsupported browser prompts/dynamic constructs (`alert`/`confirm`/`prompt`, `eval`, `new Function`, `new Proxy`) continue to fail compile-time validation explicitly with `PING-E1301`.
 
 ## Latest local verification snapshot
 
-Based on Phase 13.6 changes (commit `e170682` + Phase 13.6 Production AOT Browser Compatibility):
+Based on Phase 13.7 Standard React DOM Compatibility (on `phase-13-7` branched from `d7a4183`):
 
-- **Linux WSL2 (`Ubuntu-24.04`, post-edit)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `dbus-run-session` `cargo test --workspace` (**111 passed, 0 failed, 0 ignored**); release ELF `2,796,000 B` (`ldd` clean, `FORBIDDEN_HITS=0`, Wayland WSLg smoke exit 0).
-- **Android (`emulator-5554`, post-edit)**: multi-ABI APK (`9,254,283 B`, `arm64-v8a`/`x86_64`/`armeabi-v7a`) built & installed, `ANDROID_FORBIDDEN_HITS=0`, `connectedDebugAndroidTest` **5/5 passed (0 skipped, 0 failed) in 35s**.
-- **TypeScript & Web Next.js**: `npm run build:ts` (**11/11** packages + `examples/my-app` Next.js `16.5.0` **11/11** routes), `npm test --workspaces --if-present` (`@pingnative/compiler` **2/2**, `@pingnative/core` **8/8**).
-- **Windows Release & Production AOT Binary Diff (post-edit)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (**116 passed, 0 failed, 0 ignored**: `cli` 21, `compiler` 34 + `aot_boundary` 3, `css` 3, `renderer` 22, `router` 2, `runtime` 31); release `.exe` (`3,064,320 B`, `dumpbin /DEPENDENTS` clean, 0 JS engines, smoke exit 0); `benchmarks/phase13_6/run_phase13_6_aot_diff.mjs` **7/7** standalone compiled-binary differential checks vs `node` passed.
+- **Windows Release & Production AOT Binary Diff (post-edit)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (**119 passed, 0 failed, 0 ignored**: `cli` 21, `compiler` 34 + `aot_boundary` 4, `css` 3, `renderer` 22, `router` 2, `runtime` 33); release `.exe` (`3,108,352 B`, zero JS/WebView symbols, `WIN_SMOKE_EXIT=0`); `benchmarks/phase13_7/run_phase13_7_diff.mjs` **7/7** standalone compiled-binary parity cases passed, **1/1** expected diagnostic case (`alert` -> `PING-E1301`) passed, and **8/8** pinned UI NPM packages compiled to native binaries (`react-hook-form@7.93.0` interactive form submit verified -> `Watch:ada@ping.dev:Sent:ok:ada@ping.dev`).
+- **Linux WSL2 (`Ubuntu-24.04`, post-edit)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `dbus-run-session` `cargo test --workspace` (**114 passed, 0 failed, 0 ignored**: `cli` 21, `compiler` 34 + `aot_boundary` 4, `css` 3, `renderer` 18, `router` 2, `runtime` 32); release ELF `2,863,144 B` (`ldd` clean, `FORBIDDEN_HITS=NONE`), `LINUX_WAYLAND_SMOKE_EXIT=0`, **`LINUX_X11_SMOKE_EXIT=0` (`xvfb-run` fixed)**, and `X11_WINDOW_WAIT_EXIT=0`.
+- **Android (`emulator-5554`, post-edit)**: multi-ABI release APK (`6,955,669 B`, `arm64-v8a`/`x86_64`/`armeabi-v7a`) built (`ANDROID_FORBIDDEN_HITS=0` across all 6 `.so` binaries) and `connectedDebugAndroidTest` **5/5 passed (0 skipped, 0 failed) in 45s**.
+- **TypeScript & Web Next.js**: `npm run build:ts` (**11/11** packages + `examples/my-app` Next.js `16.5.0` **11/11** static pages / 11 routes), `npm test --workspaces --if-present` (`@pingnative/compiler` **2/2**, `@pingnative/core` **8/8**).
 - **Ignored Test Investigation**: only `crates/pingnative-runtime/src/native.rs` (`macos_live_https_urlsession_post`, `#[cfg(target_os = "macos")]`) has `#[ignore = "live external HTTPS check"]` for external `https://httpbin.org/post`; all offline localhost/TLS checks run unignored (`0` ignored on Windows and Linux).
 - **Pending Targets**: live macOS and iOS native binary runs remain pending an Apple host.
 
@@ -114,3 +114,35 @@ Verified by compiling standalone Rust binaries (`emit_full_app_crate` via `bench
 | `@floating-ui/react@0.27.20` | No (`false`) | Explicitly rejected with `PING-E1301` (`document.createElement` unimplemented in AOT) |
 | `react-select@5.10.2` | No (`false`) | Explicitly rejected with `PING-E1301` (`document.createElement` unimplemented in AOT) |
 | `@mui/material@9.6.0` | No (`false`) | Explicitly rejected with `PING-E1301` (`document.createElement` unimplemented in AOT) |
+
+---
+
+## Phase 13.7 — Standard React DOM, Closure GC & UI Package Binary Verification
+
+Verified by compiling standalone Rust binaries (`benchmarks/phase13_7/run_phase13_7_diff.mjs` + `crates/pingnative-compiler/tests/aot_boundary.rs`, zero `pingnative-compiler` or `IrNativeApp` dependency). Compilation alone is still **not** counted as complete UI widget parity.
+
+### Compiled-Binary Parity & Diagnostic Suite (`7/7` Parity, `1/1` Diagnostic)
+
+| Case | Category | Native Binary Output / Behavior | Status |
+|---|---|---|---|
+| `lodash_es_binary_parity` (`camelCase`, `kebabCase`, `uniq`) | Parity | `helloWorld:foo-bar-baz:1,2,3` (matches `node`) | **Pass** |
+| `zod_validation_binary_parity` (`z.object`, `enum`, `safeParse`) | Parity | `true:false` (matches `node`) | **Pass** |
+| `dom_document_element_model_binary` (`createElement`, `createElementNS`, `getElementById`, `querySelector`, `querySelectorAll`, `appendChild`, `insertBefore`, `removeChild`, `classList`, `style`, `focus`/`blur`) | Parity | `true\|true\|panel\|true\|1\|180px\|180\|true\|false\|0` | **Pass** |
+| `mutation_observer_async_microtasks_binary` (`observe`, `takeRecords`, `disconnect`, async microtask delivery) | Parity | Observed childList/attribute mutation batching & cleanup (`DomTree`/`MutationObserverEngine`) | **Pass** |
+| `closure_gc_and_raf_lifecycle_binary` (`requestAnimationFrame` + `cancelAnimationFrame` + `__PingClosureTable` GC) | Parity | rAF callback fires, canceled ID skipped, closure count bounded (`aot_boundary` `closure_gc_and_observer_lifecycle_stay_bounded_across_1000_frames` across 1,000 frames: `mid <= 32`, `end <= mid`) | **Pass** |
+| `portal_and_observers_binary` (`<Portal>`, `ResizeObserver`, `IntersectionObserver`, `matchMedia`) | Parity | Portal focus/Escape dismissal + viewport resize observer parity | **Pass** |
+| `get_selection_binary` (`getSelection()`) | Parity | Valid native Selection handle (`removeAllRanges`/`toString`) | **Pass** |
+| `alert_unsupported_diagnostic` (`alert(...)`) | Diagnostic | Compile-time rejection with explicit `PING-E1301` | **Pass** |
+
+### Updated Real Installed NPM UI Library Audit (`benchmarks/phase13_7/run_phase13_7_diff.mjs`, `8/8` Binary-Compiled)
+
+| Package (Pinned Version) | Binary Compiled? | Observed Binary Execution & Honest Parity Boundary |
+|---|---|---|
+| `react-hook-form@7.93.0` | **Yes (`true`)** | Interactive submit verified in binary (`"Watch:ada@ping.dev:Sent:ok:ada@ping.dev"`). |
+| `framer-motion@15.0.2` | **Yes (`true`)** | Mount/render verified (`"MotionBox"`); scheduled via `ActiveMotion`. |
+| `@tanstack/react-virtual@3.14.32` | **Yes (`true`)** | Binary exports & runtime hooks verified (`"VirtualFn:function"`). |
+| `@radix-ui/react-dialog@1.3.4` | **Yes (`true`)** | Unblocked by `MutationObserver` + `createElement`; button/label mount (`"OpenDlg"`, `"RadixDlg"`). Full interactive Radix portal focus/dismissal parity remains partial/ongoing. |
+| `@radix-ui/react-popover@1.3.4` | **Yes (`true`)** | Unblocked by `DomTree`/`createElement`; button/label mount (`"OpenPop"`, `"RadixPop"`). Full popover positioning parity remains partial/ongoing. |
+| `@floating-ui/react@0.27.20` | **Yes (`true`)** | Binary module & hook availability (`"Floating:function"`). Full DOM floating layout parity remains partial/ongoing. |
+| `react-select@5.10.2` | **Yes (`true`)** | Binary module export (`"Select:object"`). Full complex dropdown/CSS-in-JS DOM layout parity remains partial/ongoing. |
+| `@mui/material@9.6.0` | **Yes (`true`)** | Binary module export (`"MuiBtn:object"`). Full Emotion CSS-in-JS / DOM layout parity remains partial/ongoing. |
