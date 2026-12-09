@@ -52,6 +52,8 @@ pub struct DomNode {
     pub parent: Option<i64>,
     pub children: Vec<i64>,
     pub listeners: BTreeMap<String, Vec<DomListener>>,
+    pub scroll_left: f64,
+    pub scroll_top: f64,
 }
 
 impl DomNode {
@@ -69,6 +71,8 @@ impl DomNode {
             parent,
             children: Vec::new(),
             listeners: BTreeMap::new(),
+            scroll_left: 0.0,
+            scroll_top: 0.0,
         }
     }
 
@@ -163,6 +167,8 @@ impl DomTree {
             parent: None,
             children: vec![HTML_ID],
             listeners: BTreeMap::new(),
+            scroll_left: 0.0,
+            scroll_top: 0.0,
         };
         doc.parent = None;
         let mut html = DomNode::element(HTML_ID, "html", None, Some(DOC_ID));
@@ -197,6 +203,12 @@ impl DomTree {
 
     pub fn node(&self, id: i64) -> Option<&DomNode> {
         self.nodes.get(&id)
+    }
+
+    pub fn clear_event_listeners(&mut self, id: i64) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.listeners.clear();
+        }
     }
 
     pub fn focused_id(&self) -> Option<i64> {
@@ -262,6 +274,8 @@ impl DomTree {
                 parent: None,
                 children: Vec::new(),
                 listeners: BTreeMap::new(),
+                scroll_left: 0.0,
+                scroll_top: 0.0,
             },
         );
         id
@@ -285,6 +299,8 @@ impl DomTree {
                 parent: None,
                 children: Vec::new(),
                 listeners: BTreeMap::new(),
+                scroll_left: 0.0,
+                scroll_top: 0.0,
             },
         );
         id
@@ -1182,6 +1198,75 @@ impl DomTree {
             }
         }
         None
+    }
+
+    pub fn set_scroll(&mut self, id: i64, left: Option<f64>, top: Option<f64>) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            if let Some(l) = left {
+                node.scroll_left = l.max(0.0);
+            }
+            if let Some(t) = top {
+                node.scroll_top = t.max(0.0);
+            }
+        }
+    }
+
+    pub fn offset_parent_of(&self, id: i64) -> Option<i64> {
+        if matches!(id, DOC_ID | HTML_ID | BODY_ID) || !self.is_connected(id) {
+            return None;
+        }
+        let node = self.nodes.get(&id)?;
+        let disp = node.inline_style.get("display").map(String::as_str);
+        let pos = node.inline_style.get("position").map(String::as_str);
+        if disp == Some("none") || pos == Some("fixed") {
+            return None;
+        }
+        let mut cur = node.parent;
+        while let Some(aid) = cur {
+            if aid == BODY_ID {
+                return Some(BODY_ID);
+            }
+            if aid == HTML_ID || aid == DOC_ID {
+                return None;
+            }
+            if let Some(anc) = self.nodes.get(&aid) {
+                let anc_pos = anc.inline_style.get("position").map(String::as_str);
+                let anc_tr = anc.inline_style.get("transform").map(String::as_str);
+                let is_positioned = anc_pos.is_some_and(|p| p != "static")
+                    || anc.class_list.iter().any(|c| matches!(c.as_str(), "relative" | "absolute" | "fixed" | "sticky"))
+                    || anc_tr.is_some_and(|t| t != "none");
+                if is_positioned {
+                    return Some(aid);
+                }
+                cur = anc.parent;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    pub fn matches_selector(&self, id: i64, selector: &str) -> bool {
+        let s = selector.trim();
+        if s.is_empty() {
+            return false;
+        }
+        if s == ":popover-open" {
+            return self
+                .nodes
+                .get(&id)
+                .is_some_and(|n| n.attributes.get("data-popover-open").is_some_and(|v| v == "true"));
+        }
+        if s == ":modal" {
+            return self
+                .nodes
+                .get(&id)
+                .is_some_and(|n| n.attributes.get("aria-modal").is_some_and(|v| v == "true"));
+        }
+        s.split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .any(|part| self.matches_complex_selector(id, part))
     }
 
     pub fn query_selector(&self, scope_id: i64, selector: &str) -> Option<i64> {

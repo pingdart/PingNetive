@@ -1612,26 +1612,30 @@ pub fn js_object_call(method: &str, args: &[StateValue]) -> StateValue {
         }
         "getPrototypeOf" => args
             .first()
-            .and_then(|o| match o {
-                StateValue::Object(m) => m.get("__proto").cloned(),
-                StateValue::Array(_) => {
-                    Some(StateValue::Text("__pn_builtin:Array.prototype".into()))
-                }
-                _ => None,
+            .and_then(|o| {
+                crate::browser::aot_browser_prop(o, "__proto__").or_else(|| match o {
+                    StateValue::Object(m) => m.get("__proto").cloned(),
+                    StateValue::Array(_) => {
+                        Some(StateValue::Text("__pn_builtin:Array.prototype".into()))
+                    }
+                    _ => None,
+                })
             })
             .unwrap_or(StateValue::Null),
         "setPrototypeOf" => {
             let mut obj = args.first().cloned().unwrap_or(StateValue::Null);
             let proto = args.get(1).cloned().unwrap_or(StateValue::Null);
-            if let StateValue::Object(ref mut m) = obj {
-                m.insert("__proto".into(), proto.clone());
-                if let StateValue::Object(pm) = proto {
-                    if let Some(cls) = pm.get("__cls") {
-                        m.insert("__cls".into(), cls.clone());
-                    }
-                    for (k, v) in pm {
-                        if !k.starts_with("__") && !m.contains_key(&k) {
-                            m.insert(k, v);
+            if !crate::browser::aot_browser_set_prop(&obj, "__proto__", &proto) {
+                if let StateValue::Object(ref mut m) = obj {
+                    m.insert("__proto".into(), proto.clone());
+                    if let StateValue::Object(pm) = proto {
+                        if let Some(cls) = pm.get("__cls") {
+                            m.insert("__cls".into(), cls.clone());
+                        }
+                        for (k, v) in pm {
+                            if !k.starts_with("__") && !m.contains_key(&k) {
+                                m.insert(k, v);
+                            }
                         }
                     }
                 }
@@ -1684,6 +1688,23 @@ pub fn js_object_call(method: &str, args: &[StateValue]) -> StateValue {
             } else {
                 StateValue::Null
             }
+        }
+        "getOwnPropertyDescriptors" => {
+            let Some(StateValue::Object(m)) = args.first() else {
+                return StateValue::Object(BTreeMap::new());
+            };
+            let mut out = BTreeMap::new();
+            for (k, v) in m {
+                if !k.starts_with("__pn_") && !k.starts_with("__cls") && k.as_str() != "__proto" {
+                    let mut desc = BTreeMap::new();
+                    desc.insert("value".into(), v.clone());
+                    desc.insert("writable".into(), StateValue::Bool(true));
+                    desc.insert("enumerable".into(), StateValue::Bool(true));
+                    desc.insert("configurable".into(), StateValue::Bool(true));
+                    out.insert(k.clone(), StateValue::Object(desc));
+                }
+            }
+            StateValue::Object(out)
         }
         "getOwnPropertySymbols" => StateValue::Array(Vec::new()),
         "is" => {

@@ -27,17 +27,37 @@ function readPkgVersion(pkg) {
   }
 }
 
-function runWorkerBatch(name, tsxSource, actionList) {
+function runWorkerBatch(name, tsxSource, actionList, packageFixtures = []) {
   fs.mkdirSync(path.join(TMP_APP_DIR, "src/app"), { recursive: true });
-  fs.symlinkSync(
-    path.join(UI_ROOT, "node_modules"),
-    path.join(TMP_APP_DIR, "node_modules"),
-    "dir"
-  );
+  const appNodeModules = path.join(TMP_APP_DIR, "node_modules");
+  if (packageFixtures.length === 0) {
+    fs.symlinkSync(path.join(UI_ROOT, "node_modules"), appNodeModules, "dir");
+  } else {
+    fs.mkdirSync(appNodeModules, { recursive: true });
+    for (const entry of fs.readdirSync(path.join(UI_ROOT, "node_modules"))) {
+      fs.symlinkSync(
+        path.join(UI_ROOT, "node_modules", entry),
+        path.join(appNodeModules, entry),
+        "dir",
+      );
+    }
+    for (const fixture of packageFixtures) {
+      const fixtureDir = path.join(appNodeModules, fixture.name);
+      fs.mkdirSync(fixtureDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(fixtureDir, "package.json"),
+        JSON.stringify({ name: fixture.name, version: "1.0.0", type: "module", main: "./index.js" }),
+      );
+      fs.writeFileSync(path.join(fixtureDir, "index.js"), fixture.source);
+    }
+  }
   const pagePath = path.join(TMP_APP_DIR, "src/app", name);
   fs.writeFileSync(pagePath, tsxSource);
   const args = [pagePath, `--actions-batch=${actionList.join(";;")}`];
   const res = spawnSync(WORKER, args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  if (process.env.PN_TRACE_VNODE && (name.includes("react_select") || name.includes("hook_state"))) {
+    process.stderr.write(res.stderr || "");
+  }
   fs.rmSync(path.join(TMP_APP_DIR, "node_modules"), { recursive: true, force: true });
   const raw = (res.stdout || "").trim().split("\n").pop() || "";
   try {
@@ -412,22 +432,41 @@ import Select from "react-select";
 const opts = [{ value: "crm", label: "CRM" }, { value: "hrm", label: "HRM" }, { value: "erp", label: "ERP" }];
 export default function P() {
   const [val, setVal] = useState(opts[0]);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [lastKey, setLastKey] = useState("none");
   return (
     <div className="p-4">
-      <Select inputId="sel-1" options={opts} value={val} onChange={(v) => setVal(v)} />
+      <Select
+        inputId="sel-1"
+        options={opts}
+        value={val}
+        onChange={(v) => setVal(v)}
+        onKeyDown={(event) => setLastKey(event.key)}
+        onMenuOpen={() => setMenuOpen(true)}
+        onMenuClose={() => setMenuOpen(false)}
+      />
+      <text>Menu:{String(menuOpen)}</text>
+      <text>Key:{lastKey}</text>
       <text>Selected:{val ? val.value : "none"}</text>
     </div>
   );
 }`,
     steps: [
       { label: "mount", actions: "" },
-      { label: "key_interact", actions: "key:ArrowDown,key:Enter" },
+      { label: "focus_input", actions: "click:sel-1" },
+      { label: "open_menu", actions: "click:sel-1,key:ArrowDown" },
+      { label: "next_option", actions: "click:sel-1,key:ArrowDown,key:ArrowDown" },
+      { label: "select_option", actions: "click:sel-1,key:ArrowDown,key:ArrowDown,key:Enter" },
     ],
     evaluate: (stepResults) => {
       const m = stepResults[0];
-      const k = stepResults[1];
+      const k = stepResults[4];
       const mounted = Boolean(m.ok && m.probe?.texts.includes("Selected:crm"));
-      const changed = Boolean(k.ok && k.probe?.texts.includes("Selected:hrm"));
+      const changed = Boolean(
+        k.ok &&
+        k.probe?.texts.includes("Selected:hrm") &&
+        k.probe?.texts.includes("Menu:false")
+      );
       return {
         mounted,
         interactivePassed: mounted && changed,
@@ -599,8 +638,17 @@ for (const u of uiMatrixCases) {
       compileAndRunMs: idx === 0 ? (w.compileAndRunMs ?? null) : null,
       jsFns: idx === 0 ? (w.jsFns ?? null) : null,
       errorCode: (sub && sub.errorCode) || w.errorCode || null,
+      compilerExitCode: w.compilerExitCode ?? null,
+      generatedSourcePath: w.generatedSourcePath ?? null,
+      stderrPath: w.stderrPath ?? null,
+      stdoutPath: w.stdoutPath ?? null,
       errorMsg: (sub && sub.stderr) || w.errorMsg || w.stderr || null,
-      probe: sub && sub.probe ? { texts: sub.probe.texts, portals: sub.probe.portals, vpW: sub.probe.vpW } : null,
+      probe: sub && sub.probe ? {
+        texts: sub.probe.texts,
+        portals: sub.probe.portals,
+        vpW: sub.probe.vpW,
+        a11y: u.pkg === "react-select" ? sub.probe.a11y : null,
+      } : null,
     };
   });
   const binaryCompiled = stepResults.every((s) => s.ok);
@@ -617,6 +665,42 @@ for (const u of uiMatrixCases) {
     steps: stepResults,
   });
 }
+
+const hookStateRegression = runWorkerBatch(
+  "p138_hook_state_regression.tsx",
+  `import { HookStateRegression as AotHookStateRegression } from "hook-state-fixture";
+export default function HookStateRegression() {
+  return <AotHookStateRegression />;
+}`,
+  ["click_xy:640x96,click_xy:640x96"],
+  [{
+    name: "hook-state-fixture",
+    source: `import * as React from "react";
+import { useCallback, useState } from "react";
+export function HookStateRegression() {
+  const [count, setCount] = useState(0);
+  const [status, setStatus] = useState("idle");
+  const onClick = useCallback(() => {
+    const increment = () => setCount((current) => current + 1);
+    const update = () => {
+      increment();
+      setStatus("updated");
+    };
+    update();
+  }, []);
+  return React.createElement("div", null,
+    React.createElement("button", { id: "hook-frame-probe", onClick }, "HookFrameProbe"),
+    React.createElement("text", null, "HookCount:" + count + ":HookStatus:" + status),
+  );
+}`,
+  }],
+);
+const hookStateProbe = hookStateRegression.probes?.[0];
+const hookStateRegressionPassed = Boolean(
+  hookStateRegression.ok &&
+  hookStateProbe?.ok &&
+  hookStateProbe.probe?.texts.includes("HookCount:2:HookStatus:updated"),
+);
 
 fs.rmSync(TMP_APP_DIR, { recursive: true, force: true });
 
@@ -635,6 +719,11 @@ const report = {
     mounted: uiResults.filter((r) => r.mounted).length,
     interactivePassed: uiResults.filter((r) => r.interactivePassed).length,
   },
+  hookStateRegression: {
+    passed: hookStateRegressionPassed,
+    jsFns: hookStateRegression.jsFns ?? null,
+    probe: hookStateProbe ?? null,
+  },
   coreResults,
   uiResults,
 };
@@ -645,6 +734,12 @@ console.log(JSON.stringify({
   platform: report.platform,
   coreSummary: report.coreSummary,
   uiSummary: report.uiSummary,
+  hookStateRegression: {
+    passed: report.hookStateRegression.passed,
+    jsFns: report.hookStateRegression.jsFns,
+    texts: report.hookStateRegression.probe?.probe?.texts,
+    errorCode: report.hookStateRegression.probe?.errorCode,
+  },
   coreDetails: coreResults.map((r) => ({ id: r.id, passed: r.passed, texts: r.texts, errorCode: r.errorCode })),
   uiDetails: uiResults.map((r) => ({
     pkg: r.pkg,

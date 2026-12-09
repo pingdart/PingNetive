@@ -1042,6 +1042,47 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
                 "Date.UTC" => {
                     StateValue::Int(pingnative_runtime::web_apis::js_date_utc_ms(&eval_args))
                 }
+                "Promise.new" => pingnative_runtime::browser::aot_promise_new(
+                    eval_args.first().unwrap_or(&StateValue::Null),
+                ),
+                "Promise.resolve" => pingnative_runtime::browser::aot_promise_resolve(
+                    eval_args.first().unwrap_or(&StateValue::Null),
+                ),
+                "Promise.reject" => pingnative_runtime::browser::aot_promise_reject(
+                    eval_args.first().unwrap_or(&StateValue::Null),
+                ),
+                "Promise.all" => pingnative_runtime::browser::aot_promise_all(
+                    eval_args.first().unwrap_or(&StateValue::Null),
+                ),
+                "Promise.race" => pingnative_runtime::browser::aot_promise_race(
+                    eval_args.first().unwrap_or(&StateValue::Null),
+                ),
+                "Promise.allSettled" => pingnative_runtime::browser::aot_promise_all_settled(
+                    eval_args.first().unwrap_or(&StateValue::Null),
+                ),
+                "queueMicrotask" => {
+                    pingnative_runtime::browser::aot_queue_microtask(
+                        eval_args.first().unwrap_or(&StateValue::Null),
+                    );
+                    StateValue::Null
+                }
+                "setTimeout" => StateValue::Int(pingnative_runtime::browser::aot_set_timeout(
+                    eval_args.first().unwrap_or(&StateValue::Null),
+                    eval_args.get(1).map(StateValue::as_f64).unwrap_or(0.0),
+                    eval_args.get(2..).unwrap_or(&[]),
+                )),
+                "clearTimeout" => {
+                    pingnative_runtime::browser::aot_clear_timeout(
+                        eval_args.first().map(StateValue::as_i64).unwrap_or(0),
+                    );
+                    StateValue::Null
+                }
+                other if other.starts_with("Math.") => {
+                    pingnative_runtime::web_apis::js_math_call(&other["Math.".len()..], &eval_args)
+                }
+                other if other.starts_with("Object.") => {
+                    pingnative_runtime::web_apis::js_object_call(&other["Object.".len()..], &eval_args)
+                }
                 _ => StateValue::Null,
             }
         }

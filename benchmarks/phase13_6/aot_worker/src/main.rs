@@ -109,6 +109,9 @@ fn main() {
 
     let manifest = fs::read_to_string(work_dir.join("Cargo.toml")).unwrap_or_default();
     let lib_src = fs::read_to_string(work_dir.join("src/lib.rs")).unwrap_or_default();
+    if std::env::var("PN_TRACE_VNODE").is_ok() {
+        let _ = fs::write("/tmp/pn_aot_lib_dump.rs", &lib_src);
+    }
     // Production evaluator exclusion checks
     let boundary_clean = !manifest.contains("pingnative-compiler")
         && !lib_src.contains("IrNativeApp")
@@ -297,21 +300,31 @@ fn main() {
 
     if !build.status.success() {
         let stderr = String::from_utf8_lossy(&build.stderr);
+        let stdout = String::from_utf8_lossy(&build.stdout);
         let e1301 = stderr
             .lines()
             .find(|l| l.contains("PING-E1301") || l.contains("PING-E1306"))
             .unwrap_or("")
             .trim()
             .to_string();
+        let stderr_path = work_dir.join("rustc.stderr");
+        let stdout_path = work_dir.join("rustc.stdout");
+        let _ = fs::write(&stderr_path, stderr.as_ref());
+        let _ = fs::write(&stdout_path, stdout.as_ref());
+        let source_path = work_dir.join("src/lib.rs");
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "{{\"ok\":false,\"stage\":\"rustc\",\"compileMs\":{:.2},\"jsFns\":{},\"errorCode\":{},\"stderr\":{}}}",
+            "{{\"ok\":false,\"stage\":\"rustc\",\"compileMs\":{:.2},\"jsFns\":{},\"errorCode\":{},\"compilerExitCode\":{},\"generatedSourcePath\":{},\"stderrPath\":{},\"stdoutPath\":{},\"stderr\":{},\"stdout\":{}}}",
             ms,
             js_fns,
             json_esc(if e1301.is_empty() { "RUSTC_ERROR" } else { &e1301 }),
-            json_esc(&stderr.chars().take(1200).collect::<String>())
+            build.status.code().unwrap_or(-1),
+            json_esc(&source_path.to_string_lossy()),
+            json_esc(&stderr_path.to_string_lossy()),
+            json_esc(&stdout_path.to_string_lossy()),
+            json_esc(&stderr),
+            json_esc(&stdout)
         );
-        let _ = fs::remove_dir_all(&work_dir);
         return;
     }
 
@@ -326,6 +339,9 @@ fn main() {
         for scenario in batch_raw.split(";;") {
             match Command::new(&bin_path).arg(scenario).output() {
                 Ok(out) if out.status.success() => {
+                    if !out.stderr.is_empty() && std::env::var("PN_TRACE_VNODE").is_ok() {
+                        eprint!("=== SCENARIO {} ===\n{}", scenario, String::from_utf8_lossy(&out.stderr));
+                    }
                     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     batch_probes.push(format!("{{\"ok\":true,\"probe\":{stdout}}}"));
                 }
@@ -361,6 +377,9 @@ fn main() {
 
     match run {
         Ok(out) if out.status.success() => {
+            if !out.stderr.is_empty() && std::env::var("PN_TRACE_VNODE").is_ok() {
+                eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            }
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
             println!(
                 "{{\"ok\":true,\"binaryExecuted\":true,\"evaluatorExcluded\":true,\"compileAndRunMs\":{:.2},\"jsFns\":{},\"probe\":{}}}",

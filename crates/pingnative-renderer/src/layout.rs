@@ -777,6 +777,7 @@ fn resolve_inherited_styles(
         system_bar: node.system_bar.clone(),
         portal: node.portal.clone(),
         virtual_spec: node.virtual_spec.clone(),
+        vnode_listeners: node.vnode_listeners.clone(),
         children,
     }
 }

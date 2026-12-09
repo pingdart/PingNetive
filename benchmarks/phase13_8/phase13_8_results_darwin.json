@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-09T07:28:41.899Z",
+  "generatedAt": "2026-12-09T14:56:30.585Z",
   "platform": "darwin-arm64",
   "nodeVersion": "v26.13.1",
   "coreSummary": {
@@ -13,13 +13,62 @@
     "mounted": 9,
     "interactivePassed": 7
   },
+  "hookStateRegression": {
+    "passed": true,
+    "jsFns": 5,
+    "probe": {
+      "ok": true,
+      "probe": {
+        "ok": true,
+        "evaluatorExcluded": true,
+        "portals": 0,
+        "vpW": 1280,
+        "vpH": 800,
+        "domNodes": 6,
+        "moCount": 0,
+        "texts": [
+          "Home",
+          "HookFrameProbe",
+          "HookCount:2:HookStatus:updated"
+        ],
+        "a11y": [
+          {
+            "id": 8100,
+            "role": "Button",
+            "name": "Home",
+            "x": 1216.77,
+            "y": 12,
+            "w": 51.23,
+            "h": 30.4,
+            "focused": false,
+            "clickable": true,
+            "posInSet": 0,
+            "setSize": 0
+          },
+          {
+            "id": 191,
+            "role": "Button",
+            "name": "HookFrameProbe",
+            "x": 515.14,
+            "y": 78.4,
+            "w": 249.72,
+            "h": 35.2,
+            "focused": true,
+            "clickable": true,
+            "posInSet": 0,
+            "setSize": 0
+          }
+        ]
+      }
+    }
+  },
   "coreResults": [
     {
       "id": "css_stylesheet_vars_media_computed_style",
       "area": "P0-002 CSS-in-JS & PingCSS",
       "expected": "#2563eb|rgb(37, 99, 235)|14px|10px|rgb(15, 23, 42)",
       "passed": true,
-      "compileAndRunMs": 3926.16,
+      "compileAndRunMs": 4403.39,
       "jsFns": 2,
       "texts": [
         "Home",
@@ -33,7 +82,7 @@
       "area": "P0-003 DOM Event Propagation",
       "expected": "1:outer>2:inner|false|1|KeyboardEvent:Escape:true",
       "passed": true,
-      "compileAndRunMs": 1997.8,
+      "compileAndRunMs": 2336.91,
       "jsFns": 6,
       "texts": [
         "Home",
@@ -47,7 +96,7 @@
       "area": "P0-003 Focus/Pointer/Input Events",
       "expected": "focus:btn1>focusin:btn1>blur:btn1:btn2>focusout:btn1>focus:btn2|pointer:pen:42|input:insertText:hi",
       "passed": true,
-      "compileAndRunMs": 1940.31,
+      "compileAndRunMs": 2235.34,
       "jsFns": 9,
       "texts": [
         "Home",
@@ -72,9 +121,13 @@
           "label": "mount",
           "ok": true,
           "evaluatorExcluded": true,
-          "compileAndRunMs": 1838.17,
+          "compileAndRunMs": 2052.38,
           "jsFns": 0,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -84,7 +137,8 @@
               "Status:idle:Err:no"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -94,6 +148,10 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -104,7 +162,8 @@
               "Status:submitted:ada@ping.dev:Err:no"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -114,6 +173,10 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -123,7 +186,8 @@
               "Status:reset:Err:no"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         }
       ]
@@ -142,9 +206,13 @@
           "label": "initial_closed",
           "ok": true,
           "evaluatorExcluded": true,
-          "compileAndRunMs": 5966.56,
-          "jsFns": 503,
+          "compileAndRunMs": 6274.83,
+          "jsFns": 507,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -153,7 +221,8 @@
               "DlgOpen:false"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -163,6 +232,10 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -174,7 +247,8 @@
               "CloseBtn"
             ],
             "portals": 1,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -184,6 +258,10 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -192,7 +270,8 @@
               "DlgOpen:false"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -202,6 +281,10 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -210,7 +293,8 @@
               "DlgOpen:false"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         }
       ]
@@ -229,9 +313,13 @@
           "label": "initial_closed",
           "ok": true,
           "evaluatorExcluded": true,
-          "compileAndRunMs": 9377.63,
-          "jsFns": 694,
+          "compileAndRunMs": 8016.45,
+          "jsFns": 706,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -240,7 +328,8 @@
               "PopOpen:false"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -250,6 +339,10 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -259,7 +352,8 @@
               "RadixPopBody"
             ],
             "portals": 1,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -269,6 +363,10 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -277,7 +375,8 @@
               "PopOpen:false"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         }
       ]
@@ -298,17 +397,22 @@
           "label": "mount_and_compute",
           "ok": true,
           "evaluatorExcluded": true,
-          "compileAndRunMs": 9859.48,
-          "jsFns": 696,
+          "compileAndRunMs": 8464.15,
+          "jsFns": 726,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
               "Home",
-              "FloatingHook:object::Calc:pending"
+              "FloatingHook:object:bottom:Calc:bottom:60,98"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         }
       ]
@@ -329,34 +433,278 @@
           "label": "mount",
           "ok": true,
           "evaluatorExcluded": true,
-          "compileAndRunMs": 13276.01,
-          "jsFns": 966,
+          "compileAndRunMs": 11496.14,
+          "jsFns": 656,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
               "Home",
+              "object",
+              "CRM",
+              "Menu:false",
+              "Key:none",
               "Selected:crm"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": [
+              {
+                "id": 8100,
+                "role": "Button",
+                "name": "Home",
+                "x": 1216.77,
+                "y": 12,
+                "w": 51.23,
+                "h": 30.4,
+                "focused": false,
+                "clickable": true,
+                "posInSet": 0,
+                "setSize": 0
+              },
+              {
+                "id": 295,
+                "role": "Edit",
+                "name": "input",
+                "x": 560,
+                "y": 113.6,
+                "w": 160,
+                "h": 19.2,
+                "focused": false,
+                "clickable": false,
+                "posInSet": 0,
+                "setSize": 0
+              },
+              {
+                "id": 297,
+                "role": "Text",
+                "name": "span",
+                "x": 560,
+                "y": 132.8,
+                "w": 0,
+                "h": 0,
+                "focused": false,
+                "clickable": false,
+                "posInSet": 0,
+                "setSize": 0
+              }
+            ]
           }
         },
         {
-          "label": "key_interact",
+          "label": "focus_input",
           "ok": true,
           "evaluatorExcluded": true,
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
               "Home",
+              "object",
+              "__ping_fn__:13632130",
+              "Menu:false",
+              "Key:none",
               "Selected:crm"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": [
+              {
+                "id": 8100,
+                "role": "Button",
+                "name": "Home",
+                "x": 1216.77,
+                "y": 12,
+                "w": 51.23,
+                "h": 30.4,
+                "focused": false,
+                "clickable": true,
+                "posInSet": 0,
+                "setSize": 0
+              },
+              {
+                "id": 296,
+                "role": "Text",
+                "name": "__ping_fn__:13632130",
+                "x": 556.33,
+                "y": 113.6,
+                "w": 167.34,
+                "h": 19.2,
+                "focused": false,
+                "clickable": false,
+                "posInSet": 0,
+                "setSize": 0
+              }
+            ]
+          }
+        },
+        {
+          "label": "open_menu",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "object",
+              "__ping_fn__:13632130",
+              "Menu:false",
+              "Key:none",
+              "Selected:crm"
+            ],
+            "portals": 0,
+            "vpW": 1280,
+            "a11y": [
+              {
+                "id": 8100,
+                "role": "Button",
+                "name": "Home",
+                "x": 1216.77,
+                "y": 12,
+                "w": 51.23,
+                "h": 30.4,
+                "focused": false,
+                "clickable": true,
+                "posInSet": 0,
+                "setSize": 0
+              },
+              {
+                "id": 296,
+                "role": "Text",
+                "name": "__ping_fn__:13632130",
+                "x": 556.33,
+                "y": 113.6,
+                "w": 167.34,
+                "h": 19.2,
+                "focused": false,
+                "clickable": false,
+                "posInSet": 0,
+                "setSize": 0
+              }
+            ]
+          }
+        },
+        {
+          "label": "next_option",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "object",
+              "__ping_fn__:13632130",
+              "Menu:false",
+              "Key:none",
+              "Selected:crm"
+            ],
+            "portals": 0,
+            "vpW": 1280,
+            "a11y": [
+              {
+                "id": 8100,
+                "role": "Button",
+                "name": "Home",
+                "x": 1216.77,
+                "y": 12,
+                "w": 51.23,
+                "h": 30.4,
+                "focused": false,
+                "clickable": true,
+                "posInSet": 0,
+                "setSize": 0
+              },
+              {
+                "id": 296,
+                "role": "Text",
+                "name": "__ping_fn__:13632130",
+                "x": 556.33,
+                "y": 113.6,
+                "w": 167.34,
+                "h": 19.2,
+                "focused": false,
+                "clickable": false,
+                "posInSet": 0,
+                "setSize": 0
+              }
+            ]
+          }
+        },
+        {
+          "label": "select_option",
+          "ok": true,
+          "evaluatorExcluded": true,
+          "compileAndRunMs": null,
+          "jsFns": null,
+          "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
+          "errorMsg": null,
+          "probe": {
+            "texts": [
+              "Home",
+              "object",
+              "__ping_fn__:13632130",
+              "Menu:false",
+              "Key:none",
+              "Selected:crm"
+            ],
+            "portals": 0,
+            "vpW": 1280,
+            "a11y": [
+              {
+                "id": 8100,
+                "role": "Button",
+                "name": "Home",
+                "x": 1216.77,
+                "y": 12,
+                "w": 51.23,
+                "h": 30.4,
+                "focused": false,
+                "clickable": true,
+                "posInSet": 0,
+                "setSize": 0
+              },
+              {
+                "id": 296,
+                "role": "Text",
+                "name": "__ping_fn__:13632130",
+                "x": 556.33,
+                "y": 113.6,
+                "w": 167.34,
+                "h": 19.2,
+                "focused": false,
+                "clickable": false,
+                "posInSet": 0,
+                "setSize": 0
+              }
+            ]
           }
         }
       ]
@@ -368,27 +716,30 @@
       "binaryCompiled": true,
       "mounted": true,
       "interactivePassed": true,
-      "limitations": [
-        "createTheme nested palette.primary.main deepmerge resolution & full MUI Emotion visual styling pending"
-      ],
+      "limitations": [],
       "nodeOut": null,
       "steps": [
         {
           "label": "mount",
           "ok": true,
           "evaluatorExcluded": true,
-          "compileAndRunMs": 28175.03,
-          "jsFns": 1646,
+          "compileAndRunMs": 66532.73,
+          "jsFns": 2440,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
               "Home",
               "MuiAction",
-              "MuiCount:0:Theme:"
+              "MuiCount:0:Theme:#1976d2"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -398,15 +749,20 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
               "Home",
               "MuiAction",
-              "MuiCount:1:Theme:"
+              "MuiCount:1:Theme:#1976d2"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         }
       ]
@@ -425,9 +781,13 @@
           "label": "mount",
           "ok": true,
           "evaluatorExcluded": true,
-          "compileAndRunMs": 3819.61,
-          "jsFns": 189,
+          "compileAndRunMs": 4854.14,
+          "jsFns": 184,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -435,7 +795,8 @@
               "EmotionCard:ready:string"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         }
       ]
@@ -454,9 +815,13 @@
           "label": "mount",
           "ok": true,
           "evaluatorExcluded": true,
-          "compileAndRunMs": 1751.79,
+          "compileAndRunMs": 2204.04,
           "jsFns": 0,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -465,7 +830,8 @@
               "MotionState:false"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -475,6 +841,10 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -483,7 +853,8 @@
               "MotionState:true"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         }
       ]
@@ -502,9 +873,13 @@
           "label": "initial_window",
           "ok": true,
           "evaluatorExcluded": true,
-          "compileAndRunMs": 3754.1,
+          "compileAndRunMs": 4395.59,
           "jsFns": 213,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -530,7 +905,8 @@
               "VRow-17"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         },
         {
@@ -540,6 +916,10 @@
           "compileAndRunMs": null,
           "jsFns": null,
           "errorCode": null,
+          "compilerExitCode": null,
+          "generatedSourcePath": null,
+          "stderrPath": null,
+          "stdoutPath": null,
           "errorMsg": null,
           "probe": {
             "texts": [
@@ -568,7 +948,8 @@
               "VRow-27"
             ],
             "portals": 0,
-            "vpW": 1280
+            "vpW": 1280,
+            "a11y": null
           }
         }
       ]

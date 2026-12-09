@@ -63,6 +63,7 @@ pub struct JsFuncIr {
     pub rest_param: Option<String>,
     pub body: Vec<JsStmt>,
     pub captures: Vec<(String, StateValue)>,
+    pub is_async: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,8 +75,8 @@ pub struct JsParam {
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsPattern {
     Ident(String),
-    Object(Vec<(String, Option<String>, Option<JsExpr>)>),
-    Array(Vec<(Option<String>, Option<JsExpr>)>, Option<String>),
+    Object(Vec<(String, JsPattern, Option<JsExpr>)>, Option<String>),
+    Array(Vec<(Option<JsPattern>, Option<JsExpr>)>, Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +124,7 @@ pub enum JsStmt {
         try_body: Vec<JsStmt>,
         catch_var: Option<String>,
         catch_body: Vec<JsStmt>,
+        finally_body: Vec<JsStmt>,
     },
     Throw(JsExpr),
     Return(Option<JsExpr>),
@@ -251,6 +253,7 @@ pub enum JsExpr {
         op: JsAssignOp,
         value: Box<JsExpr>,
     },
+    Spread(Box<JsExpr>),
     Seq(Vec<JsExpr>),
 }
 
@@ -344,6 +347,7 @@ struct ModuleScanState<'a> {
     pending_exports: Vec<(String, String)>,
     pending_evals: Vec<(String, JsExpr, bool)>,
     pending_expr_exports: Vec<(String, JsExpr)>,
+    pending_prop_assigns: Vec<(String, String, JsExpr)>,
     default_return: Option<JsExpr>,
 }
 
@@ -625,6 +629,7 @@ impl JsCompilerSession {
             pending_exports: Vec::new(),
             pending_evals: Vec::new(),
             pending_expr_exports: Vec::new(),
+            pending_prop_assigns: Vec::new(),
             default_return: None,
         };
 
@@ -634,20 +639,46 @@ impl JsCompilerSession {
         // Pass 2a: Re-evaluate top-level const/let/var initializers that depended on hoisted functions.
         for (name, expr, is_export) in std::mem::take(&mut state.pending_evals) {
             if self.compile_started.elapsed().as_millis() >= MAX_MODULE_BUDGET_MS
-                || self.bundle.functions.len() > 2_000
+                || self.bundle.functions.len() > 8_000
             {
                 break;
             }
-            if let Some(val) =
-                eval_top_expr_frozen(&expr, &mut self.bundle, &state.env_consts, &state.local_fns)
+            if let Ok(val) =
+                eval_top_expr_frozen_res(&expr, &mut self.bundle, &state.env_consts, &state.local_fns)
             {
                 state.env_consts.insert(name.clone(), val.clone());
                 if is_export {
                     if let Some(fid) = decode_fn_val(&val) {
+                        state.local_fns.insert(name.clone(), fid);
                         state.exports.insert(name, JsExportTarget::Function(fid));
                     } else {
                         state.exports.insert(name, JsExportTarget::Const(val));
                     }
+                } else if let Some(fid) = decode_fn_val(&val) {
+                    state.local_fns.insert(name, fid);
+                }
+            }
+        }
+
+        // Pass 2a-bis: Replay deferred property assignments (e.g. `Select.defaultProps = defaultProps;`)
+        for (lhs, prop, rhs_expr) in std::mem::take(&mut state.pending_prop_assigns) {
+            let owner_val = state
+                .env_consts
+                .get(&lhs)
+                .cloned()
+                .or_else(|| state.local_fns.get(&lhs).map(|fid| encode_fn_val(*fid)));
+            if let Some(ov) = owner_val {
+                if let Some(val) = eval_top_expr_frozen(
+                    &rhs_expr,
+                    &mut self.bundle,
+                    &state.env_consts,
+                    &state.local_fns,
+                ) {
+                    let _ = pingnative_runtime::browser::aot_browser_set_prop(&ov, &prop, &val);
+                    if let Some(fid) = decode_fn_val(&ov) {
+                        self.bundle.fn_props.insert((fid, prop.clone()), val.clone());
+                    }
+                    state.env_consts.insert(format!("{lhs}.{prop}"), val);
                 }
             }
         }
@@ -655,7 +686,7 @@ impl JsCompilerSession {
         // Pass 2b: Evaluate deferred export expressions (e.g. `module.exports = createColors()`).
         for (exp_name, expr) in std::mem::take(&mut state.pending_expr_exports) {
             if self.compile_started.elapsed().as_millis() >= MAX_MODULE_BUDGET_MS
-                || self.bundle.functions.len() > 2_000
+                || self.bundle.functions.len() > 8_000
             {
                 break;
             }
@@ -674,7 +705,9 @@ impl JsCompilerSession {
             if state.exports.contains_key(&exp_name) {
                 continue;
             }
-            if let Some(&id) = state.local_fns.get(&ident) {
+            if let Some(val) = state.env_consts.get(&ident).cloned() {
+                bind_frozen_value_export(&exp_name, val, &mut state.exports);
+            } else if let Some(&id) = state.local_fns.get(&ident) {
                 state.exports.insert(exp_name, JsExportTarget::Function(id));
             } else if state.local_classes.contains_key(&ident) {
                 if let Some(cid) = self.bundle.classes.get(&ident).and_then(|c| c.ctor_fn) {
@@ -682,8 +715,6 @@ impl JsCompilerSession {
                         .exports
                         .insert(exp_name, JsExportTarget::ClassCtor(cid));
                 }
-            } else if let Some(val) = state.env_consts.get(&ident).cloned() {
-                bind_frozen_value_export(&exp_name, val, &mut state.exports);
             } else {
                 let prefix = format!("{ident}.");
                 for (k, id) in &state.local_fns {
@@ -1014,7 +1045,15 @@ impl JsCompilerSession {
                         }
                     } else {
                         for (orig, alias) in list {
-                            if let Some(&id) = state.local_fns.get(&orig) {
+                            if let Some(v) = state.env_consts.get(&orig) {
+                                if let Some(fid) = decode_fn_val(v) {
+                                    state.exports.insert(alias, JsExportTarget::Function(fid));
+                                } else {
+                                    state
+                                        .exports
+                                        .insert(alias, JsExportTarget::Const(v.clone()));
+                                }
+                            } else if let Some(&id) = state.local_fns.get(&orig) {
                                 state.exports.insert(alias, JsExportTarget::Function(id));
                             } else if state.local_classes.contains_key(&orig) {
                                 if let Some(cdef) = self.bundle.classes.get(&orig) {
@@ -1022,10 +1061,6 @@ impl JsCompilerSession {
                                         state.exports.insert(alias, JsExportTarget::ClassCtor(cid));
                                     }
                                 }
-                            } else if let Some(v) = state.env_consts.get(&orig) {
-                                state
-                                    .exports
-                                    .insert(alias, JsExportTarget::Const(v.clone()));
                             } else {
                                 state.pending_exports.push((alias, orig));
                             }
@@ -1036,13 +1071,14 @@ impl JsCompilerSession {
                 }
 
                 let is_default = p.eat_kw("default");
-                let _ = p.eat_kw("async");
+                let is_async = p.eat_kw("async");
                 if p.eat_kw("function") {
-                    if let Some((fn_name, fn_id)) = p.parse_named_function(
+                    if let Some((fn_name, fn_id)) = p.parse_named_function_with_async(
                         &mut self.bundle,
                         &state.local_fns,
                         &state.env_consts,
                         &state.local_classes,
+                        is_async,
                     ) {
                         if !fn_name.is_empty() {
                             state.local_fns.insert(fn_name.clone(), fn_id);
@@ -1265,17 +1301,18 @@ impl JsCompilerSession {
             }
 
             // Non-exported top-level declarations & CommonJS `module.exports` / `exports.foo`
-            if p.is_kw("async")
-                && matches!(&p.peek_n(1).kind, JsTokKind::Ident(k) if k == "function")
-            {
+            let is_top_async = p.is_kw("async")
+                && matches!(&p.peek_n(1).kind, JsTokKind::Ident(k) if k == "function");
+            if is_top_async {
                 p.bump();
             }
             if p.eat_kw("function") {
-                if let Some((fn_name, fn_id)) = p.parse_named_function(
+                if let Some((fn_name, fn_id)) = p.parse_named_function_with_async(
                     &mut self.bundle,
                     &state.local_fns,
                     &state.env_consts,
                     &state.local_classes,
+                    is_top_async,
                 ) {
                     if !fn_name.is_empty() {
                         state.local_fns.insert(fn_name, fn_id);
@@ -1337,6 +1374,15 @@ impl JsCompilerSession {
                             self.bind_commonjs_rhs(&exp_name, p, state, stack, depth);
                         }
                     }
+                } else if p.peek().kind == JsTokKind::LBracket {
+                    p.bump();
+                    if let JsTokKind::Str(exp_name) = p.peek().kind.clone() {
+                        p.bump();
+                        let _ = p.eat_kind(&JsTokKind::RBracket);
+                        if p.eat_kind(&JsTokKind::Equal) {
+                            self.bind_commonjs_rhs(&exp_name, p, state, stack, depth);
+                        }
+                    }
                 } else if p.eat_kind(&JsTokKind::Equal) {
                     if p.peek().kind == JsTokKind::LBrace {
                         if let Ok(JsExpr::Object(items)) = p.parse_expr(
@@ -1375,6 +1421,19 @@ impl JsCompilerSession {
                 p.bump();
                 p.bump();
                 if let Some(exp_name) = p.try_ident() {
+                    if p.eat_kind(&JsTokKind::Equal) {
+                        self.bind_commonjs_rhs(&exp_name, p, state, stack, depth);
+                    }
+                }
+                p.skip_semi();
+                continue;
+            }
+            if p.is_kw("exports") && p.peek_n(1).kind == JsTokKind::LBracket {
+                p.bump();
+                p.bump();
+                if let JsTokKind::Str(exp_name) = p.peek().kind.clone() {
+                    p.bump();
+                    let _ = p.eat_kind(&JsTokKind::RBracket);
                     if p.eat_kind(&JsTokKind::Equal) {
                         self.bind_commonjs_rhs(&exp_name, p, state, stack, depth);
                     }
@@ -1463,70 +1522,120 @@ impl JsCompilerSession {
                 if p.peek_n(1).kind == JsTokKind::Dot
                     && matches!(&p.peek_n(2).kind, JsTokKind::Ident(_))
                     && p.peek_n(3).kind == JsTokKind::Equal
-                    && (state.local_fns.contains_key(&lhs) || state.env_consts.contains_key(&lhs))
                 {
-                    p.bump();
-                    p.bump();
-                    let prop = p.try_ident().unwrap_or_default();
-                    p.bump();
-                    if let Ok(rhs_expr) = p.parse_expr(
-                        &mut self.bundle,
-                        &state.local_fns,
-                        &state.env_consts,
-                        &state.local_classes,
-                    ) {
-                        if let Some(&owner_fid) = state.local_fns.get(&lhs) {
-                            let prop_tgt = match &rhs_expr {
-                                JsExpr::FnRef(fid) => Some(JsExportTarget::Function(*fid)),
-                                JsExpr::Var(v) => state
-                                    .local_fns
-                                    .get(v)
-                                    .map(|id| JsExportTarget::Function(*id)),
-                                _ => eval_pure_top_expr(&rhs_expr, &self.bundle, &state.env_consts)
+                    if state.local_fns.contains_key(&lhs) || state.env_consts.contains_key(&lhs) {
+                        p.bump();
+                        p.bump();
+                        let prop = p.try_ident().unwrap_or_default();
+                        p.bump();
+                        if let Ok(rhs_expr) = p.parse_expr(
+                            &mut self.bundle,
+                            &state.local_fns,
+                            &state.env_consts,
+                            &state.local_classes,
+                        ) {
+                            let eff_owner_val = state
+                                .env_consts
+                                .get(&lhs)
+                                .cloned()
+                                .or_else(|| state.local_fns.get(&lhs).map(|&id| encode_fn_val(id)));
+                            if let Some(owner_fid) = eff_owner_val.as_ref().and_then(decode_fn_val) {
+                                let prop_tgt = match &rhs_expr {
+                                    JsExpr::FnRef(fid) => Some(JsExportTarget::Function(*fid)),
+                                    JsExpr::Var(v) => state
+                                        .env_consts
+                                        .get(v)
+                                        .cloned()
+                                        .or_else(|| {
+                                            state.local_fns.get(v).map(|id| encode_fn_val(*id))
+                                        })
+                                        .map(|val| {
+                                            if let Some(id) = decode_fn_val(&val) {
+                                                JsExportTarget::Function(id)
+                                            } else {
+                                                JsExportTarget::Const(val)
+                                            }
+                                        }),
+                                    _ => eval_pure_top_expr(
+                                        &rhs_expr,
+                                        &self.bundle,
+                                        &state.env_consts,
+                                    )
                                     .map(JsExportTarget::Const),
-                            };
-                            if let Some(tgt) = prop_tgt {
-                                match &tgt {
-                                    JsExportTarget::Function(fid)
-                                    | JsExportTarget::ClassCtor(fid) => {
-                                        state.local_fns.insert(format!("{lhs}.{prop}"), *fid);
-                                        self.bundle
-                                            .fn_props
-                                            .insert((owner_fid, prop.clone()), encode_fn_val(*fid));
+                                };
+                                if let Some(tgt) = prop_tgt {
+                                    match &tgt {
+                                        JsExportTarget::Function(fid)
+                                        | JsExportTarget::ClassCtor(fid) => {
+                                            state.local_fns.insert(format!("{lhs}.{prop}"), *fid);
+                                            let ev = encode_fn_val(*fid);
+                                            self.bundle
+                                                .fn_props
+                                                .insert((owner_fid, prop.clone()), ev.clone());
+                                            pingnative_runtime::browser::aot_seed_fn_prop(
+                                                &format!("__fn_id:{owner_fid}"),
+                                                &prop,
+                                                ev,
+                                            );
+                                        }
+                                        JsExportTarget::Const(v) => {
+                                            state.env_consts.insert(format!("{lhs}.{prop}"), v.clone());
+                                            self.bundle
+                                                .fn_props
+                                                .insert((owner_fid, prop.clone()), v.clone());
+                                            pingnative_runtime::browser::aot_seed_fn_prop(
+                                                &format!("__fn_id:{owner_fid}"),
+                                                &prop,
+                                                v.clone(),
+                                            );
+                                        }
+                                        _ => {}
                                     }
-                                    JsExportTarget::Const(v) => {
-                                        state.env_consts.insert(format!("{lhs}.{prop}"), v.clone());
-                                        self.bundle
-                                            .fn_props
-                                            .insert((owner_fid, prop.clone()), v.clone());
-                                    }
-                                    _ => {}
+                                    self.fn_props
+                                        .entry(owner_fid)
+                                        .or_default()
+                                        .insert(prop.clone(), tgt);
+                                } else if state.pending_prop_assigns.len() < 128 {
+                                    state.pending_prop_assigns.push((lhs.clone(), prop.clone(), rhs_expr.clone()));
                                 }
-                                self.fn_props
-                                    .entry(owner_fid)
-                                    .or_default()
-                                    .insert(prop.clone(), tgt);
+                            } else if state.pending_prop_assigns.len() < 128 {
+                                state.pending_prop_assigns.push((lhs.clone(), prop.clone(), rhs_expr.clone()));
+                            }
+                            match rhs_expr {
+                                JsExpr::FnRef(fid) => {
+                                    state
+                                        .exports
+                                        .insert(format!("{lhs}.{prop}"), JsExportTarget::Function(fid));
+                                }
+                                JsExpr::Var(ref v) => {
+                                    if let Some(&fid) = state.local_fns.get(v) {
+                                        state.exports.insert(
+                                            format!("{lhs}.{prop}"),
+                                            JsExportTarget::Function(fid),
+                                        );
+                                    }
+                                }
+                                _ => {}
                             }
                         }
-                        match rhs_expr {
-                            JsExpr::FnRef(fid) => {
-                                state
-                                    .exports
-                                    .insert(format!("{lhs}.{prop}"), JsExportTarget::Function(fid));
-                            }
-                            JsExpr::Var(ref v) => {
-                                if let Some(&fid) = state.local_fns.get(v) {
-                                    state.exports.insert(
-                                        format!("{lhs}.{prop}"),
-                                        JsExportTarget::Function(fid),
-                                    );
-                                }
-                            }
-                            _ => {}
+                        p.skip_semi();
+                        continue;
+                    } else if lhs != "exports" && lhs != "module" && state.pending_prop_assigns.len() < 128 {
+                        p.bump();
+                        p.bump();
+                        let prop = p.try_ident().unwrap_or_default();
+                        p.bump();
+                        if let Ok(rhs_expr) = p.parse_expr(
+                            &mut self.bundle,
+                            &state.local_fns,
+                            &state.env_consts,
+                            &state.local_classes,
+                        ) {
+                            state.pending_prop_assigns.push((lhs, prop, rhs_expr));
                         }
+                        p.skip_semi();
+                        continue;
                     }
-                    p.skip_semi();
-                    continue;
                 }
             }
 
@@ -1834,8 +1943,13 @@ impl JsCompilerSession {
                             if is_export {
                                 exports.insert(name, JsExportTarget::Const(val));
                             }
-                        } else if is_export {
-                            pending_exports.push((name.clone(), ref_name.clone()));
+                        } else {
+                            if is_export {
+                                pending_exports.push((name.clone(), ref_name.clone()));
+                            }
+                            if pending_evals.len() < 128 {
+                                pending_evals.push((name, expr.clone(), is_export));
+                            }
                         }
                     }
                     JsExpr::Prop { target, prop } => {
@@ -1854,7 +1968,7 @@ impl JsCompilerSession {
                     other => {
                         let has_call = expr_has_call(other);
                         if has_call
-                            && pending_evals.len() < 64
+                            && pending_evals.len() < 256
                             && expr_calls_unresolved_fn(other, local_fns, env_consts)
                         {
                             pending_evals.push((name, other.clone(), is_export));
@@ -1866,6 +1980,9 @@ impl JsCompilerSession {
                             None
                         } {
                             env_consts.insert(name.clone(), val.clone());
+                            if let Some(fid) = decode_fn_val(&val) {
+                                local_fns.insert(name.clone(), fid);
+                            }
                             if is_export {
                                 if let Some(fid) = decode_fn_val(&val) {
                                     exports.insert(name, JsExportTarget::Function(fid));
@@ -1873,7 +1990,7 @@ impl JsCompilerSession {
                                     exports.insert(name, JsExportTarget::Const(val));
                                 }
                             }
-                        } else if has_call && pending_evals.len() < 64 {
+                        } else if has_call && pending_evals.len() < 256 {
                             pending_evals.push((name, other.clone(), is_export));
                         }
                     }
@@ -2113,6 +2230,7 @@ fn freeze_top_value(
                         cloned.captures.push((k, fv));
                     }
                     let new_fid = bundle.push_fn(cloned);
+                    pingnative_runtime::browser::aot_clone_fn_props(fid, new_fid);
                     return encode_fn_val(new_fid);
                 }
             }
@@ -2253,6 +2371,8 @@ fn synthetic_react_module(spec: &str) -> Option<LoadedJsModule> {
         "createPortal",
         "forwardRef",
         "memo",
+        "Component",
+        "PureComponent",
         "Fragment",
         "jsx",
         "jsxs",
@@ -2421,10 +2541,20 @@ pub fn eval_top_expr_frozen(
     consts: &BTreeMap<String, StateValue>,
     local_fns: &BTreeMap<String, usize>,
 ) -> Option<StateValue> {
-    if local_fns.len() > 256 {
-        return eval_pure_top_expr(expr, bundle, consts);
+    eval_top_expr_frozen_res(expr, bundle, consts, local_fns).ok()
+}
+
+pub fn eval_top_expr_frozen_res(
+    expr: &JsExpr,
+    bundle: &mut JsAotBundle,
+    consts: &BTreeMap<String, StateValue>,
+    local_fns: &BTreeMap<String, usize>,
+) -> Result<StateValue, String> {
+    if local_fns.len() > 4_096 {
+        return eval_pure_top_expr(expr, bundle, consts)
+            .ok_or_else(|| "pure top expr returned None".to_string());
     }
-    let mut env = EvalFrame::new_with_fuel(2_000);
+    let mut env = EvalFrame::new_with_fuel(25_000);
     let mut proc_env = BTreeMap::new();
     proc_env.insert("env".into(), StateValue::Object(BTreeMap::new()));
     proc_env.insert("argv".into(), StateValue::Array(Vec::new()));
@@ -2439,18 +2569,18 @@ pub fn eval_top_expr_frozen(
     for (k, v) in consts {
         env.decl_var(k.clone(), v.clone());
     }
-    let val = eval_js_expr_in(expr, bundle, &mut env).ok()?;
+    let val = eval_js_expr_in(expr, bundle, &mut env).map_err(|e| format!("{e:?}"))?;
     if matches!(val, StateValue::Null) {
         if let JsExpr::Var(v) = expr {
             if !consts.contains_key(v) && !local_fns.contains_key(v) {
-                return None;
+                return Err(format!("undefined var `{v}`"));
             }
         } else if matches!(expr, JsExpr::Call { .. }) {
             // If callee didn't exist yet (hoisted function), let pass 2 retry
             if let JsExpr::Call { callee, .. } = expr {
                 if let JsExpr::Var(cname) = callee.as_ref() {
                     if !local_fns.contains_key(cname) && !consts.contains_key(cname) {
-                        return None;
+                        return Err(format!("undefined callee `{cname}`"));
                     }
                 }
             }
@@ -2458,7 +2588,7 @@ pub fn eval_top_expr_frozen(
     }
     let mut budget = 128usize;
     let mut seen = HashSet::new();
-    Some(freeze_top_value(
+    Ok(freeze_top_value(
         val,
         bundle,
         &env,
@@ -3675,19 +3805,24 @@ impl<'a> JsParser<'a> {
     ) -> Result<JsPattern, CompileError> {
         if self.eat_kind(&JsTokKind::LBrace) {
             let mut fields = Vec::new();
+            let mut rest_obj = None;
             while self.peek().kind != JsTokKind::RBrace && self.peek().kind != JsTokKind::Eof {
                 if self.eat_kind(&JsTokKind::DotDotDot) {
-                    let _ = self.try_ident();
+                    rest_obj = self.try_ident();
                     let _ = self.eat_kind(&JsTokKind::Comma);
                     continue;
                 }
                 let Some(key) = self.try_ident() else {
                     break;
                 };
-                let alias = if self.eat_kind(&JsTokKind::Colon) {
-                    self.try_ident()
+                let sub_pat = if self.eat_kind(&JsTokKind::Colon) {
+                    if matches!(self.peek().kind, JsTokKind::LBrace | JsTokKind::LBracket) {
+                        self.parse_pattern(bundle, local_fns, env_consts, local_classes)?
+                    } else {
+                        JsPattern::Ident(self.try_ident().unwrap_or_else(|| key.clone()))
+                    }
                 } else {
-                    None
+                    JsPattern::Ident(key.clone())
                 };
                 let default = if self.eat_kind(&JsTokKind::Equal) {
                     self.parse_expr(bundle, local_fns, env_consts, local_classes)
@@ -3695,11 +3830,11 @@ impl<'a> JsParser<'a> {
                 } else {
                     None
                 };
-                fields.push((key, alias, default));
+                fields.push((key, sub_pat, default));
                 let _ = self.eat_kind(&JsTokKind::Comma);
             }
             self.expect_kind(&JsTokKind::RBrace)?;
-            Ok(JsPattern::Object(fields))
+            Ok(JsPattern::Object(fields, rest_obj))
         } else if self.eat_kind(&JsTokKind::LBracket) {
             let mut items = Vec::new();
             let mut rest = None;
@@ -3715,14 +3850,19 @@ impl<'a> JsParser<'a> {
                     items.push((None, None));
                     continue;
                 }
-                let name = self.try_ident();
-                let default = if name.is_some() && self.eat_kind(&JsTokKind::Equal) {
+                let sub_pat = if matches!(self.peek().kind, JsTokKind::LBrace | JsTokKind::LBracket)
+                {
+                    Some(self.parse_pattern(bundle, local_fns, env_consts, local_classes)?)
+                } else {
+                    self.try_ident().map(JsPattern::Ident)
+                };
+                let default = if sub_pat.is_some() && self.eat_kind(&JsTokKind::Equal) {
                     self.parse_expr(bundle, local_fns, env_consts, local_classes)
                         .ok()
                 } else {
                     None
                 };
-                items.push((name, default));
+                items.push((sub_pat, default));
                 let _ = self.eat_kind(&JsTokKind::Comma);
                 if self.pos == before {
                     self.bump();
@@ -3743,24 +3883,53 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Option<(String, usize)> {
+        self.parse_named_function_with_async(bundle, local_fns, env_consts, local_classes, false)
+    }
+
+    fn parse_named_function_with_async(
+        &mut self,
+        bundle: &mut JsAotBundle,
+        local_fns: &BTreeMap<String, usize>,
+        env_consts: &BTreeMap<String, StateValue>,
+        local_classes: &HashMap<String, String>,
+        is_async: bool,
+    ) -> Option<(String, usize)> {
         let name = self.try_ident().unwrap_or_default();
         self.skip_ts_generics();
-        let (params, rest) = self
-            .parse_params(bundle, local_fns, env_consts, local_classes)
-            .ok()?;
-        let body = self
-            .parse_block(bundle, local_fns, env_consts, local_classes)
-            .ok()?;
-        let captures = collect_captured_consts(&body, &params, env_consts);
         let fn_id = bundle.push_fn(JsFuncIr {
             id: 0,
             name: name.clone(),
             source_file: self.file_name.to_string(),
-            params,
-            rest_param: rest,
-            body,
-            captures,
+            params: Vec::new(),
+            rest_param: None,
+            body: Vec::new(),
+            captures: Vec::new(),
+            is_async,
         });
+        let mut inner_fns = local_fns.clone();
+        if !name.is_empty() {
+            inner_fns.insert(name.clone(), fn_id);
+        }
+        let Ok((params, rest)) = self.parse_params(bundle, &inner_fns, env_consts, local_classes)
+        else {
+            if bundle.functions.len() == fn_id + 1 {
+                bundle.functions.pop();
+            }
+            return None;
+        };
+        let Ok(body) = self.parse_block(bundle, &inner_fns, env_consts, local_classes) else {
+            if bundle.functions.len() == fn_id + 1 {
+                bundle.functions.pop();
+            }
+            return None;
+        };
+        let captures = collect_captured_consts(&body, &params, env_consts);
+        if let Some(slot) = bundle.functions.get_mut(fn_id) {
+            slot.params = params;
+            slot.rest_param = rest;
+            slot.body = body;
+            slot.captures = captures;
+        }
         Some((name, fn_id))
     }
 
@@ -3783,6 +3952,7 @@ impl<'a> JsParser<'a> {
         while self.peek().kind != JsTokKind::RBrace && self.peek().kind != JsTokKind::Eof {
             let before = self.pos;
             let mut is_static = false;
+            let mut is_method_async = false;
             while self.is_kw("static")
                 || self.is_kw("public")
                 || self.is_kw("private")
@@ -3791,6 +3961,8 @@ impl<'a> JsParser<'a> {
             {
                 if self.eat_kw("static") {
                     is_static = true;
+                } else if self.eat_kw("async") {
+                    is_method_async = true;
                 } else {
                     self.bump();
                 }
@@ -3847,6 +4019,7 @@ impl<'a> JsParser<'a> {
                             rest_param: rest,
                             body,
                             captures,
+                            is_async: is_method_async && mname != "constructor",
                         });
                         if mname == "constructor" {
                             cdef.ctor_fn = Some(id);
@@ -3938,10 +4111,19 @@ impl<'a> JsParser<'a> {
             let body = self.parse_block(bundle, local_fns, env_consts, local_classes)?;
             return Ok(Some(JsStmt::Block(body)));
         }
+        let stmt_async = self.is_kw("async")
+            && matches!(&self.peek_n(1).kind, JsTokKind::Ident(k) if k == "function");
+        if stmt_async {
+            self.bump();
+        }
         if self.eat_kw("function") {
-            if let Some((fname, fid)) =
-                self.parse_named_function(bundle, local_fns, env_consts, local_classes)
-            {
+            if let Some((fname, fid)) = self.parse_named_function_with_async(
+                bundle,
+                local_fns,
+                env_consts,
+                local_classes,
+                stmt_async,
+            ) {
                 if !fname.is_empty() {
                     local_fns.insert(fname, fid);
                 }
@@ -3977,19 +4159,7 @@ impl<'a> JsParser<'a> {
             {
                 None
             } else {
-                let first = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
-                if self.eat_kind(&JsTokKind::Comma) {
-                    let mut seq = vec![first];
-                    loop {
-                        seq.push(self.parse_expr(bundle, local_fns, env_consts, local_classes)?);
-                        if !self.eat_kind(&JsTokKind::Comma) {
-                            break;
-                        }
-                    }
-                    Some(JsExpr::Seq(seq))
-                } else {
-                    Some(first)
-                }
+                Some(self.parse_expr_seq(bundle, local_fns, env_consts, local_classes)?)
             };
             self.skip_semi();
             return Ok(Some(JsStmt::Return(val)));
@@ -4009,7 +4179,7 @@ impl<'a> JsParser<'a> {
         }
         if self.eat_kw("if") {
             self.expect_kind(&JsTokKind::LParen)?;
-            let cond = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+            let cond = self.parse_expr_seq(bundle, local_fns, env_consts, local_classes)?;
             self.expect_kind(&JsTokKind::RParen)?;
             let then_body = if self.peek().kind == JsTokKind::LBrace {
                 self.parse_block(bundle, local_fns, env_consts, local_classes)?
@@ -4039,7 +4209,7 @@ impl<'a> JsParser<'a> {
         }
         if self.eat_kw("while") {
             self.expect_kind(&JsTokKind::LParen)?;
-            let cond = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+            let cond = self.parse_expr_seq(bundle, local_fns, env_consts, local_classes)?;
             self.expect_kind(&JsTokKind::RParen)?;
             let body = if self.peek().kind == JsTokKind::LBrace {
                 self.parse_block(bundle, local_fns, env_consts, local_classes)?
@@ -4103,14 +4273,26 @@ impl<'a> JsParser<'a> {
             let cond = if self.peek().kind == JsTokKind::Semicolon {
                 None
             } else {
-                Some(self.parse_expr(bundle, local_fns, env_consts, local_classes)?)
+                Some(self.parse_expr_seq(bundle, local_fns, env_consts, local_classes)?)
             };
             self.expect_kind(&JsTokKind::Semicolon)?;
             let step = if self.peek().kind == JsTokKind::RParen {
                 None
             } else {
-                self.parse_simple_assign_or_expr(bundle, local_fns, env_consts, local_classes)
-                    .map(Box::new)
+                let mut step_stmts = Vec::new();
+                while let Some(st) =
+                    self.parse_simple_assign_or_expr(bundle, local_fns, env_consts, local_classes)
+                {
+                    step_stmts.push(st);
+                    if !self.eat_kind(&JsTokKind::Comma) {
+                        break;
+                    }
+                }
+                match step_stmts.len() {
+                    0 => None,
+                    1 => step_stmts.pop().map(Box::new),
+                    _ => Some(Box::new(JsStmt::Block(step_stmts))),
+                }
             };
             self.expect_kind(&JsTokKind::RParen)?;
             let body = if self.peek().kind == JsTokKind::LBrace {
@@ -4129,7 +4311,7 @@ impl<'a> JsParser<'a> {
         }
         if self.eat_kw("switch") {
             self.expect_kind(&JsTokKind::LParen)?;
-            let disc = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+            let disc = self.parse_expr_seq(bundle, local_fns, env_consts, local_classes)?;
             self.expect_kind(&JsTokKind::RParen)?;
             self.expect_kind(&JsTokKind::LBrace)?;
             let mut cases = Vec::new();
@@ -4180,14 +4362,16 @@ impl<'a> JsParser<'a> {
                 }
                 catch_body = self.parse_block(bundle, local_fns, env_consts, local_classes)?;
             }
-            if self.eat_kw("finally") {
-                let fin = self.parse_block(bundle, local_fns, env_consts, local_classes)?;
-                catch_body.extend(fin);
-            }
+            let finally_body = if self.eat_kw("finally") {
+                self.parse_block(bundle, local_fns, env_consts, local_classes)?
+            } else {
+                Vec::new()
+            };
             return Ok(Some(JsStmt::TryCatch {
                 try_body,
                 catch_var,
                 catch_body,
+                finally_body,
             }));
         }
 
@@ -4305,6 +4489,27 @@ impl<'a> JsParser<'a> {
             .map(JsStmt::Expr)
     }
 
+    fn parse_expr_seq(
+        &mut self,
+        bundle: &mut JsAotBundle,
+        local_fns: &BTreeMap<String, usize>,
+        env_consts: &BTreeMap<String, StateValue>,
+        local_classes: &HashMap<String, String>,
+    ) -> Result<JsExpr, CompileError> {
+        let first = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+        if !self.eat_kind(&JsTokKind::Comma) {
+            return Ok(first);
+        }
+        let mut seq = vec![first];
+        loop {
+            seq.push(self.parse_expr(bundle, local_fns, env_consts, local_classes)?);
+            if !self.eat_kind(&JsTokKind::Comma) {
+                break;
+            }
+        }
+        Ok(JsExpr::Seq(seq))
+    }
+
     fn parse_expr(
         &mut self,
         bundle: &mut JsAotBundle,
@@ -4344,7 +4549,27 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
-        let lhs = self.parse_ternary(bundle, local_fns, env_consts, local_classes)?;
+        let mut lhs = self.parse_ternary(bundle, local_fns, env_consts, local_classes)?;
+        if let JsExpr::FnRef(fid) = lhs {
+            if matches!(
+                self.peek().kind,
+                JsTokKind::Equal
+                    | JsTokKind::PlusEqual
+                    | JsTokKind::MinusEqual
+                    | JsTokKind::StarEqual
+                    | JsTokKind::SlashEqual
+                    | JsTokKind::PercentEqual
+                    | JsTokKind::PipeEqual
+                    | JsTokKind::AmpEqual
+                    | JsTokKind::CaretEqual
+            ) {
+                if let Some(fname) = bundle.functions.get(fid).map(|f| f.name.clone()) {
+                    if !fname.is_empty() && !fname.starts_with('<') {
+                        lhs = JsExpr::Var(fname);
+                    }
+                }
+            }
+        }
         if matches!(
             lhs,
             JsExpr::Var(_) | JsExpr::Prop { .. } | JsExpr::Index { .. }
@@ -4517,8 +4742,13 @@ impl<'a> JsParser<'a> {
                 self.bump();
                 let mut args = Vec::new();
                 while self.peek().kind != JsTokKind::RParen && self.peek().kind != JsTokKind::Eof {
-                    let _ = self.eat_kind(&JsTokKind::DotDotDot);
-                    args.push(self.parse_expr(bundle, local_fns, env_consts, local_classes)?);
+                    let is_spread = self.eat_kind(&JsTokKind::DotDotDot);
+                    let arg_e = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+                    args.push(if is_spread {
+                        JsExpr::Spread(Box::new(arg_e))
+                    } else {
+                        arg_e
+                    });
                     let _ = self.eat_kind(&JsTokKind::Comma);
                 }
                 self.expect_kind(&JsTokKind::RParen)?;
@@ -4563,15 +4793,17 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
-        let tok = self.peek().clone();
+        let mut is_fn_async = false;
         if self.is_kw("async")
             && (matches!(&self.peek_n(1).kind, JsTokKind::Ident(k) if k == "function")
                 || self.peek_n(1).kind == JsTokKind::LParen
                 || (matches!(&self.peek_n(1).kind, JsTokKind::Ident(_))
                     && self.peek_n(2).kind == JsTokKind::Arrow))
         {
+            is_fn_async = true;
             self.bump();
         }
+        let tok = self.peek().clone();
         // Arrow function single param `x => ...`
         if let JsTokKind::Ident(p1) = &tok.kind {
             if self.peek_n(1).kind == JsTokKind::Arrow {
@@ -4588,6 +4820,7 @@ impl<'a> JsParser<'a> {
                     local_fns,
                     env_consts,
                     local_classes,
+                    is_fn_async,
                 );
             }
         }
@@ -4603,6 +4836,7 @@ impl<'a> JsParser<'a> {
                     local_fns,
                     env_consts,
                     local_classes,
+                    is_fn_async,
                 );
             }
         }
@@ -4647,6 +4881,7 @@ impl<'a> JsParser<'a> {
                     rest_param: None,
                     body: Vec::new(),
                     captures: Vec::new(),
+                    is_async: is_fn_async,
                 });
                 let mut fn_local = local_fns.clone();
                 if !opt_name.is_empty() {
@@ -4800,6 +5035,7 @@ impl<'a> JsParser<'a> {
                         entries.push(JsObjItem::Computed { key: k, val: v });
                     } else {
                         let mut is_getter_or_async = false;
+                        let mut is_obj_method_async = false;
                         let key = match self.bump().kind {
                             JsTokKind::Ident(k)
                                 if (k == "async" || k == "get" || k == "set")
@@ -4812,6 +5048,7 @@ impl<'a> JsParser<'a> {
                                     ) =>
                             {
                                 is_getter_or_async = k == "get" || k == "async";
+                                is_obj_method_async = k == "async";
                                 match self.bump().kind {
                                     JsTokKind::Ident(k2) | JsTokKind::Str(k2) => k2,
                                     JsTokKind::Num(n, _) => (n as i64).to_string(),
@@ -4851,6 +5088,7 @@ impl<'a> JsParser<'a> {
                                 rest_param: rest,
                                 body,
                                 captures,
+                                is_async: is_obj_method_async,
                             });
                             entries.push(JsObjItem::Prop {
                                 key,
@@ -4871,21 +5109,9 @@ impl<'a> JsParser<'a> {
                 Ok(JsExpr::Object(entries))
             }
             JsTokKind::LParen => {
-                let first = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
-                if self.eat_kind(&JsTokKind::Comma) {
-                    let mut seq = vec![first];
-                    loop {
-                        seq.push(self.parse_expr(bundle, local_fns, env_consts, local_classes)?);
-                        if !self.eat_kind(&JsTokKind::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect_kind(&JsTokKind::RParen)?;
-                    Ok(JsExpr::Seq(seq))
-                } else {
-                    self.expect_kind(&JsTokKind::RParen)?;
-                    Ok(first)
-                }
+                let expr = self.parse_expr_seq(bundle, local_fns, env_consts, local_classes)?;
+                self.expect_kind(&JsTokKind::RParen)?;
+                Ok(expr)
             }
             other => Err(CompileError {
                 code: "PING-E1310".into(),
@@ -4936,6 +5162,7 @@ impl<'a> JsParser<'a> {
         local_fns: &BTreeMap<String, usize>,
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
+        is_async: bool,
     ) -> Result<JsExpr, CompileError> {
         let body = if self.peek().kind == JsTokKind::LBrace {
             self.parse_block(bundle, local_fns, env_consts, local_classes)?
@@ -4952,6 +5179,7 @@ impl<'a> JsParser<'a> {
             rest_param: rest,
             body,
             captures,
+            is_async,
         });
         Ok(JsExpr::FnRef(fid))
     }
@@ -5074,29 +5302,64 @@ fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
                 collect_expr_vars(a, out);
             }
         }
+        JsExpr::Spread(inner) => collect_expr_vars(inner, out),
+    }
+}
+
+fn collect_pattern_vars(pat: &JsPattern, out: &mut HashSet<String>) {
+    match pat {
+        JsPattern::Ident(_) => {}
+        JsPattern::Object(fields, _) => {
+            for (_, sub, def) in fields {
+                collect_pattern_vars(sub, out);
+                if let Some(d) = def {
+                    collect_expr_vars(d, out);
+                }
+            }
+        }
+        JsPattern::Array(items, _) => {
+            for (opt_sub, def) in items {
+                if let Some(sub) = opt_sub {
+                    collect_pattern_vars(sub, out);
+                }
+                if let Some(d) = def {
+                    collect_expr_vars(d, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_pattern_bound_names(pat: &JsPattern, out: &mut HashSet<String>) {
+    match pat {
+        JsPattern::Ident(n) => {
+            out.insert(n.clone());
+        }
+        JsPattern::Object(fields, rest) => {
+            for (_, sub, _) in fields {
+                collect_pattern_bound_names(sub, out);
+            }
+            if let Some(r) = rest {
+                out.insert(r.clone());
+            }
+        }
+        JsPattern::Array(items, rest) => {
+            for (opt_sub, _) in items {
+                if let Some(sub) = opt_sub {
+                    collect_pattern_bound_names(sub, out);
+                }
+            }
+            if let Some(r) = rest {
+                out.insert(r.clone());
+            }
+        }
     }
 }
 
 fn collect_stmt_vars(stmt: &JsStmt, out: &mut HashSet<String>) {
     match stmt {
         JsStmt::VarDecl { pattern, init } => {
-            match pattern {
-                JsPattern::Object(fields) => {
-                    for (_, _, def) in fields {
-                        if let Some(d) = def {
-                            collect_expr_vars(d, out);
-                        }
-                    }
-                }
-                JsPattern::Array(items, _) => {
-                    for (_, def) in items {
-                        if let Some(d) = def {
-                            collect_expr_vars(d, out);
-                        }
-                    }
-                }
-                JsPattern::Ident(_) => {}
-            }
+            collect_pattern_vars(pattern, out);
             collect_expr_vars(init, out);
         }
         JsStmt::Assign { target, value, .. } => {
@@ -5187,12 +5450,16 @@ fn collect_stmt_vars(stmt: &JsStmt, out: &mut HashSet<String>) {
         JsStmt::TryCatch {
             try_body,
             catch_body,
+            finally_body,
             ..
         } => {
             for s in try_body {
                 collect_stmt_vars(s, out);
             }
             for s in catch_body {
+                collect_stmt_vars(s, out);
+            }
+            for s in finally_body {
                 collect_stmt_vars(s, out);
             }
         }
@@ -5229,26 +5496,7 @@ fn collect_captured_consts(
     }
     let mut param_names = HashSet::new();
     for p in params {
-        match &p.pattern {
-            JsPattern::Ident(n) => {
-                param_names.insert(n.clone());
-            }
-            JsPattern::Object(fields) => {
-                for (k, alias, _) in fields {
-                    param_names.insert(alias.as_deref().unwrap_or(k).to_string());
-                }
-            }
-            JsPattern::Array(items, rest) => {
-                for (opt_n, _) in items {
-                    if let Some(n) = opt_n {
-                        param_names.insert(n.clone());
-                    }
-                }
-                if let Some(r) = rest {
-                    param_names.insert(r.clone());
-                }
-            }
-        }
+        collect_pattern_bound_names(&p.pattern, &mut param_names);
     }
     let mut out = Vec::new();
     for k in referenced {
@@ -5563,6 +5811,11 @@ fn encode_fn_val_in(id: usize, scope_id: usize) -> StateValue {
 }
 
 fn decode_fn_val_scope(v: &StateValue) -> Option<(usize, Option<usize>)> {
+    if let StateValue::Object(m) = v {
+        if let Some(inner) = m.get("__pn_forward_ref") {
+            return decode_fn_val_scope(inner);
+        }
+    }
     if let StateValue::Text(s) = v {
         let rest = s.strip_prefix(FN_TAG_PREFIX)?;
         if let Some((id_s, sc_s)) = rest.split_once('@') {
@@ -6082,6 +6335,15 @@ fn invoke_callable_val(
                 "Promise.reject" => {
                     make_rejected_promise(args.first().cloned().unwrap_or(StateValue::Null))
                 }
+                "Promise.race" => {
+                    let items = args.first().map(|v| v.items().to_vec()).unwrap_or_default();
+                    let first = items.into_iter().next().unwrap_or(StateValue::Null);
+                    if matches!(&first, StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Promise")) {
+                        first
+                    } else {
+                        make_resolved_promise(first)
+                    }
+                }
                 "Promise.all" | "Promise.allSettled" => {
                     let arr = args
                         .first()
@@ -6375,29 +6637,41 @@ fn bind_pattern(pat: &JsPattern, val: &StateValue, bundle: &JsAotBundle, frame: 
         JsPattern::Ident(name) => {
             frame.decl_var(name.clone(), val.clone());
         }
-        JsPattern::Object(fields) => {
-            for (k, alias, def) in fields {
+        JsPattern::Object(fields, rest) => {
+            let mut omitted = HashSet::new();
+            for (k, sub, def) in fields {
+                omitted.insert(k.as_str());
                 let mut fv = val.get_prop(k);
                 if matches!(fv, StateValue::Null) {
                     if let Some(d) = def {
                         fv = eval_js_expr_in(d, bundle, frame).unwrap_or(StateValue::Null);
                     }
                 }
-                let bind_name = alias.as_deref().unwrap_or(k.as_str());
-                frame.decl_var(bind_name.to_string(), fv);
+                bind_pattern(sub, &fv, bundle, frame);
+            }
+            if let Some(rname) = rest {
+                let mut rem = BTreeMap::new();
+                if let StateValue::Object(map) = val {
+                    for (k, v) in map {
+                        if !k.starts_with("__") && !omitted.contains(k.as_str()) {
+                            rem.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                frame.decl_var(rname.clone(), StateValue::Object(rem));
             }
         }
         JsPattern::Array(items, rest) => {
             let slice = val.items();
-            for (i, (opt_name, def)) in items.iter().enumerate() {
-                if let Some(name) = opt_name {
+            for (i, (opt_sub, def)) in items.iter().enumerate() {
+                if let Some(sub) = opt_sub {
                     let mut v = slice.get(i).cloned().unwrap_or(StateValue::Null);
                     if matches!(v, StateValue::Null) {
                         if let Some(d) = def {
                             v = eval_js_expr_in(d, bundle, frame).unwrap_or(StateValue::Null);
                         }
                     }
-                    frame.decl_var(name.clone(), v);
+                    bind_pattern(sub, &v, bundle, frame);
                 }
             }
             if let Some(rname) = rest {
@@ -6447,9 +6721,11 @@ fn read_path_in_val(container: &StateValue, keys: &[RuntimePathKey]) -> StateVal
     let mut cur = container.clone();
     for key in keys {
         cur = match key {
-            RuntimePathKey::Prop(p) => read_prop_proto(&cur, p),
+            RuntimePathKey::Prop(p) => pingnative_runtime::browser::aot_browser_prop(&cur, p)
+                .unwrap_or_else(|| read_prop_proto(&cur, p)),
             RuntimePathKey::Index(idx) => match idx {
-                StateValue::Text(k) => read_prop_proto(&cur, k),
+                StateValue::Text(k) => pingnative_runtime::browser::aot_browser_prop(&cur, k)
+                    .unwrap_or_else(|| read_prop_proto(&cur, k)),
                 other => cur.get_index(other.as_i64().max(0) as usize),
             },
         };
@@ -6537,8 +6813,13 @@ fn write_path_in_val(
     if rest.is_empty() {
         return match first {
             RuntimePathKey::Prop(prop) => {
-                let cur_p = container.get_prop(prop);
-                container.with_prop(prop, apply_assign_op(&cur_p, op, rhs))
+                let cur_p = pingnative_runtime::browser::aot_browser_prop(&container, prop)
+                    .unwrap_or_else(|| container.get_prop(prop));
+                let next_p = apply_assign_op(&cur_p, op, rhs);
+                if pingnative_runtime::browser::aot_browser_set_prop(&container, prop, &next_p) {
+                    return container;
+                }
+                container.with_prop(prop, next_p)
             }
             RuntimePathKey::Index(idx_val) => match container {
                 StateValue::Object(mut map) => {
@@ -6573,8 +6854,12 @@ fn write_path_in_val(
     }
     match first {
         RuntimePathKey::Prop(prop) => {
-            let child = container.get_prop(prop);
+            let child = pingnative_runtime::browser::aot_browser_prop(&container, prop)
+                .unwrap_or_else(|| container.get_prop(prop));
             let next_child = write_path_in_val(child, rest, op, rhs);
+            if pingnative_runtime::browser::aot_browser_set_prop(&container, prop, &next_child) {
+                return container;
+            }
             container.with_prop(prop, next_child)
         }
         RuntimePathKey::Index(idx_val) => match container {
@@ -6672,9 +6957,12 @@ fn exec_block(
                         }
                     }
                     JsAssignTarget::Prop { object, prop } => {
-                        let mut al = frame.resolve_var_target(object);
-                        al.path.push(RuntimePathKey::Prop(prop.clone()));
-                        frame.write_alias_path(&al, *op, &rhs);
+                        let recv = frame.get_var(object).unwrap_or(StateValue::Null);
+                        if !pingnative_runtime::browser::aot_browser_set_prop(&recv, prop, &rhs) {
+                            let mut al = frame.resolve_var_target(object);
+                            al.path.push(RuntimePathKey::Prop(prop.clone()));
+                            frame.write_alias_path(&al, *op, &rhs);
+                        }
                     }
                     JsAssignTarget::Index { object, index } => {
                         let idx_val = eval_js_expr_in(index, bundle, frame)?;
@@ -6851,22 +7139,30 @@ fn exec_block(
                 try_body,
                 catch_var,
                 catch_body,
-            } => match exec_block(try_body, bundle, frame) {
-                Ok(flow) => {
-                    if !matches!(flow, ControlFlow::None) {
-                        return Ok(flow);
+                finally_body,
+            } => {
+                let mut res = match exec_block(try_body, bundle, frame) {
+                    Ok(flow) => Ok(flow),
+                    Err(err_val) => {
+                        if let Some(cv) = catch_var {
+                            frame.decl_var(cv.clone(), err_val);
+                        }
+                        exec_block(catch_body, bundle, frame)
+                    }
+                };
+                if !finally_body.is_empty() {
+                    let fin = exec_block(finally_body, bundle, frame);
+                    if let Err(fe) = fin {
+                        res = Err(fe);
+                    } else if let Ok(ControlFlow::Return(rv)) = fin {
+                        res = Ok(ControlFlow::Return(rv));
                     }
                 }
-                Err(err_val) => {
-                    if let Some(cv) = catch_var {
-                        frame.decl_var(cv.clone(), err_val);
-                    }
-                    let flow = exec_block(catch_body, bundle, frame)?;
-                    if !matches!(flow, ControlFlow::None) {
-                        return Ok(flow);
-                    }
+                let flow = res?;
+                if !matches!(flow, ControlFlow::None) {
+                    return Ok(flow);
                 }
-            },
+            }
             JsStmt::Throw(e) => {
                 let err = eval_js_expr_in(e, bundle, frame)?;
                 return Err(err);
@@ -7162,7 +7458,19 @@ fn eval_js_expr_inner(
                 Ok(js_global_var(name))
             }
         }
-        JsExpr::FnRef(id) => Ok(encode_fn_val_in(*id, frame.scope_id)),
+        JsExpr::FnRef(id) => {
+            if let Some(f) = bundle.functions.get(*id) {
+                if !f.name.is_empty() && !f.name.starts_with('<') {
+                    if let Some(v) = frame.get_var(&f.name) {
+                        if decode_fn_val_scope(&v).is_none_or(|(vf, vs)| vf != *id || vs.is_some())
+                        {
+                            return Ok(v);
+                        }
+                    }
+                }
+            }
+            Ok(encode_fn_val_in(*id, frame.scope_id))
+        }
         JsExpr::PostfixUpdate { var, inc } => {
             let cur = frame.get_var(var).unwrap_or(StateValue::Null).as_i64();
             let next = if *inc { cur + 1 } else { cur - 1 };
@@ -7192,6 +7500,33 @@ fn eval_js_expr_inner(
                         frame.set_var_alias(name, al);
                     }
                     Ok(next)
+                }
+                JsExpr::Prop {
+                    target: inner,
+                    prop,
+                } => {
+                    let parent_v = eval_js_expr_in(inner, bundle, frame)?;
+                    if pingnative_runtime::browser::aot_browser_set_prop(&parent_v, prop, &rhs) {
+                        Ok(rhs)
+                    } else if let Some(al) = resolve_expr_alias(target, bundle, frame) {
+                        let next = if *op == JsAssignOp::Set {
+                            rhs
+                        } else {
+                            let cur = {
+                                let scopes = frame.scopes.borrow();
+                                scopes
+                                    .get(al.scope)
+                                    .and_then(|s| s.vars.get(&al.root))
+                                    .map(|v| read_path_in_val(v, &al.path))
+                                    .unwrap_or(StateValue::Null)
+                            };
+                            apply_assign_op(&cur, *op, &rhs)
+                        };
+                        frame.write_alias_path(&al, JsAssignOp::Set, &next);
+                        Ok(next)
+                    } else {
+                        Ok(rhs)
+                    }
                 }
                 _ => {
                     if let Some(al) = resolve_expr_alias(target, bundle, frame) {
@@ -7273,6 +7608,7 @@ fn eval_js_expr_inner(
             }
             Ok(unwrap_promise_val(&v))
         }
+        JsExpr::Spread(inner) => eval_js_expr_in(inner, bundle, frame),
         JsExpr::Seq(items) => {
             let mut last = StateValue::Null;
             for item in items {
@@ -7456,6 +7792,34 @@ fn eval_js_expr_inner(
                 {
                     return Ok(StateValue::Text(format!("__pn_builtin:Promise.{prop}")));
                 }
+                if ns == "Symbol" {
+                    return Ok(StateValue::Text(format!("__pn_sym:{prop}")));
+                }
+                if ns == "Object" {
+                    if prop == "prototype" {
+                        let mut proto = BTreeMap::new();
+                        proto.insert("__pn_proto".into(), StateValue::Text("Object".into()));
+                        proto.insert(
+                            "hasOwnProperty".into(),
+                            StateValue::Text("__pn_builtin:Object.hasOwnProperty".into()),
+                        );
+                        proto.insert(
+                            "toString".into(),
+                            StateValue::Text("__pn_builtin:Object.toString".into()),
+                        );
+                        proto.insert(
+                            "valueOf".into(),
+                            StateValue::Text("__pn_builtin:Object.valueOf".into()),
+                        );
+                        return Ok(StateValue::Object(proto));
+                    }
+                    if matches!(
+                        prop.as_str(),
+                        "keys" | "values" | "entries" | "assign" | "hasOwn" | "freeze" | "getPrototypeOf" | "fromEntries"
+                    ) {
+                        return Ok(StateValue::Text(format!("__pn_builtin:Object.{prop}")));
+                    }
+                }
             }
             if let JsExpr::Prop {
                 target: proto_owner,
@@ -7584,7 +7948,7 @@ fn eval_js_expr_inner(
                     StateValue::Null => StateValue::Null,
                 });
             }
-            if (prop == "valueOf" || prop == "toString")
+            if matches!(prop.as_str(), "valueOf" | "toString" | "hasOwnProperty" | "propertyIsEnumerable")
                 && matches!(&tgt, StateValue::Object(m) if !m.contains_key(prop))
                 && is_js_date_object(&tgt).is_none()
             {
@@ -7936,29 +8300,64 @@ fn eval_js_expr_inner(
     }
 }
 
+fn eval_call_args_flat(
+    args: &[JsExpr],
+    bundle: &JsAotBundle,
+    frame: &mut EvalFrame,
+) -> Result<Vec<StateValue>, StateValue> {
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        if let JsExpr::Spread(inner) = a {
+            let v = eval_js_expr_in(inner, bundle, frame)?;
+            out.extend_from_slice(v.items());
+        } else {
+            out.push(eval_js_expr_in(a, bundle, frame)?);
+        }
+    }
+    Ok(out)
+}
+
 fn eval_js_call(
     callee: &JsExpr,
     raw_args: &[JsExpr],
     bundle: &JsAotBundle,
     frame: &mut EvalFrame,
 ) -> Result<StateValue, StateValue> {
-    let mut args = Vec::with_capacity(raw_args.len());
-    for a in raw_args {
-        args.push(eval_js_expr_in(a, bundle, frame)?);
-    }
+    let args = eval_call_args_flat(raw_args, bundle, frame)?;
 
     match callee {
-        JsExpr::FnRef(fid) => eval_js_fn_in_frame_wb(
-            bundle,
-            *fid,
-            Some(frame.scope_id),
-            StateValue::Null,
-            &args,
-            raw_args,
-            frame,
-            1,
-        )
-        .map(|(ret, _)| ret),
+        JsExpr::FnRef(fid) => {
+            if let Some(f) = bundle.functions.get(*fid) {
+                if !f.name.is_empty() && !f.name.starts_with('<') {
+                    if let Some(v) = frame.get_var(&f.name) {
+                        if decode_fn_val_scope(&v)
+                            .is_none_or(|(vf, vs)| vf != *fid || vs.is_some())
+                        {
+                            return invoke_callable_val(
+                                bundle,
+                                frame,
+                                &v,
+                                StateValue::Null,
+                                &args,
+                                1,
+                            )
+                            .map(|(r, _)| r);
+                        }
+                    }
+                }
+            }
+            eval_js_fn_in_frame_wb(
+                bundle,
+                *fid,
+                Some(frame.scope_id),
+                StateValue::Null,
+                &args,
+                raw_args,
+                frame,
+                1,
+            )
+            .map(|(ret, _)| ret)
+        }
         JsExpr::Var(name) => match name.as_str() {
             "Symbol" => Ok(StateValue::Text(format!(
                 "__pn_sym:{}",
@@ -8168,8 +8567,23 @@ fn eval_js_call(
             if let JsExpr::Var(ns) = target.as_ref() {
                 match (ns.as_str(), prop.as_str()) {
                     ("Math", m) => return Ok(js_math_call(m, &args)),
-                    ("Object", "defineProperty")
-                    | ("Object", "defineProperties")
+                    ("Object", "defineProperty") => {
+                        let res = if args.len() >= 3 {
+                            pingnative_runtime::browser::aot_fn_define_property(
+                                &args[0],
+                                &args[1].display(),
+                                &args[2],
+                            )
+                            .unwrap_or_else(|| js_object_call(prop, &args))
+                        } else {
+                            js_object_call(prop, &args)
+                        };
+                        if let Some(raw_tgt) = raw_args.first() {
+                            assign_target_with_alias(raw_tgt, res.clone(), bundle, frame);
+                        }
+                        return Ok(res);
+                    }
+                    ("Object", "defineProperties")
                     | ("Object", "setPrototypeOf")
                     | ("Object", "assign") => {
                         let res = js_object_call(prop, &args);
@@ -8966,9 +9380,16 @@ fn eval_js_fn_in_frame_wb(
         frame.decl_var(rest_name.clone(), StateValue::Array(rest_items));
     }
 
-    let ret = match exec_block(&func.body, bundle, &mut frame)? {
-        ControlFlow::Return(v) => v,
-        _ => StateValue::Null,
+    let ret = match exec_block(&func.body, bundle, &mut frame) {
+        Ok(ControlFlow::Return(v)) => v,
+        Ok(_) => StateValue::Null,
+        Err(err) => {
+            if func.is_async {
+                let updated_this = frame.remove_local("this").unwrap_or(StateValue::Null);
+                return Ok((make_rejected_promise(err), updated_this));
+            }
+            return Err(err);
+        }
     };
     for (idx, param) in func.params.iter().enumerate() {
         if let (JsPattern::Ident(pname), Some(JsExpr::Var(caller_name))) =
@@ -8990,7 +9411,12 @@ fn eval_js_fn_in_frame_wb(
     {
         return Ok((updated_this.clone(), updated_this));
     }
-    Ok((ret, updated_this))
+    let final_ret = if func.is_async {
+        make_resolved_promise(ret)
+    } else {
+        ret
+    };
+    Ok((final_ret, updated_this))
 }
 
 fn eval_array_slice(arr: &[StateValue], args: &[StateValue]) -> StateValue {
@@ -9733,6 +10159,15 @@ struct __PingClosureTable {
 std::thread_local! {
     static __PING_ACTIVE_CLS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     static __PING_ACTIVE_ENVS: std::cell::RefCell<Vec<std::sync::Arc<std::sync::Mutex<__PingJsEnv>>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static __PING_ARG0_WB: std::cell::RefCell<Option<StateValue>> = const { std::cell::RefCell::new(None) };
+}
+fn __ping_js_set_arg0_wb(v: Option<StateValue>) {
+    __PING_ARG0_WB.with(|c| {
+        *c.borrow_mut() = v;
+    });
+}
+fn __ping_js_take_arg0_wb() -> Option<StateValue> {
+    __PING_ARG0_WB.with(|c| c.borrow_mut().take())
 }
 struct __PingActiveEnvGuard {
     pushed_cl: bool,
@@ -9968,6 +10403,13 @@ fn __ping_js_dispatch_this_fn(packed: usize, this_val: StateValue, args: &[State
     } else {
         (raw_id, None)
     };
+    if std::env::var("PN_TRACE_VNODE").is_ok() && matches!(id, 18 | 19 | 21 | 22 | 574 | 588 | 593 | 602 | 603 | 605 | 608 | 609) {
+        let _ht = parent.as_ref().and_then(|pe| __ping_js_try_get(pe, "_this"));
+        let _ht2 = parent.as_ref().and_then(|pe| __ping_js_try_get(pe, "_this2"));
+        let _tp = this_val.get_prop("props");
+        let _tp_keys = match &_tp { StateValue::Object(m) => m.keys().cloned().collect::<Vec<_>>(), _ => vec![] };
+        eprintln!("[PN_TRACE_DISP] id={} cl={} has_parent={} has_this={} has_this2={} props_keys={:?} onMenuOpen={:?}", id, cl_idx, parent.is_some(), _ht.is_some(), _ht2.is_some(), _tp_keys, _tp.get_prop("onMenuOpen"));
+    }
     let _cl_guard = __PingActiveEnvGuard::enter_cl(if cl_idx > 0 { Some(packed) } else { None });
     match id {
 "#,
@@ -9990,48 +10432,436 @@ fn __ping_js_dispatch_this_fn(packed: usize, this_val: StateValue, args: &[State
             out.push_str(&format!("        {cname:?} => Some({cid}),\n"));
         }
     }
+    out.push_str("        _ => None,\n    }\n}\n#[allow(unused_variables)]\nfn __ping_js_fn_name(id: usize) -> Option<&'static str> {\n    match id {\n");
+    for func in &bundle.functions {
+        if !func.name.is_empty() && !func.name.starts_with('<') {
+            out.push_str(&format!("        {} => Some({:?}),\n", func.id, func.name));
+        }
+    }
     out.push_str("        _ => None,\n    }\n}\n");
+    let mut fn_props_seed = String::new();
+    for (tag, k, v) in pingnative_runtime::browser::aot_snapshot_fn_props() {
+        let belongs = tag
+            .strip_prefix("__fn_id:")
+            .or_else(|| tag.strip_prefix(FN_TAG_PREFIX))
+            .and_then(|s| s.split([':', '@']).next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|fid| fid < bundle.functions.len());
+        if belongs {
+            fn_props_seed.push_str(&format!(
+                "pingnative_runtime::browser::aot_seed_fn_prop({tag:?}, {k:?}, {}); ",
+                emit_js_expr_rust(&JsExpr::Lit(v))
+            ));
+        }
+    }
     out.push_str(&format!(
         r#"#[allow(dead_code, unused_variables)]
+fn __ping_js_instanceof(val: &StateValue, rhs: &StateValue, static_name: Option<&str>) -> bool {{
+    let cname = static_name
+        .map(|s| s.to_string())
+        .or_else(|| rhs.display().strip_prefix("__pn_ctor:").map(|s| s.to_string()))
+        .unwrap_or_else(|| rhs.display());
+    match cname.as_str() {{
+        "Date" => pingnative_runtime::web_apis::is_js_date_object(val).is_some(),
+        "Array" => matches!(val, StateValue::Array(_)),
+        "Promise" => val.get_prop("__type").display() == "Promise",
+        "Element" | "HTMLElement" => val.get_prop("__type").display() == "Element",
+        "Node" => matches!(val.get_prop("__type").display().as_str(), "Element" | "Text" | "Document" | "DocumentFragment"),
+        "Document" => val.get_prop("__type").display() == "Document",
+        "Window" => val.get_prop("__type").display() == "Window",
+        "Event" | "CustomEvent" | "KeyboardEvent" | "MouseEvent" | "PointerEvent" | "TouchEvent" | "FocusEvent" | "InputEvent" => val.get_prop("__type").display() == "DomEvent",
+        "CSSStyleSheet" => val.get_prop("__type").display() == "CSSStyleSheet",
+        other => {{
+            if other.is_empty() {{
+                false
+            }} else {{
+                let __vc = val.get_prop("__cls").display();
+                if __vc == other {{
+                    true
+                }} else {{
+                    let __ext_fid = |s: &str| -> Option<usize> {{
+                        s.strip_prefix("__ping_fn__:")
+                            .or_else(|| s.strip_prefix("__pn_fn:"))
+                            .or_else(|| s.strip_prefix("__fn_id:"))
+                            .and_then(|r| r.split([':', '@']).next())
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .map(|id| id & 0xF_FFFF)
+                    }};
+                    match (__ext_fid(&__vc), __ext_fid(other)) {{
+                        (Some(a), Some(b)) => {{
+                            a == b
+                                || pingnative_runtime::browser::aot_browser_prop(
+                                    &StateValue::Text(format!("__fn_id:{{a}}")),
+                                    "__cloned_from",
+                                )
+                                .is_some_and(|cf| __ext_fid(&cf.display()) == Some(b))
+                        }}
+                        _ => false,
+                    }}
+                }}
+            }}
+        }}
+    }}
+}}
+#[allow(dead_code, unused_variables)]
+fn __ping_js_invoke_val(__callee: StateValue, __this: StateValue, __args: &[StateValue]) -> StateValue {{
+    if let StateValue::Object(ref __fm) = __callee {{
+        if let Some(__rf) = __fm.get("__pn_forward_ref") {{
+            return __ping_js_invoke_val(__rf.clone(), __this, __args);
+        }}
+        if let Some(__bf) = __fm.get("__pn_bound_fn") {{
+            let __bt = __fm.get("__pn_bound_this").cloned().unwrap_or(__this);
+            let mut __ba = __fm.get("__pn_bound_args").map(|v| v.items().to_vec()).unwrap_or_default();
+            __ba.extend_from_slice(__args);
+            return __ping_js_invoke_val(__bf.clone(), __bt, &__ba);
+        }}
+    }}
+    let StateValue::Text(ref t) = __callee else {{
+        return StateValue::Null;
+    }};
+    if t.starts_with("__pn_ev__:") {{
+        pingnative_runtime::browser::aot_queue_event_callback(t, __args.first().unwrap_or(&StateValue::Null));
+        return StateValue::Null;
+    }}
+    if t.starts_with("__pn_react_set:") {{
+        if std::env::var("PN_TRACE_VNODE").is_ok() {{
+            eprintln!("[PN_TRACE_RHOOK] tag={{}} arg={{:?}}", t, __args.first());
+        }}
+        pingnative_runtime::browser::aot_react_set_state(t, __args.first().unwrap_or(&StateValue::Null));
+        return StateValue::Null;
+    }}
+    if let Some(__pid) = t.strip_prefix("__pn_promise_resolve:").and_then(|s| s.parse::<i64>().ok()) {{
+        return pingnative_runtime::browser::aot_promise_settle_by_id(__pid, true, __args.first().unwrap_or(&StateValue::Null));
+    }}
+    if let Some(__pid) = t.strip_prefix("__pn_promise_reject:").and_then(|s| s.parse::<i64>().ok()) {{
+        return pingnative_runtime::browser::aot_promise_settle_by_id(__pid, false, __args.first().unwrap_or(&StateValue::Null));
+    }}
+    if let Some(__spec) = t.strip_prefix("__pn_builtin:") {{
+        return match __spec {{
+            "window.getComputedStyle" => pingnative_runtime::browser::aot_get_computed_style(__args.first().unwrap_or(&StateValue::Null)),
+            "CSS.supports" => StateValue::Bool(true),
+            "Promise.resolve" => pingnative_runtime::browser::aot_promise_resolve(__args.first().unwrap_or(&StateValue::Null)),
+            "Promise.reject" => pingnative_runtime::browser::aot_promise_reject(__args.first().unwrap_or(&StateValue::Null)),
+            "Promise.all" => pingnative_runtime::browser::aot_promise_all(__args.first().unwrap_or(&StateValue::Null)),
+            "Promise.race" => pingnative_runtime::browser::aot_promise_race(__args.first().unwrap_or(&StateValue::Null)),
+            "Promise.allSettled" => pingnative_runtime::browser::aot_promise_all_settled(__args.first().unwrap_or(&StateValue::Null)),
+            "queueMicrotask" => {{
+                pingnative_runtime::browser::aot_queue_microtask(__args.first().unwrap_or(&StateValue::Null));
+                StateValue::Null
+            }}
+            "setTimeout" => {{
+                let cb = __args.first().unwrap_or(&StateValue::Null);
+                let ms = __args.get(1).map(StateValue::as_f64).unwrap_or(0.0);
+                let extra = if __args.len() > 2 {{ &__args[2..] }} else {{ &[] }};
+                StateValue::Int(pingnative_runtime::browser::aot_set_timeout(cb, ms, extra))
+            }}
+            "clearTimeout" | "clearInterval" => {{
+                pingnative_runtime::browser::aot_clear_timeout(__args.first().map(StateValue::as_i64).unwrap_or(0));
+                StateValue::Null
+            }}
+            "Object.hasOwnProperty" | "Object.propertyIsEnumerable" => {{
+                let __k = __args.first().map(StateValue::display).unwrap_or_default();
+                StateValue::Bool(matches!(&__this, StateValue::Object(m) if !__k.starts_with("__") && m.contains_key(&__k)))
+            }}
+            "Object.toString" => StateValue::Text(match &__this {{
+                StateValue::Array(_) => "[object Array]".into(),
+                StateValue::Null => "[object Null]".into(),
+                StateValue::Bool(_) => "[object Boolean]".into(),
+                StateValue::Int(_) | StateValue::Float(_) => "[object Number]".into(),
+                StateValue::Text(_) => "[object String]".into(),
+                StateValue::Object(_) => "[object Object]".into(),
+            }}),
+            "Object.valueOf" => __this,
+            "Object.assign" | "Object.keys" | "Object.values" | "Object.entries" | "Object.getPrototypeOf" | "Object.hasOwn" | "Object.freeze" | "Object.fromEntries" => {{
+                let __m = &__spec["Object.".len()..];
+                pingnative_runtime::web_apis::js_object_call(__m, __args)
+            }}
+            "React.forwardRef" | "React.memo" => __args.first().cloned().unwrap_or(StateValue::Null),
+            "React.Component" | "React.PureComponent" => {{
+                let __p = __args.first().cloned().unwrap_or_else(|| StateValue::Object(std::collections::BTreeMap::new()));
+                if matches!(__this, StateValue::Object(_)) {{
+                    __this.with_prop("props", __p).with_prop("setState", StateValue::Text("__pn_builtin:React.Component.setState".into())).with_prop("forceUpdate", StateValue::Text("__pn_builtin:React.Component.setState".into()))
+                }} else {{
+                    let mut __cm = std::collections::BTreeMap::new();
+                    __cm.insert("props".into(), __p);
+                    __cm.insert("state".into(), StateValue::Object(std::collections::BTreeMap::new()));
+                    __cm.insert("setState".into(), StateValue::Text("__pn_builtin:React.Component.setState".into()));
+                    __cm.insert("forceUpdate".into(), StateValue::Text("__pn_builtin:React.Component.setState".into()));
+                    StateValue::Object(__cm)
+                }}
+            }}
+            "React.Component.setState" | "React.Component.forceUpdate" => {{
+                let __ik = __this.get_prop("__inst_key").display();
+                let __prev = pingnative_runtime::browser::aot_browser_prop(&__this, "state").unwrap_or_else(|| __this.get_prop("state"));
+                let __upd = __args.first().cloned().unwrap_or(StateValue::Null);
+                let __partial = if matches!(&__upd, StateValue::Text(s) if s.starts_with({FN_TAG_PREFIX:?}) || s.starts_with("__pn_fn:")) {{
+                    __ping_js_invoke_val(__upd, StateValue::Null, &[__prev.clone(), __this.get_prop("props")])
+                }} else {{ __upd }};
+                let mut __sm = match __prev {{ StateValue::Object(m) => m, _ => std::collections::BTreeMap::new() }};
+                if let StateValue::Object(pm) = &__partial {{
+                    for (sk, sv) in pm {{ __sm.insert(sk.clone(), sv.clone()); }}
+                }}
+                let __next_st_val = StateValue::Object(__sm);
+                if std::env::var("PN_TRACE_VNODE").is_ok() {{
+                    eprintln!("[PN_TRACE_SETSTATE] ik={{}} cb={{:?}} keys={{:?}}", __ik, __args.get(1), match &__next_st_val {{ StateValue::Object(m) => m.keys().cloned().collect::<Vec<_>>(), _ => vec![] }});
+                }}
+                if !__ik.is_empty() {{
+                    pingnative_runtime::browser::aot_react_class_set_state(&__ik, &__next_st_val);
+                }}
+                if let Some(__cb) = __args.get(1) {{
+                    if matches!(__cb, StateValue::Text(s) if s.starts_with({FN_TAG_PREFIX:?}) || s.starts_with("__pn_fn:")) {{
+                        let __upd_this = __this.clone().with_prop("state", __next_st_val);
+                        let _ = __ping_js_invoke_val(__cb.clone(), __upd_this, &[]);
+                    }}
+                }}
+                StateValue::Null
+            }}
+            "React.cloneElement" => {{
+                let __el = __args.first().cloned().unwrap_or(StateValue::Null);
+                if let StateValue::Object(mut m) = __el.clone() {{
+                    if let Some(StateValue::Object(extra)) = __args.get(1) {{
+                        let mut p = match m.get("props") {{
+                            Some(StateValue::Object(pm)) => pm.clone(),
+                            _ => std::collections::BTreeMap::new(),
+                        }};
+                        for (k, v) in extra {{
+                            p.insert(k.clone(), v.clone());
+                        }}
+                        m.insert("props".into(), StateValue::Object(p));
+                    }}
+                    if __args.len() > 2 {{
+                        m.insert("children".into(), StateValue::Array(__args[2..].to_vec()));
+                    }}
+                    StateValue::Object(m)
+                }} else {{ __el }}
+            }}
+            "React.createElement" | "React.jsx" | "React.jsxs" | "React.jsxDEV" => {{
+                let ty = __args.first().cloned().unwrap_or(StateValue::Null);
+                let mut props = match __args.get(1) {{
+                    Some(StateValue::Object(m)) => m.clone(),
+                    _ => std::collections::BTreeMap::new(),
+                }};
+                let mut children: Vec<StateValue> = __args.iter().skip(2).cloned().collect();
+                if children.is_empty() {{
+                    if let Some(pc) = props.get("children") {{
+                        match pc {{
+                            StateValue::Array(arr) => children = arr.clone(),
+                            StateValue::Null => {{}}
+                            other => children.push(other.clone()),
+                        }}
+                    }}
+                }} else if !props.contains_key("children") {{
+                    let cv = if children.len() == 1 {{ children[0].clone() }} else {{ StateValue::Array(children.clone()) }};
+                    props.insert("children".into(), cv);
+                }}
+                let mut vnode = std::collections::BTreeMap::new();
+                vnode.insert("__pn_jsx".into(), StateValue::Bool(true));
+                vnode.insert("type".into(), ty);
+                vnode.insert("props".into(), StateValue::Object(props));
+                vnode.insert("children".into(), StateValue::Array(children));
+                StateValue::Object(vnode)
+            }}
+            "React.createPortal" => __ping_js_make_portal(
+                __args.first().cloned().unwrap_or(StateValue::Null),
+                __args.get(1).cloned().unwrap_or(StateValue::Null),
+            ),
+            "React.createContext" => {{
+                static __CTX_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+                let __cid = format!("__pn_ctx_{{}}", __CTX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                let mut m = std::collections::BTreeMap::new();
+                m.insert("__type".into(), StateValue::Text("ReactContext".into()));
+                m.insert("__ctx_id".into(), StateValue::Text(__cid.clone()));
+                m.insert("_currentValue".into(), __args.first().cloned().unwrap_or(StateValue::Null));
+                m.insert("Provider".into(), StateValue::Text(format!("__pn_ctx_prov:{{__cid}}")));
+                m.insert("Consumer".into(), StateValue::Text(format!("__pn_ctx_cons:{{__cid}}")));
+                StateValue::Object(m)
+            }}
+            "React.useContext" => pingnative_runtime::browser::aot_react_get_context(__args.first().unwrap_or(&StateValue::Null)),
+            "React.useRef" => pingnative_runtime::browser::aot_react_use_ref(__args.first().unwrap_or(&StateValue::Null)),
+            "React.useState" => {{
+                let raw = __args.first().cloned().unwrap_or(StateValue::Null);
+                let init = if matches!(&raw, StateValue::Text(s) if s.starts_with({FN_TAG_PREFIX:?})) {{
+                    __ping_js_invoke_val(raw, StateValue::Null, &[])
+                }} else {{ raw }};
+                pingnative_runtime::browser::aot_react_use_state(&init)
+            }}
+            "React.useMemo" => {{
+                let f = __args.first().cloned().unwrap_or(StateValue::Null);
+                if matches!(&f, StateValue::Text(s) if s.starts_with({FN_TAG_PREFIX:?})) {{
+                    __ping_js_invoke_val(f, StateValue::Null, &[])
+                }} else {{ f }}
+            }}
+            "React.useCallback" => __args.first().cloned().unwrap_or(StateValue::Null),
+            "React.useLayoutEffect" => {{
+                let f = __args.first().cloned().unwrap_or(StateValue::Null);
+                if matches!(&f, StateValue::Text(s) if s.starts_with({FN_TAG_PREFIX:?})) {{
+                    let _ = __ping_js_invoke_val(f, StateValue::Null, &[]);
+                }}
+                StateValue::Null
+            }}
+            "React.useId" => StateValue::Text("pn-id-1".into()),
+            "React.isValidElement" => StateValue::Bool(matches!(__args.first(), Some(StateValue::Object(m)) if m.get("__pn_jsx").is_some_and(StateValue::as_bool))),
+            "React.Children.toArray" => match __args.first() {{
+                Some(StateValue::Array(a)) => StateValue::Array(a.clone()),
+                Some(StateValue::Null) | None => StateValue::Array(Vec::new()),
+                Some(other) => StateValue::Array(vec![other.clone()]),
+            }},
+            "React.Children.count" => StateValue::Int(match __args.first() {{
+                Some(StateValue::Array(a)) => a.len() as i64,
+                Some(StateValue::Null) | None => 0,
+                _ => 1,
+            }}),
+            "React.Children.only" => __args.first().cloned().unwrap_or(StateValue::Null),
+            _ => StateValue::Null,
+        }};
+    }}
+    if let Some(__id) = t.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()) {{
+        return __ping_js_dispatch_this_unwrapped_fn(__id, __this, __args).0;
+    }}
+    StateValue::Null
+}}
+#[allow(dead_code, unused_variables)]
+fn __ping_js_invoke_val_wb(__callee: StateValue, __this: StateValue, __args: &[StateValue]) -> (StateValue, Option<StateValue>) {{
+    if let StateValue::Text(ref t) = __callee {{
+        if let Some(__id) = t.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()) {{
+            let (__r0, __u0) = __ping_js_dispatch_this_unwrapped_fn(__id, __this.clone(), __args);
+            let __wb = if matches!(__u0, StateValue::Object(_)) && __u0 != __this {{ Some(__u0) }} else {{ None }};
+            return (__r0, __wb);
+        }}
+    }}
+    if let StateValue::Object(ref __fm) = __callee {{
+        if let Some(__bf) = __fm.get("__pn_bound_fn") {{
+            let __bt = __fm.get("__pn_bound_this").cloned().unwrap_or(StateValue::Null);
+            let mut __ba = __fm.get("__pn_bound_args").map(|v| v.items().to_vec()).unwrap_or_default();
+            __ba.extend_from_slice(__args);
+            return (__ping_js_invoke_val(__bf.clone(), __bt, &__ba), None);
+        }}
+    }}
+    (__ping_js_invoke_val(__callee, __this, __args), None)
+}}
+#[allow(dead_code)]
+fn __ping_js_init_fn_props() {{
+    static __ONCE: std::sync::Once = std::sync::Once::new();
+    __ONCE.call_once(|| {{
+        {fn_props_seed}
+    }});
+}}
+#[allow(dead_code, unused_variables)]
+fn __ping_js_reconcile_vnode(val: StateValue, path: &str, depth: usize) -> StateValue {{
+    __ping_js_init_fn_props();
+    if std::env::var("PN_TRACE_VNODE").is_ok() {{
+        eprintln!("[PN_TRACE_VNODE] TOP path={{}} depth={{}} is_obj={{}} jsx={{:?}} ty={{:?}}", path, depth, matches!(val, StateValue::Object(_)), val.get_prop("__pn_jsx"), val.get_prop("type"));
+    }}
+    if depth > 48 {{
+        return val;
+    }}
+    if let StateValue::Array(items) = val {{
+        return StateValue::Array(items.into_iter().enumerate().map(|(i, it)| __ping_js_reconcile_vnode(it, &format!("{{path}}_a{{i}}"), depth + 1)).collect());
+    }}
+    let StateValue::Object(ref m) = val else {{
+        return val;
+    }};
+    if !m.get("__pn_jsx").is_some_and(StateValue::as_bool) {{
+        return val;
+    }}
+    let ty = m.get("type").cloned().unwrap_or(StateValue::Null);
+    let props = m.get("props").cloned().unwrap_or_else(|| StateValue::Object(std::collections::BTreeMap::new()));
+    let children = m.get("children").map(|v| v.items().to_vec()).unwrap_or_default();
+    if let StateValue::Text(ref tstr) = ty {{
+        if let Some(cid) = tstr.strip_prefix("__pn_ctx_prov:") {{
+            pingnative_runtime::browser::aot_react_push_context(cid, &props.get_prop("value"));
+            let out_ch: Vec<StateValue> = children.into_iter().enumerate().map(|(i, c)| __ping_js_reconcile_vnode(c, &format!("{{path}}_c{{i}}"), depth + 1)).collect();
+            pingnative_runtime::browser::aot_react_pop_context();
+            let mut wrap = std::collections::BTreeMap::new();
+            wrap.insert("__pn_jsx".into(), StateValue::Bool(true));
+            wrap.insert("type".into(), StateValue::Text("div".into()));
+            wrap.insert("props".into(), StateValue::Object(std::collections::BTreeMap::new()));
+            wrap.insert("children".into(), StateValue::Array(out_ch));
+            return StateValue::Object(wrap);
+        }}
+    }}
+    let callable_ty = if let StateValue::Object(ref tm) = ty {{
+        tm.get("__pn_forward_ref").cloned()
+    }} else if matches!(&ty, StateValue::Text(s) if s.starts_with({FN_TAG_PREFIX:?}) || s.starts_with("__pn_fn:") || s.starts_with("__pn_builtin:")) {{
+        Some(ty.clone())
+    }} else {{
+        None
+    }};
+    if let Some(ctag) = callable_ty {{
+        let proto = pingnative_runtime::browser::aot_browser_prop(&ctag, "prototype").unwrap_or(StateValue::Null);
+        let render_fn = proto.get_prop("render");
+        let is_class = !matches!(render_fn, StateValue::Null) || !matches!(proto.get_prop("isReactComponent"), StateValue::Null);
+        if std::env::var("PN_TRACE_VNODE").is_ok() {{
+            eprintln!("[PN_TRACE_VNODE] enter path={{}} ctag={{:?}} is_class={{}} render_fn={{:?}}", path, ctag, is_class, render_fn);
+        }}
+        if is_class {{
+            if let StateValue::Text(ref ts) = ctag {{
+                if let Some(fid) = ts.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()) {{
+                    let mut eff_props = match props {{ StateValue::Object(pm) => pm, _ => std::collections::BTreeMap::new() }};
+                    if let Some(StateValue::Object(dp)) = pingnative_runtime::browser::aot_browser_prop(&ctag, "defaultProps") {{
+                        for (dk, dv) in dp {{
+                            eff_props.entry(dk).or_insert(dv);
+                        }}
+                    }}
+                    let props_val = StateValue::Object(eff_props);
+                    let mut inst = std::collections::BTreeMap::new();
+                    inst.insert("__cls".into(), StateValue::Text(ts.clone()));
+                    inst.insert("__inst_key".into(), StateValue::Text(path.to_string()));
+                    inst.insert("props".into(), props_val.clone());
+                    inst.insert("state".into(), StateValue::Object(std::collections::BTreeMap::new()));
+                    inst.insert("setState".into(), StateValue::Text("__pn_builtin:React.Component.setState".into()));
+                    inst.insert("forceUpdate".into(), StateValue::Text("__pn_builtin:React.Component.setState".into()));
+                    pingnative_runtime::browser::aot_react_class_enter_ctor(path);
+                    let (__ctor_ret, mut built_this) = __ping_js_dispatch_this_unwrapped_fn(fid, StateValue::Object(inst), &[props_val.clone()]);
+                    if std::env::var("PN_TRACE_VNODE").is_ok() {{
+                        eprintln!("[PN_TRACE_VNODE] ctor fid={{}} is_obj={{}} keys={{:?}}", fid, matches!(__ctor_ret, StateValue::Object(_)), match &__ctor_ret {{ StateValue::Object(m) => m.keys().take(10).cloned().collect::<Vec<_>>(), _ => vec![__ctor_ret.display()] }});
+                    }}
+                    if matches!(__ctor_ret, StateValue::Object(_)) {{
+                        built_this = __ctor_ret;
+                    }}
+                    let persisted = pingnative_runtime::browser::aot_react_class_state_init(path, &built_this.get_prop("state"));
+                    let mut st_map = match persisted {{ StateValue::Object(sm) => sm, _ => std::collections::BTreeMap::new() }};
+                    if let Some(gdsfp) = pingnative_runtime::browser::aot_browser_prop(&ctag, "getDerivedStateFromProps") {{
+                        let derived = __ping_js_invoke_val(gdsfp, ctag.clone(), &[props_val.clone(), StateValue::Object(st_map.clone())]);
+                        if let StateValue::Object(dm) = derived {{
+                            for (dk, dv) in dm {{
+                                st_map.insert(dk, dv);
+                            }}
+                        }}
+                    }}
+                    let __final_st = StateValue::Object(st_map);
+                    pingnative_runtime::browser::aot_react_class_state_commit(path, &__final_st);
+                    built_this = built_this.with_prop("state", __final_st).with_prop("props", props_val);
+                    let rendered = if matches!(&render_fn, StateValue::Text(s) if s.starts_with({FN_TAG_PREFIX:?})) {{
+                        __ping_js_invoke_val(render_fn, built_this, &[])
+                    }} else {{ StateValue::Null }};
+                    if std::env::var("PN_TRACE_VNODE").is_ok() {{
+                        eprintln!("[PN_TRACE_VNODE] rendered type={{:?}} keys={{:?}}", rendered.get_prop("type"), match &rendered {{ StateValue::Object(m) => m.keys().cloned().collect::<Vec<_>>(), _ => vec![rendered.display()] }});
+                    }}
+                    return __ping_js_reconcile_vnode(rendered, &format!("{{path}}_r"), depth + 1);
+                }}
+            }}
+        }}
+        pingnative_runtime::browser::aot_react_push_frame(path);
+        let rendered = __ping_js_invoke_val(ctag, StateValue::Null, &[props]);
+        pingnative_runtime::browser::aot_react_pop_frame();
+        return __ping_js_reconcile_vnode(rendered, &format!("{{path}}_f"), depth + 1);
+    }}
+    let out_ch: Vec<StateValue> = children.into_iter().enumerate().map(|(i, c)| __ping_js_reconcile_vnode(c, &format!("{{path}}_c{{i}}"), depth + 1)).collect();
+    let mut out_m = m.clone();
+    out_m.insert("children".into(), StateValue::Array(out_ch));
+    StateValue::Object(out_m)
+}}
+#[allow(dead_code, unused_variables)]
 fn __ping_js_call_method(__r: StateValue, prop: &str, __args: &[StateValue]) -> (StateValue, Option<StateValue>) {{
     if let Some(__br) = pingnative_runtime::browser::aot_browser_method(&__r, prop, __args) {{
         return (__br, None);
     }}
     if matches!(&__r, StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Promise")) {{
-        let __rej = matches!(&__r, StateValue::Object(m) if m.get("__status").is_some_and(|s| s.display() == "rejected"));
-        let __pv = __r.get_prop("__value");
         let __res = match prop {{
-            "then" => {{
-                let __cb_i = if __rej {{ 1 }} else {{ 0 }};
-                if let Some(id) = __args.get(__cb_i).and_then(|v| match v {{ StateValue::Text(t) => t.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()), _ => None }}) {{
-                    let __nv = __ping_js_dispatch_fn(id, &[__pv]);
-                    if matches!(&__nv, StateValue::Object(mm) if mm.get("__type").is_some_and(|t| t.display() == "Promise")) {{ __nv }} else {{
-                        let mut __pm = std::collections::BTreeMap::new();
-                        __pm.insert("__type".into(), StateValue::Text("Promise".into()));
-                        __pm.insert("__status".into(), StateValue::Text("fulfilled".into()));
-                        __pm.insert("__value".into(), __nv);
-                        StateValue::Object(__pm)
-                    }}
-                }} else {{ __r }}
-            }}
-            "catch" => {{
-                if __rej {{
-                    if let Some(id) = __args.first().and_then(|v| match v {{ StateValue::Text(t) => t.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()), _ => None }}) {{
-                        let __nv = __ping_js_dispatch_fn(id, &[__pv]);
-                        let mut __pm = std::collections::BTreeMap::new();
-                        __pm.insert("__type".into(), StateValue::Text("Promise".into()));
-                        __pm.insert("__status".into(), StateValue::Text("fulfilled".into()));
-                        __pm.insert("__value".into(), __nv);
-                        StateValue::Object(__pm)
-                    }} else {{ __r }}
-                }} else {{ __r }}
-            }}
-            "finally" => {{
-                if let Some(id) = __args.first().and_then(|v| match v {{ StateValue::Text(t) => t.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()), _ => None }}) {{
-                    let _ = __ping_js_dispatch_fn(id, &[]);
-                }}
-                __r
-            }}
+            "then" => pingnative_runtime::browser::aot_promise_then(&__r, __args.first(), __args.get(1)),
+            "catch" => pingnative_runtime::browser::aot_promise_catch(&__r, __args.first()),
+            "finally" => pingnative_runtime::browser::aot_promise_finally(&__r, __args.first()),
             _ => StateValue::Null,
         }};
         return (__res, None);
@@ -10161,15 +10991,62 @@ fn __ping_js_call_method(__r: StateValue, prop: &str, __args: &[StateValue]) -> 
                 }} else {{ false }}
             }} else {{ false }})
         }}
+        "hasOwnProperty" => {{
+            let __k = __args.first().map(StateValue::display).unwrap_or_default();
+            StateValue::Bool(matches!(&__r, StateValue::Object(m) if m.contains_key(&__k)))
+        }}
+        "call" => {{
+            let __t = __args.first().cloned().unwrap_or(StateValue::Null);
+            let __rest = if __args.len() > 1 {{ &__args[1..] }} else {{ &[] }};
+            __ping_js_invoke_val(__r.clone(), __t, __rest)
+        }}
+        "apply" => {{
+            let __t = __args.first().cloned().unwrap_or(StateValue::Null);
+            let __arr = __args.get(1).map(|v| v.items().to_vec()).unwrap_or_default();
+            __ping_js_invoke_val(__r.clone(), __t, &__arr)
+        }}
+        "bind" => {{
+            if __args.is_empty() {{
+                __r.clone()
+            }} else {{
+                let mut __bm = std::collections::BTreeMap::new();
+                __bm.insert("__pn_bound_fn".into(), __r.clone());
+                __bm.insert("__pn_bound_this".into(), __args.first().cloned().unwrap_or(StateValue::Null));
+                __bm.insert("__pn_bound_args".into(), StateValue::Array(if __args.len() > 1 {{ __args[1..].to_vec() }} else {{ Vec::new() }}));
+                StateValue::Object(__bm)
+            }}
+        }}
+        "toString" => match &__r {{
+            StateValue::Object(m) if m.get("__pn_proto").is_some() => StateValue::Text("[object Object]".into()),
+            _ => StateValue::Text(__r.display()),
+        }}
+        "valueOf" => __r.clone(),
+        "toFixed" => {{
+            let __d = __args.first().map(|v| v.as_i64().clamp(0, 20) as usize).unwrap_or(0);
+            StateValue::Text(format!("{{:.1$}}", __r.as_f64(), __d))
+        }}
         _ => {{
             let __cls = __r.get_prop("__cls").display();
             if let Some(__mid) = __ping_js_lookup_method(&__cls, prop) {{
-                __ping_js_dispatch_this_fn(__mid, __r, __args).0
-            }} else if let StateValue::Text(ref t) = __r.get_prop(prop) {{
-                if let Some(__fid) = t.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()) {{
-                    __ping_js_dispatch_fn(__fid, __args)
-                }} else {{ StateValue::Null }}
-            }} else {{ StateValue::Null }}
+                let (__r0, __u0) = __ping_js_dispatch_this_fn(__mid, __r.clone(), __args);
+                if matches!(__u0, StateValue::Object(_)) && __u0 != __r {{
+                    __mut_wb = Some(__u0);
+                }}
+                __r0
+            }} else {{
+                let __mv = __r.get_prop(prop);
+                let __eff = if matches!(__mv, StateValue::Null) && !__cls.is_empty() {{
+                    pingnative_runtime::browser::aot_browser_prop(&StateValue::Text(__cls), "prototype")
+                        .map(|__pr| {{
+                            let __v = __pr.get_prop(prop);
+                            if matches!(__v, StateValue::Null) {{ __pr.get_prop("__proto").get_prop(prop) }} else {{ __v }}
+                        }})
+                        .unwrap_or(StateValue::Null)
+                }} else {{ __mv }};
+                let (__r0, __u0) = __ping_js_invoke_val_wb(__eff, __r, __args);
+                __mut_wb = __u0;
+                __r0
+            }}
         }}
     }};
     (__res, __mut_wb)
@@ -10183,1040 +11060,4 @@ fn __ping_js_call_method(__r: StateValue, prop: &str, __args: &[StateValue]) -> 
     out
 }
 
-fn emit_rust_single_fn(func: &JsFuncIr) -> String {
-    let mut s = format!(
-        "#[allow(unused_variables, unused_mut, unused_assignments, unreachable_code)]\nfn __ping_js_fn_env_{}(__parent: Option<std::sync::Arc<std::sync::Mutex<__PingJsEnv>>>, __this: StateValue, args: &[StateValue]) -> (StateValue, StateValue) {{\n    let mut __init_vars: std::collections::BTreeMap<String, StateValue> = std::collections::BTreeMap::new();\n    __init_vars.insert(\"arguments\".to_string(), StateValue::Array(args.to_vec()));\n",
-        func.id
-    );
-    for (k, v) in &func.captures {
-        s.push_str(&format!(
-            "    __init_vars.insert({k:?}.to_string(), {});\n",
-            emit_js_expr_rust(&JsExpr::Lit(v.clone()))
-        ));
-    }
-    s.push_str("    if !matches!(__this, StateValue::Null) { __init_vars.insert(\"this\".to_string(), __this); }\n");
-    s.push_str("    let __env = std::sync::Arc::new(std::sync::Mutex::new(__PingJsEnv { vars: __init_vars, parent: __parent }));\n");
-    s.push_str("    let _scope_guard = __PingScopeEnvGuard::enter(&__env);\n");
-    for (idx, param) in func.params.iter().enumerate() {
-        let get_expr = format!("args.get({idx}).cloned().unwrap_or(StateValue::Null)");
-        let val_expr = if let Some(def) = &param.default {
-            let def_rs = emit_js_expr_rust(def);
-            format!(
-                "{{ let __a = {get_expr}; if matches!(__a, StateValue::Null) {{ {def_rs} }} else {{ __a }} }}"
-            )
-        } else {
-            get_expr
-        };
-        s.push_str(&emit_bind_pattern_rust(&param.pattern, &val_expr));
-    }
-    if let Some(rest_name) = &func.rest_param {
-        let n = func.params.len();
-        s.push_str(&format!(
-            "    __ping_js_decl(&__env, {rest_name:?}, StateValue::Array(if args.len() > {n} {{ args[{n}..].to_vec() }} else {{ Vec::new() }}));\n"
-        ));
-    }
-    for stmt in &func.body {
-        s.push_str(&emit_js_stmt_rust(stmt, 1, false));
-    }
-    s.push_str(&format!(
-        "    (StateValue::Null, __ping_js_get(&__env, \"this\"))\n}}\n#[allow(dead_code, unused_variables)]\nfn __ping_js_fn_this_{}(__this: StateValue, args: &[StateValue]) -> (StateValue, StateValue) {{\n    __ping_js_fn_env_{}(None, __this, args)\n}}\n#[allow(dead_code, unused_variables)]\nfn __ping_js_fn_{}(args: &[StateValue]) -> StateValue {{\n    __ping_js_fn_env_{}(None, StateValue::Null, args).0\n}}\n",
-        func.id, func.id, func.id, func.id
-    ));
-    s
-}
-
-fn emit_bind_pattern_rust(pat: &JsPattern, val_expr: &str) -> String {
-    match pat {
-        JsPattern::Ident(name) => {
-            format!(
-                "    {{ let __pat_v = {val_expr}; __ping_js_decl(&__env, {name:?}, __pat_v); }}\n"
-            )
-        }
-        JsPattern::Object(fields) => {
-            let mut out = format!("    {{\n        let __pat_v = {val_expr};\n");
-            for (k, alias, def) in fields {
-                let bname = alias.as_deref().unwrap_or(k.as_str());
-                let def_rs = def
-                    .as_ref()
-                    .map(emit_js_expr_rust)
-                    .unwrap_or_else(|| "StateValue::Null".into());
-                out.push_str(&format!(
-                    "        let mut __fv = __pat_v.get_prop({k:?});\n        if matches!(__fv, StateValue::Null) {{ __fv = {def_rs}; }}\n        __ping_js_decl(&__env, {bname:?}, __fv);\n"
-                ));
-            }
-            out.push_str("    }\n");
-            out
-        }
-        JsPattern::Array(items, rest) => {
-            let mut out = format!("    {{\n        let __pat_v = {val_expr};\n        let __slice = __pat_v.items();\n");
-            for (i, (opt_name, def)) in items.iter().enumerate() {
-                if let Some(name) = opt_name {
-                    let def_rs = def
-                        .as_ref()
-                        .map(emit_js_expr_rust)
-                        .unwrap_or_else(|| "StateValue::Null".into());
-                    out.push_str(&format!(
-                        "        let mut __av = __slice.get({i}).cloned().unwrap_or(StateValue::Null);\n        if matches!(__av, StateValue::Null) {{ __av = {def_rs}; }}\n        __ping_js_decl(&__env, {name:?}, __av);\n"
-                    ));
-                }
-            }
-            if let Some(rname) = rest {
-                let n = items.len();
-                out.push_str(&format!(
-                    "        __ping_js_decl(&__env, {rname:?}, StateValue::Array(if __slice.len() > {n} {{ __slice[{n}..].to_vec() }} else {{ Vec::new() }}));\n"
-                ));
-            }
-            out.push_str("    }\n");
-            out
-        }
-    }
-}
-
-fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
-    let pad = "    ".repeat(indent);
-    match stmt {
-        JsStmt::VarDecl { pattern, init } => {
-            let rhs = emit_js_expr_rust(init);
-            emit_bind_pattern_rust(pattern, &rhs)
-        }
-        JsStmt::Assign { target, op, value } => {
-            let rhs = emit_js_expr_rust(value);
-            let op_sym = match op {
-                JsAssignOp::Set => "=",
-                JsAssignOp::Add => "+",
-                JsAssignOp::Sub => "-",
-                JsAssignOp::Mul => "*",
-                JsAssignOp::Div => "/",
-                JsAssignOp::Mod => "%",
-                JsAssignOp::BitOr => "|",
-                JsAssignOp::BitAnd => "&",
-                JsAssignOp::BitXor => "^",
-            };
-            match target {
-                JsAssignTarget::Var(name) => {
-                    if *op == JsAssignOp::Set {
-                        format!(
-                            "{pad}{{ let __v = {rhs}; __ping_js_set(&__env, {name:?}, __v); }}\n"
-                        )
-                    } else {
-                        format!(
-                            "{pad}{{ let __c = __ping_js_get(&__env, {name:?}); let __n = __ping_js_binop({op_sym:?}, &__c, &({rhs})); __ping_js_set(&__env, {name:?}, __n); }}\n"
-                        )
-                    }
-                }
-                JsAssignTarget::Prop { object, prop } => {
-                    let nv_rs = if *op == JsAssignOp::Set {
-                        rhs
-                    } else {
-                        format!(
-                            "__ping_js_binop({op_sym:?}, &pingnative_runtime::browser::aot_browser_prop(&__co, {prop:?}).unwrap_or_else(|| __co.get_prop({prop:?})), &({rhs}))"
-                        )
-                    };
-                    format!(
-                        "{pad}{{ let __co = __ping_js_get(&__env, {object:?}); let __nv = {nv_rs}; if !pingnative_runtime::browser::aot_browser_set_prop(&__co, {prop:?}, &__nv) {{ __ping_js_set(&__env, {object:?}, __co.with_prop({prop:?}, __nv)); }} }}\n"
-                    )
-                }
-                JsAssignTarget::Index { object, index } => {
-                    let idx_rs = emit_js_expr_rust(index);
-                    format!(
-                        "{pad}{{ let __co = __ping_js_get(&__env, {object:?}); let __iv = {idx_rs}; let __rv = {rhs}; let __next = match __co {{ StateValue::Object(mut m) => {{ m.insert(__iv.display(), __rv); StateValue::Object(m) }} StateValue::Array(mut a) => {{ let ii = __iv.as_i64().max(0) as usize; while a.len() <= ii {{ a.push(StateValue::Null); }} a[ii] = __rv; StateValue::Array(a) }} other => other }}; __ping_js_set(&__env, {object:?}, __next); }}\n"
-                    )
-                }
-                JsAssignTarget::Chain { root, segments } => {
-                    let mut chain_rs = format!("{pad}{{ let __co = __ping_js_get(&__env, {root:?}); let __rv = {rhs}; let _ = (&__co, &__rv); ");
-                    if segments.len() == 2 {
-                        let (s0, s1) = (&segments[0], &segments[1]);
-                        if let (JsPathSeg::Prop(p0), JsPathSeg::Index(ix1)) = (s0, s1) {
-                            let ix_rs = emit_js_expr_rust(ix1);
-                            return format!(
-                                "{pad}{{ let mut __co = __ping_js_get(&__env, {root:?}); let __iv = {ix_rs}; let __rv = {rhs}; let __sub = match __co.get_prop({p0:?}) {{ StateValue::Object(mut m) => {{ m.insert(__iv.display(), __rv); StateValue::Object(m) }} StateValue::Array(mut a) => {{ let ii = __iv.as_i64().max(0) as usize; while a.len() <= ii {{ a.push(StateValue::Null); }} a[ii] = __rv; StateValue::Array(a) }} other => other }}; __ping_js_set(&__env, {root:?}, __co.with_prop({p0:?}, __sub)); }}\n"
-                            );
-                        }
-                        if let (JsPathSeg::Prop(p0), JsPathSeg::Prop(p1)) = (s0, s1) {
-                            let val_code = if *op == JsAssignOp::Set {
-                                "__rv".to_string()
-                            } else {
-                                format!(
-                                    "__ping_js_binop({op_sym:?}, &pingnative_runtime::browser::aot_browser_prop(&__parent, {p1:?}).unwrap_or_else(|| __parent.get_prop({p1:?})), &__rv)"
-                                )
-                            };
-                            return format!(
-                                "{pad}{{ let __co = __ping_js_get(&__env, {root:?}); let __rv = {rhs}; let __parent = pingnative_runtime::browser::aot_browser_prop(&__co, {p0:?}).unwrap_or_else(|| __co.get_prop({p0:?})); let __nv = {val_code}; if !pingnative_runtime::browser::aot_browser_set_prop(&__parent, {p1:?}, &__nv) {{ let __sub = __parent.with_prop({p1:?}, __nv); __ping_js_set(&__env, {root:?}, __co.with_prop({p0:?}, __sub)); }} }}\n"
-                            );
-                        }
-                    }
-                    chain_rs.push_str("}\n");
-                    chain_rs
-                }
-            }
-        }
-        JsStmt::Block(inner) => {
-            let mut s = String::new();
-            for st in inner {
-                s.push_str(&emit_js_stmt_rust(st, indent, in_loop));
-            }
-            s
-        }
-        JsStmt::Expr(e) => format!("{pad}let _ = {};\n", emit_js_expr_rust(e)),
-        JsStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            let mut s = format!("{pad}if ({}).as_bool() {{\n", emit_js_expr_rust(cond));
-            for st in then_body {
-                s.push_str(&emit_js_stmt_rust(st, indent + 1, in_loop));
-            }
-            if !else_body.is_empty() {
-                s.push_str(&format!("{pad}}} else {{\n"));
-                for st in else_body {
-                    s.push_str(&emit_js_stmt_rust(st, indent + 1, in_loop));
-                }
-            }
-            s.push_str(&format!("{pad}}}\n"));
-            s
-        }
-        JsStmt::While { cond, body } => {
-            let mut s = format!("{pad}while ({}).as_bool() {{\n", emit_js_expr_rust(cond));
-            for st in body {
-                s.push_str(&emit_js_stmt_rust(st, indent + 1, true));
-            }
-            s.push_str(&format!("{pad}}}\n"));
-            s
-        }
-        JsStmt::For {
-            init,
-            cond,
-            step,
-            body,
-        } => {
-            let mut s = format!("{pad}{{\n");
-            if let Some(i) = init {
-                s.push_str(&emit_js_stmt_rust(i, indent + 1, in_loop));
-            }
-            if let Some(c) = cond {
-                s.push_str(&format!(
-                    "{pad}    while ({}).as_bool() {{\n",
-                    emit_js_expr_rust(c)
-                ));
-            } else {
-                s.push_str(&format!("{pad}    loop {{\n"));
-            }
-            for st in body {
-                s.push_str(&emit_js_stmt_rust(st, indent + 2, true));
-            }
-            if let Some(st) = step {
-                s.push_str(&emit_js_stmt_rust(st, indent + 2, true));
-            }
-            s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
-            s
-        }
-        JsStmt::ForOf {
-            binding,
-            iterable,
-            body,
-        } => {
-            let mut s = format!(
-                "{pad}{{\n{pad}    let __iter_v = {};\n{pad}    let __iter_items: Vec<StateValue> = match &__iter_v {{ StateValue::Text(t) => t.chars().map(|c| StateValue::Text(c.to_string())).collect(), _ => __iter_v.items().to_vec() }};\n{pad}    for __item in __iter_items {{\n",
-                emit_js_expr_rust(iterable)
-            );
-            s.push_str(&emit_bind_pattern_rust(binding, "__item"));
-            for st in body {
-                s.push_str(&emit_js_stmt_rust(st, indent + 2, true));
-            }
-            s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
-            s
-        }
-        JsStmt::ForIn { binding, obj, body } => {
-            let mut s = format!(
-                "{pad}{{\n{pad}    let __obj_keys: Vec<StateValue> = match {} {{ StateValue::Object(m) => m.keys().filter(|k| !k.starts_with(\"__\")).map(|k| StateValue::Text(k.clone())).collect(), StateValue::Array(a) => (0..a.len()).map(|i| StateValue::Text(i.to_string())).collect(), _ => Vec::new() }};\n{pad}    for __item in __obj_keys {{\n",
-                emit_js_expr_rust(obj)
-            );
-            s.push_str(&emit_bind_pattern_rust(binding, "__item"));
-            for st in body {
-                s.push_str(&emit_js_stmt_rust(st, indent + 2, true));
-            }
-            s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
-            s
-        }
-        JsStmt::Switch {
-            discriminant,
-            cases,
-        } => {
-            let mut s = format!(
-                "{pad}{{\n{pad}    let __disc = {};\n",
-                emit_js_expr_rust(discriminant)
-            );
-            let mut first = true;
-            let mut default_stmts = None;
-            for (cv, stmts) in cases {
-                if let Some(ce) = cv {
-                    let kw = if first { "if" } else { "} else if" };
-                    first = false;
-                    s.push_str(&format!(
-                        "{pad}    {kw} __disc == ({}) {{\n",
-                        emit_js_expr_rust(ce)
-                    ));
-                    for st in stmts {
-                        if !matches!(st, JsStmt::Break) {
-                            s.push_str(&emit_js_stmt_rust(st, indent + 2, in_loop));
-                        }
-                    }
-                } else {
-                    default_stmts = Some(stmts);
-                }
-            }
-            if let Some(dstmts) = default_stmts {
-                if first {
-                    s.push_str(&format!("{pad}    {{\n"));
-                } else {
-                    s.push_str(&format!("{pad}    }} else {{\n"));
-                }
-                for st in dstmts {
-                    if !matches!(st, JsStmt::Break) {
-                        s.push_str(&emit_js_stmt_rust(st, indent + 2, in_loop));
-                    }
-                }
-                s.push_str(&format!("{pad}    }}\n"));
-            } else if !first {
-                s.push_str(&format!("{pad}    }}\n"));
-            }
-            s.push_str(&format!("{pad}}}\n"));
-            s
-        }
-        JsStmt::TryCatch { try_body, .. } => {
-            let mut s = String::new();
-            for st in try_body {
-                s.push_str(&emit_js_stmt_rust(st, indent, in_loop));
-            }
-            s
-        }
-        JsStmt::Throw(_) => {
-            format!("{pad}return (StateValue::Null, __ping_js_get(&__env, \"this\"));\n")
-        }
-        JsStmt::Return(opt) => match opt {
-            Some(e) => format!(
-                "{pad}{{ let __ret = {}; return (__ret, __ping_js_get(&__env, \"this\")); }}\n",
-                emit_js_expr_rust(e)
-            ),
-            None => format!("{pad}return (StateValue::Null, __ping_js_get(&__env, \"this\"));\n"),
-        },
-        JsStmt::Break => {
-            if in_loop {
-                format!("{pad}break;\n")
-            } else {
-                String::new()
-            }
-        }
-        JsStmt::Continue => {
-            if in_loop {
-                format!("{pad}continue;\n")
-            } else {
-                String::new()
-            }
-        }
-    }
-}
-
-fn is_unsupported_dom_aot_api(name: &str) -> bool {
-    matches!(name, "alert" | "confirm" | "prompt")
-}
-
-fn emit_unsupported_aot_error(name: &str) -> String {
-    let message = format!("PING-E1301: `{name}` is not yet implemented for native AOT lowering");
-    format!("{{ compile_error!({message:?}); StateValue::Null }}")
-}
-
-fn emit_js_expr_rust(expr: &JsExpr) -> String {
-    match expr {
-        JsExpr::Lit(v) => match v {
-            StateValue::Null => "StateValue::Null".into(),
-            StateValue::Bool(b) => format!("StateValue::Bool({b})"),
-            StateValue::Int(i) => format!("StateValue::Int({i})"),
-            StateValue::Float(f) => format!("StateValue::Float({f:?}_f64)"),
-            StateValue::Text(t) => format!("StateValue::Text({t:?}.to_string())"),
-            StateValue::Array(arr) => format!(
-                "StateValue::Array(vec![{}])",
-                arr.iter()
-                    .map(|x| emit_js_expr_rust(&JsExpr::Lit(x.clone())))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            StateValue::Object(m) => {
-                let mut s = String::from("{ let mut __m = std::collections::BTreeMap::new(); ");
-                for (k, val) in m {
-                    s.push_str(&format!(
-                        "__m.insert({k:?}.to_string(), {}); ",
-                        emit_js_expr_rust(&JsExpr::Lit(val.clone()))
-                    ));
-                }
-                s.push_str("StateValue::Object(__m) }");
-                s
-            }
-        },
-        JsExpr::Regex { pattern, flags } => format!(
-            "{{ let mut __m = std::collections::BTreeMap::new(); __m.insert(\"__rx_pat\".into(), StateValue::Text({pattern:?}.into())); __m.insert(\"__rx_flags\".into(), StateValue::Text({flags:?}.into())); StateValue::Object(__m) }}"
-        ),
-        JsExpr::Var(name) => match name.as_str() {
-            "innerWidth" => "__ping_js_try_get(&__env, \"innerWidth\").unwrap_or_else(pingnative_runtime::browser::aot_window_inner_width)".into(),
-            "innerHeight" => "__ping_js_try_get(&__env, \"innerHeight\").unwrap_or_else(pingnative_runtime::browser::aot_window_inner_height)".into(),
-            "devicePixelRatio" => "__ping_js_try_get(&__env, \"devicePixelRatio\").unwrap_or_else(pingnative_runtime::browser::aot_window_device_pixel_ratio)".into(),
-            "document" => "__ping_js_try_get(&__env, \"document\").unwrap_or_else(pingnative_runtime::browser::aot_document_handle)".into(),
-            _ => format!("__ping_js_get(&__env, {name:?})"),
-        },
-        JsExpr::FnRef(id) => format!("__ping_js_mk_cl({id}, &__env)"),
-        JsExpr::PostfixUpdate { var, inc } => {
-            let delta = if *inc { "1" } else { "-1" };
-            format!(
-                "{{ let __old = __ping_js_get(&__env, {var:?}).as_i64(); __ping_js_set(&__env, {var:?}, StateValue::Int(__old + ({delta}))); StateValue::Int(__old) }}"
-            )
-        }
-        JsExpr::UnaryNot(inner) => format!("StateValue::Bool(!({}).as_bool())", emit_js_expr_rust(inner)),
-        JsExpr::UnaryNeg(inner) => format!(
-            "{{ let __u = {}; if let Some(__ms) = pingnative_runtime::web_apis::is_js_date_object(&__u) {{ StateValue::Int(-__ms) }} else {{ StateValue::Int(-__u.as_i64()) }} }}",
-            emit_js_expr_rust(inner)
-        ),
-        JsExpr::UnaryPlus(inner) => format!(
-            "{{ let __u = {}; if let Some(__ms) = pingnative_runtime::web_apis::is_js_date_object(&__u) {{ StateValue::Int(__ms) }} else {{ StateValue::Int(__u.as_i64()) }} }}",
-            emit_js_expr_rust(inner)
-        ),
-        JsExpr::UnaryBitNot(inner) => format!(
-            "StateValue::Int((!(({}).as_i64() as i32)) as i64)",
-            emit_js_expr_rust(inner)
-        ),
-        JsExpr::Assign { target, op, value } => {
-            let rhs = emit_js_expr_rust(value);
-            if let JsExpr::Var(v) = target.as_ref() {
-                if *op == JsAssignOp::Set {
-                    format!("{{ let __rv = {rhs}; __ping_js_set(&__env, {v:?}, __rv.clone()); __rv }}")
-                } else {
-                    let op_sym = match op {
-                        JsAssignOp::Set => "=",
-                        JsAssignOp::Add => "+",
-                        JsAssignOp::Sub => "-",
-                        JsAssignOp::Mul => "*",
-                        JsAssignOp::Div => "/",
-                        JsAssignOp::Mod => "%",
-                        JsAssignOp::BitOr => "|",
-                        JsAssignOp::BitAnd => "&",
-                        JsAssignOp::BitXor => "^",
-                    };
-                    format!("{{ let __c = __ping_js_get(&__env, {v:?}); let __nv = __ping_js_binop({op_sym:?}, &__c, &({rhs})); __ping_js_set(&__env, {v:?}, __nv.clone()); __nv }}")
-                }
-            } else {
-                rhs
-            }
-        }
-        JsExpr::UnaryTypeof(inner) => format!(
-            "{{ let __tv = {}; match &__tv {{ StateValue::Text(t) if t.starts_with({FN_TAG_PREFIX:?}) || t.starts_with(\"__pn_builtin:\") => StateValue::Text(\"function\".into()), _ => StateValue::Text(pingnative_runtime::web_apis::js_typeof(&__tv).into()) }} }}",
-            emit_js_expr_rust(inner)
-        ),
-        JsExpr::UnaryAwait(inner) => format!(
-            "{{ let __aw = {}; match &__aw {{ StateValue::Object(m) if m.get(\"__type\").is_some_and(|t| t.display() == \"Promise\") => m.get(\"__value\").cloned().unwrap_or(StateValue::Null), _ => __aw }} }}",
-            emit_js_expr_rust(inner)
-        ),
-        JsExpr::Seq(items) => {
-            let mut s = String::from("{ let mut __sq = StateValue::Null; ");
-            for item in items {
-                s.push_str(&format!("__sq = {}; ", emit_js_expr_rust(item)));
-            }
-            s.push_str("__sq }");
-            s
-        }
-        JsExpr::Binary { op, left, right } => {
-            let lr = emit_js_expr_rust(left);
-            let rr = emit_js_expr_rust(right);
-            match op {
-                JsBinOp::And => format!("{{ let __l = {lr}; if !__l.as_bool() {{ __l }} else {{ {rr} }} }}"),
-                JsBinOp::Or => format!("{{ let __l = {lr}; if __l.as_bool() {{ __l }} else {{ {rr} }} }}"),
-                JsBinOp::Nullish => format!("{{ let __l = {lr}; if matches!(__l, StateValue::Null) {{ {rr} }} else {{ __l }} }}"),
-                JsBinOp::InstanceOf => {
-                    if let JsExpr::Var(cname) = right.as_ref() {
-                        match cname.as_str() {
-                            "Date" => format!("StateValue::Bool(pingnative_runtime::web_apis::is_js_date_object(&({lr})).is_some())"),
-                            "Array" => format!("StateValue::Bool(matches!({lr}, StateValue::Array(_)))"),
-                            _ => format!("StateValue::Bool(({lr}).get_prop(\"__cls\").display() == {cname:?})"),
-                        }
-                    } else {
-                        "StateValue::Bool(false)".into()
-                    }
-                }
-                JsBinOp::In => format!("StateValue::Bool(matches!({rr}, StateValue::Object(m) if m.contains_key(&({lr}).display())))"),
-                _ => {
-                    let sym = match op {
-                        JsBinOp::Add => "+",
-                        JsBinOp::Sub => "-",
-                        JsBinOp::Mul => "*",
-                        JsBinOp::Div => "/",
-                        JsBinOp::Mod => "%",
-                        JsBinOp::Eq => "==",
-                        JsBinOp::NotEq => "!=",
-                        JsBinOp::Lt => "<",
-                        JsBinOp::LtEq => "<=",
-                        JsBinOp::Gt => ">",
-                        JsBinOp::GtEq => ">=",
-                        JsBinOp::BitAnd => "&",
-                        JsBinOp::BitOr => "|",
-                        JsBinOp::BitXor => "^",
-                        _ => "+",
-                    };
-                    format!("__ping_js_binop({sym:?}, &({lr}), &({rr}))")
-                }
-            }
-        }
-        JsExpr::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => format!(
-            "if ({}).as_bool() {{ {} }} else {{ {} }}",
-            emit_js_expr_rust(cond),
-            emit_js_expr_rust(then_expr),
-            emit_js_expr_rust(else_expr)
-        ),
-        JsExpr::Array(items) => {
-            let mut s = String::from("{ let mut __a = Vec::new(); ");
-            for item in items {
-                match item {
-                    JsArrayItem::Val(e) => s.push_str(&format!("__a.push({}); ", emit_js_expr_rust(e))),
-                    JsArrayItem::Spread(e) => s.push_str(&format!(
-                        "__a.extend_from_slice(({}).items()); ",
-                        emit_js_expr_rust(e)
-                    )),
-                }
-            }
-            s.push_str("StateValue::Array(__a) }");
-            s
-        }
-        JsExpr::Object(entries) => {
-            let mut s = String::from("{ let mut __o = StateValue::Object(std::collections::BTreeMap::new()); ");
-            for entry in entries {
-                match entry {
-                    JsObjItem::Prop { key, val } => s.push_str(&format!(
-                        "__o = __o.with_prop({key:?}, {}); ",
-                        emit_js_expr_rust(val)
-                    )),
-                    JsObjItem::Computed { key, val } => s.push_str(&format!(
-                        "__o = __o.with_prop(&({}).display(), {}); ",
-                        emit_js_expr_rust(key),
-                        emit_js_expr_rust(val)
-                    )),
-                    JsObjItem::Spread(e) => s.push_str(&format!(
-                        "__o = __o.merge_object(&({})); ",
-                        emit_js_expr_rust(e)
-                    )),
-                }
-            }
-            s.push_str("__o }");
-            s
-        }
-        JsExpr::Template(segs) => {
-            let mut s = String::from("{ let mut __t = String::new(); ");
-            for seg in segs {
-                match seg {
-                    JsTemplateSeg::Lit(l) => s.push_str(&format!("__t.push_str({l:?}); ")),
-                    JsTemplateSeg::Expr(e) => s.push_str(&format!(
-                        "__t.push_str(&({}).display()); ",
-                        emit_js_expr_rust(e)
-                    )),
-                }
-            }
-            s.push_str("StateValue::Text(__t) }");
-            s
-        }
-        JsExpr::Prop { target, prop } => {
-            if let JsExpr::Var(ns) = target.as_ref() {
-                if ns == "crypto" && matches!(prop.as_str(), "randomUUID" | "getRandomValues") {
-                    return format!("StateValue::Text(\"__pn_builtin:crypto.{prop}\".to_string())");
-                }
-                if ns == "performance" && prop == "now" {
-                    return "StateValue::Text(\"__pn_builtin:performance.now\".into())".into();
-                }
-                if matches!(ns.as_str(), "window" | "globalThis") {
-                    match prop.as_str() {
-                        "innerWidth" => return "pingnative_runtime::browser::aot_window_inner_width()".into(),
-                        "innerHeight" => return "pingnative_runtime::browser::aot_window_inner_height()".into(),
-                        "devicePixelRatio" => return "pingnative_runtime::browser::aot_window_device_pixel_ratio()".into(),
-                        "document" => return "pingnative_runtime::browser::aot_document_handle()".into(),
-                        other if is_unsupported_dom_aot_api(other) => {
-                            return emit_unsupported_aot_error(other);
-                        }
-                        _ => {}
-                    }
-                }
-                if ns == "document" {
-                    if matches!(prop.as_str(), "body" | "documentElement" | "head" | "activeElement" | "nodeType" | "nodeName") {
-                        return format!("pingnative_runtime::browser::aot_document_prop({prop:?})");
-                    }
-                    if is_unsupported_dom_aot_api(prop) {
-                        return emit_unsupported_aot_error(prop);
-                    }
-                }
-            }
-            if prop == "length" {
-                format!(
-                    "{{ let __p = {}; if let Some(__bv) = pingnative_runtime::browser::aot_browser_prop(&__p, \"length\") {{ __bv }} else {{ StateValue::Int(match &__p {{ StateValue::Text(s) => s.chars().count() as i64, StateValue::Array(a) => a.len() as i64, _ => __p.get_prop(\"length\").as_i64() }}) }} }}",
-                    emit_js_expr_rust(target)
-                )
-            } else {
-                format!(
-                    "{{ let __p = {}; pingnative_runtime::browser::aot_browser_prop(&__p, {prop:?}).unwrap_or_else(|| __p.get_prop({prop:?})) }}",
-                    emit_js_expr_rust(target)
-                )
-            }
-        }
-        JsExpr::Index { target, index } => format!(
-            "{{ let __t = {}; let __i = {}; match __i {{ StateValue::Text(k) => __t.get_prop(&k), other => __t.get_index(other.as_i64().max(0) as usize) }} }}",
-            emit_js_expr_rust(target),
-            emit_js_expr_rust(index)
-        ),
-        JsExpr::New { class_name, args } => {
-            if class_name == "RegExp" {
-                let p = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                let f = args.get(1).map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                format!(
-                    "{{ let mut __m = std::collections::BTreeMap::new(); __m.insert(\"__rx_pat\".into(), StateValue::Text(({p}).display())); __m.insert(\"__rx_flags\".into(), StateValue::Text(({f}).display())); StateValue::Object(__m) }}"
-                )
-            } else if class_name == "Date" {
-                let arg_list: Vec<String> = args.iter().map(emit_js_expr_rust).collect();
-                format!("pingnative_runtime::web_apis::js_date_new(&[{}])", arg_list.join(", "))
-            } else if class_name == "ResizeObserver" {
-                let cb = args
-                    .first()
-                    .map(emit_js_expr_rust)
-                    .unwrap_or_else(|| "StateValue::Null".into());
-                format!("pingnative_runtime::browser::aot_new_resize_observer(&({cb}))")
-            } else if class_name == "IntersectionObserver" {
-                let cb = args
-                    .first()
-                    .map(emit_js_expr_rust)
-                    .unwrap_or_else(|| "StateValue::Null".into());
-                let opts = args
-                    .get(1)
-                    .map(emit_js_expr_rust)
-                    .unwrap_or_else(|| "StateValue::Null".into());
-                format!("pingnative_runtime::browser::aot_new_intersection_observer(&({cb}), &({opts}))")
-            } else if class_name == "MutationObserver" {
-                let cb = args
-                    .first()
-                    .map(emit_js_expr_rust)
-                    .unwrap_or_else(|| "StateValue::Null".into());
-                format!("pingnative_runtime::browser::aot_new_mutation_observer(&({cb}))")
-            } else if class_name == "CSSStyleSheet" {
-                "pingnative_runtime::browser::aot_new_css_stylesheet()".into()
-            } else if matches!(
-                class_name.as_str(),
-                "Event"
-                    | "CustomEvent"
-                    | "KeyboardEvent"
-                    | "MouseEvent"
-                    | "PointerEvent"
-                    | "TouchEvent"
-                    | "FocusEvent"
-                    | "InputEvent"
-            ) {
-                let ev_t = args
-                    .first()
-                    .map(emit_js_expr_rust)
-                    .unwrap_or_else(|| "StateValue::Null".into());
-                let ev_i = args
-                    .get(1)
-                    .map(emit_js_expr_rust)
-                    .unwrap_or_else(|| "StateValue::Null".into());
-                format!(
-                    "pingnative_runtime::browser::aot_new_dom_event({class_name:?}, &({ev_t}), &({ev_i}))"
-                )
-            } else if is_unsupported_dom_aot_api(class_name) {
-                emit_unsupported_aot_error(class_name)
-            } else if class_name == "Uint8Array" {
-                let n = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Int(0)".into());
-                format!("StateValue::Array(vec![StateValue::Int(0); ({n}).as_i64().clamp(0, 65_536) as usize])")
-            } else {
-                let arg_list: Vec<String> = args.iter().map(emit_js_expr_rust).collect();
-                let args_arr = format!("[{}]", arg_list.join(", "));
-                format!(
-                    "{{ let mut __inst = std::collections::BTreeMap::new(); __inst.insert(\"__cls\".into(), StateValue::Text({class_name:?}.into())); let __obj = StateValue::Object(__inst); if let Some(__cid) = __ping_js_lookup_ctor({class_name:?}) {{ let (__ret, __ut) = __ping_js_dispatch_this_fn(__cid, __obj, &{args_arr}); if matches!(__ret, StateValue::Object(_)) {{ __ret }} else {{ __ut }} }} else {{ __obj }} }}"
-                )
-            }
-        }
-        JsExpr::NewExpr { callee, args } => {
-            if let JsExpr::Var(name) = callee.as_ref() {
-                if name == "ResizeObserver" {
-                    let cb = args
-                        .first()
-                        .map(emit_js_expr_rust)
-                        .unwrap_or_else(|| "StateValue::Null".into());
-                    return format!("pingnative_runtime::browser::aot_new_resize_observer(&({cb}))");
-                }
-                if name == "IntersectionObserver" {
-                    let cb = args
-                        .first()
-                        .map(emit_js_expr_rust)
-                        .unwrap_or_else(|| "StateValue::Null".into());
-                    let opts = args
-                        .get(1)
-                        .map(emit_js_expr_rust)
-                        .unwrap_or_else(|| "StateValue::Null".into());
-                    return format!(
-                        "pingnative_runtime::browser::aot_new_intersection_observer(&({cb}), &({opts}))"
-                    );
-                }
-                if name == "MutationObserver" {
-                    let cb = args
-                        .first()
-                        .map(emit_js_expr_rust)
-                        .unwrap_or_else(|| "StateValue::Null".into());
-                    return format!("pingnative_runtime::browser::aot_new_mutation_observer(&({cb}))");
-                }
-                if name == "CSSStyleSheet" {
-                    return "pingnative_runtime::browser::aot_new_css_stylesheet()".into();
-                }
-                if matches!(
-                    name.as_str(),
-                    "Event"
-                        | "CustomEvent"
-                        | "KeyboardEvent"
-                        | "MouseEvent"
-                        | "PointerEvent"
-                        | "TouchEvent"
-                        | "FocusEvent"
-                        | "InputEvent"
-                ) {
-                    let ev_t = args
-                        .first()
-                        .map(emit_js_expr_rust)
-                        .unwrap_or_else(|| "StateValue::Null".into());
-                    let ev_i = args
-                        .get(1)
-                        .map(emit_js_expr_rust)
-                        .unwrap_or_else(|| "StateValue::Null".into());
-                    return format!(
-                        "pingnative_runtime::browser::aot_new_dom_event({name:?}, &({ev_t}), &({ev_i}))"
-                    );
-                }
-                if is_unsupported_dom_aot_api(name) {
-                    return emit_unsupported_aot_error(name);
-                }
-            }
-            let ce = emit_js_expr_rust(callee);
-            let arg_list: Vec<String> = args.iter().map(emit_js_expr_rust).collect();
-            let args_arr = format!("[{}]", arg_list.join(", "));
-            format!(
-                "{{ let __cv = {ce}; if matches!(&__cv, StateValue::Text(t) if t == \"__pn_builtin:Date\") {{ pingnative_runtime::web_apis::js_date_new(&{args_arr}) }} else {{ StateValue::Object(std::collections::BTreeMap::new()) }} }}"
-            )
-        }
-        JsExpr::Call { callee, args } => {
-            let arg_list: Vec<String> = args.iter().map(emit_js_expr_rust).collect();
-            let args_arr = format!("[{}]", arg_list.join(", "));
-            match callee.as_ref() {
-                JsExpr::FnRef(id) => format!("__ping_js_fn_{id}(&{args_arr})"),
-                JsExpr::Var(name) => {
-                    match name.as_str() {
-                        "String" => {
-                            let a0 = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            return format!("StateValue::Text(({a0}).display())");
-                        }
-                        "Number" => {
-                            let a0 = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Int(0)".into());
-                            return format!(
-                                "{{ let __n = {a0}; if matches!(__n, StateValue::Int(_) | StateValue::Float(_)) {{ __n }} else if let Some(ms) = pingnative_runtime::web_apis::is_js_date_object(&__n) {{ StateValue::Int(ms) }} else {{ StateValue::Float(__n.as_f64()) }} }}"
-                            );
-                        }
-                        "Boolean" => {
-                            let a0 = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Bool(false)".into());
-                            return format!("StateValue::Bool(({a0}).as_bool())");
-                        }
-                        "parseInt" => {
-                            let a0 = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            return format!(
-                                "StateValue::Int(({a0}).display().trim().parse::<i64>().unwrap_or_else(|_| ({a0}).as_i64()))"
-                            );
-                        }
-                        "parseFloat" => {
-                            let a0 = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            return format!(
-                                "StateValue::Float(({a0}).display().trim().parse::<f64>().unwrap_or_else(|_| ({a0}).as_f64()))"
-                            );
-                        }
-                        "requestAnimationFrame" => {
-                            let cb = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            return format!(
-                                "pingnative_runtime::browser::aot_request_animation_frame(&({cb}))"
-                            );
-                        }
-                        "cancelAnimationFrame" => {
-                            let id = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            return format!(
-                                "pingnative_runtime::browser::aot_cancel_animation_frame(&({id}))"
-                            );
-                        }
-                        "matchMedia" => {
-                            let q = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            return format!("pingnative_runtime::browser::aot_match_media(&({q}))");
-                        }
-                        "getComputedStyle" => {
-                            let t = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            return format!(
-                                "pingnative_runtime::browser::aot_get_computed_style(&({t}))"
-                            );
-                        }
-                        "getSelection" => {
-                            return "pingnative_runtime::browser::aot_get_selection()".into();
-                        }
-                        "createPortal" => {
-                            let ch = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            let tgt = args
-                                .get(1)
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            return format!("__ping_js_make_portal({ch}, {tgt})");
-                        }
-                        other if is_unsupported_dom_aot_api(other) => {
-                            return emit_unsupported_aot_error(other);
-                        }
-                        _ => {}
-                    }
-                    format!(
-                        "{{ let __f = __ping_js_get(&__env, {name:?}); if let StateValue::Text(ref t) = __f {{ if let Some(id) = t.strip_prefix({FN_TAG_PREFIX:?}).and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(id, &{args_arr}) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }}"
-                    )
-                }
-                JsExpr::Prop { target, prop } => {
-                    if let JsExpr::Var(ns) = target.as_ref() {
-                        if ns == "performance" && prop == "now" {
-                            return "pingnative_runtime::browser::aot_performance_now()".into();
-                        }
-                        if matches!(ns.as_str(), "window" | "globalThis") {
-                            match prop.as_str() {
-                                "requestAnimationFrame" => {
-                                    let cb = args
-                                        .first()
-                                        .map(emit_js_expr_rust)
-                                        .unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!(
-                                        "pingnative_runtime::browser::aot_request_animation_frame(&({cb}))"
-                                    );
-                                }
-                                "cancelAnimationFrame" => {
-                                    let id = args
-                                        .first()
-                                        .map(emit_js_expr_rust)
-                                        .unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!(
-                                        "pingnative_runtime::browser::aot_cancel_animation_frame(&({id}))"
-                                    );
-                                }
-                                "matchMedia" => {
-                                    let q = args
-                                        .first()
-                                        .map(emit_js_expr_rust)
-                                        .unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!(
-                                        "pingnative_runtime::browser::aot_match_media(&({q}))"
-                                    );
-                                }
-                                "getComputedStyle" => {
-                                    let t = args
-                                        .first()
-                                        .map(emit_js_expr_rust)
-                                        .unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!(
-                                        "pingnative_runtime::browser::aot_get_computed_style(&({t}))"
-                                    );
-                                }
-                                "getSelection" => {
-                                    return "pingnative_runtime::browser::aot_get_selection()".into();
-                                }
-                                other if is_unsupported_dom_aot_api(other) => {
-                                    return emit_unsupported_aot_error(other);
-                                }
-                                _ => {}
-                            }
-                        }
-                        if ns == "document" {
-                            match prop.as_str() {
-                                "createElement" => {
-                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!("pingnative_runtime::browser::aot_document_create_element(&({a0}))");
-                                }
-                                "createElementNS" => {
-                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                    let a1 = args.get(1).map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!("pingnative_runtime::browser::aot_document_create_element_ns(&({a0}), &({a1}))");
-                                }
-                                "createTextNode" => {
-                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!("pingnative_runtime::browser::aot_document_create_text_node(&({a0}))");
-                                }
-                                "createDocumentFragment" => {
-                                    return "pingnative_runtime::browser::aot_document_create_fragment()".into();
-                                }
-                                "getElementById" => {
-                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!("pingnative_runtime::browser::aot_document_get_element_by_id(&({a0}))");
-                                }
-                                "querySelector" => {
-                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!("pingnative_runtime::browser::aot_query_selector(&pingnative_runtime::browser::aot_document_handle(), &({a0}))");
-                                }
-                                "querySelectorAll" => {
-                                    let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                    return format!("pingnative_runtime::browser::aot_query_selector_all(&pingnative_runtime::browser::aot_document_handle(), &({a0}))");
-                                }
-                                "getSelection" => {
-                                    return "pingnative_runtime::browser::aot_get_selection()".into();
-                                }
-                                other if is_unsupported_dom_aot_api(other) => {
-                                    return emit_unsupported_aot_error(other);
-                                }
-                                _ => {}
-                            }
-                        }
-                        if matches!(ns.as_str(), "React" | "ReactDOM") && prop == "createPortal" {
-                            let ch = args
-                                .first()
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            let tgt = args
-                                .get(1)
-                                .map(emit_js_expr_rust)
-                                .unwrap_or_else(|| "StateValue::Null".into());
-                            return format!("__ping_js_make_portal({ch}, {tgt})");
-                        }
-                        match ns.as_str() {
-                            "Math" => return format!("pingnative_runtime::web_apis::js_math_call({prop:?}, &{args_arr})"),
-                            "Object" if prop == "assign" => {
-                                let tgt_wb = match args.first() {
-                                    Some(JsExpr::Var(vn)) => format!("__ping_js_set(&__env, {vn:?}, __res.clone());"),
-                                    _ => String::new(),
-                                };
-                                return format!("{{ let __oa = {args_arr}; let __res = pingnative_runtime::web_apis::js_object_call(\"assign\", &__oa); {tgt_wb} __res }}");
-                            }
-                            "Object" => return format!("pingnative_runtime::web_apis::js_object_call({prop:?}, &{args_arr})"),
-                            "JSON" if prop == "parse" => {
-                                let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                return format!("pingnative_runtime::json::parse_json(&({a0}).display()).unwrap_or(StateValue::Null)");
-                            }
-                            "JSON" if prop == "stringify" => {
-                                let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                return format!("StateValue::Text(pingnative_runtime::json::stringify_json(&({a0})))");
-                            }
-                            "Promise" if prop == "resolve" => {
-                                let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                return format!("{{ let __pv = {a0}; if matches!(&__pv, StateValue::Object(m) if m.get(\"__type\").is_some_and(|t| t.display() == \"Promise\")) {{ __pv }} else {{ let mut __pm = std::collections::BTreeMap::new(); __pm.insert(\"__type\".into(), StateValue::Text(\"Promise\".into())); __pm.insert(\"__status\".into(), StateValue::Text(\"fulfilled\".into())); __pm.insert(\"__value\".into(), __pv); StateValue::Object(__pm) }} }}");
-                            }
-                            "Promise" if prop == "reject" => {
-                                let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                return format!("{{ let mut __pm = std::collections::BTreeMap::new(); __pm.insert(\"__type\".into(), StateValue::Text(\"Promise\".into())); __pm.insert(\"__status\".into(), StateValue::Text(\"rejected\".into())); __pm.insert(\"__value\".into(), {a0}); StateValue::Object(__pm) }}");
-                            }
-                            "Promise" if prop == "all" || prop == "allSettled" => {
-                                let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                return format!("{{ let __items = ({a0}).items().into_iter().map(|v| if matches!(&v, StateValue::Object(m) if m.get(\"__type\").is_some_and(|t| t.display() == \"Promise\")) {{ v.get_prop(\"__value\") }} else {{ v }}).collect::<Vec<_>>(); let mut __pm = std::collections::BTreeMap::new(); __pm.insert(\"__type\".into(), StateValue::Text(\"Promise\".into())); __pm.insert(\"__status\".into(), StateValue::Text(\"fulfilled\".into())); __pm.insert(\"__value\".into(), StateValue::Array(__items)); StateValue::Object(__pm) }}");
-                            }
-                            "Array" if prop == "from" => return format!("pingnative_runtime::web_apis::js_array_from({args_arr}.first().unwrap_or(&StateValue::Null))"),
-                            "crypto" if prop == "randomUUID" => return "StateValue::Text(pingnative_runtime::web_apis::random_uuid_v4())".into(),
-                            "crypto" if prop == "getRandomValues" => {
-                                let tgt0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Int(16)".into());
-                                if let Some(JsExpr::Var(vn)) = args.first() {
-                                    return format!("{{ let __f = pingnative_runtime::web_apis::js_crypto_get_random_values(&({tgt0})); __ping_js_set(&__env, {vn:?}, __f.clone()); __f }}");
-                                }
-                                return format!("pingnative_runtime::web_apis::js_crypto_get_random_values(&({tgt0}))");
-                            }
-                            "Date" if prop == "now" => return "StateValue::Int(pingnative_runtime::web_apis::js_date_now_ms())".into(),
-                            "Date" if prop == "parse" => {
-                                let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                return format!("pingnative_runtime::web_apis::js_date_parse_ms(&({a0}).display()).map(StateValue::Int).unwrap_or(StateValue::Null)");
-                            }
-                            "Date" if prop == "UTC" => return format!("StateValue::Int(pingnative_runtime::web_apis::js_date_utc_ms(&{args_arr}))"),
-                            "Symbol" if prop == "for" => {
-                                let a0 = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());
-                                return format!("StateValue::Text(format!(\"__pn_sym:{{}}\", ({a0}).display()))");
-                            }
-                            _ => {}
-                        }
-                    }
-                    let recv = emit_js_expr_rust(target);
-                    let mut_writeback = if let JsExpr::Var(vn) = target.as_ref() {
-                        format!("if let Some(__nd) = __du {{ __ping_js_set(&__env, {vn:?}, __nd); }}")
-                    } else if let JsExpr::Prop { target: obj_t, prop: obj_p } = target.as_ref() {
-                        if let JsExpr::Var(obj_vn) = obj_t.as_ref() {
-                            format!("if let Some(__nd) = __du {{ let __cur_o = __ping_js_get(&__env, {obj_vn:?}); __ping_js_set(&__env, {obj_vn:?}, __cur_o.with_prop({obj_p:?}, __nd)); }}")
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "{{ let __r = {recv}; let __args = {args_arr}; let (__res, __du) = __ping_js_call_method(__r, {prop:?}, &__args); {mut_writeback} __res }}"
-                    )
-                }
-                _ => "StateValue::Null".into(),
-            }
-        }
-    }
-}
-
-/// Evaluates built-in extra Lodash runtime functions for parity across adapters and `js_aot`.
-pub fn eval_extended_lodash(method: &str, args: &[StateValue]) -> Option<StateValue> {
-    let a0 = args.first()?;
-    Some(match method {
-        "uniq" => lodash_uniq(a0),
-        "compact" => lodash_compact(a0),
-        "flatten" => lodash_flatten(a0),
-        "chunk" => lodash_chunk(a0, args.get(1).map(StateValue::as_i64).unwrap_or(1)),
-        "capitalize" => StateValue::Text(lodash_capitalize(&a0.display())),
-        "camelCase" => StateValue::Text(lodash_camel_case(&a0.display())),
-        "kebabCase" => StateValue::Text(lodash_kebab_case(&a0.display())),
-        "snakeCase" => StateValue::Text(lodash_snake_case(&a0.display())),
-        "truncate" => StateValue::Text(lodash_truncate(
-            &a0.display(),
-            args.get(1).map(StateValue::as_i64).unwrap_or(30).max(0) as usize,
-        )),
-        "pick" => lodash_pick(a0, args.get(1).unwrap_or(&StateValue::Null)),
-        "omit" => lodash_omit(a0, args.get(1).unwrap_or(&StateValue::Null)),
-        "groupBy" => lodash_group_by(
-            a0,
-            &args.get(1).map(StateValue::display).unwrap_or_default(),
-        ),
-        "sortBy" => lodash_sort_by(
-            a0,
-            &args.get(1).map(StateValue::display).unwrap_or_default(),
-        ),
-        "get" => lodash_get(
-            a0,
-            &args.get(1).map(StateValue::display).unwrap_or_default(),
-            args.get(2).cloned().unwrap_or(StateValue::Null),
-        ),
-        _ => return None,
-    })
-}
+include!("js_aot_emit.rs");

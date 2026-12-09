@@ -2457,9 +2457,14 @@ export async function runWebRuntimeSuite() {
         std::fs::write(
             &page,
             r#"
+import { useState, useEffect } from "react";
 import { runWebRuntimeSuite } from "web-runtime-check";
 export default function Page() {
-  return <p>{runWebRuntimeSuite()}</p>;
+  const [out, setOut] = useState("pending");
+  useEffect(() => {
+    runWebRuntimeSuite().then((res) => setOut(res));
+  }, []);
+  return <p>{out}</p>;
 }
 "#,
         )
@@ -2467,6 +2472,8 @@ export default function Page() {
 
         let ir = compile_tsx_file(&page).expect("Phase 13.5E Web/Node runtime suite must compile");
         let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let _ = host.tree();
+        let _ = host.flush_microtasks();
         let tree = host.tree();
         assert_eq!(
             tree.text.as_deref(),
@@ -2913,5 +2920,45 @@ export default function Page() {
             assert_eq!(host.state.get(6).display(), "pay_mob_999");
             assert_eq!(host.state.get(7).display(), "Payment verified: pay_mob_999");
         }
+    }
+
+    #[test]
+    fn react_select_class_metadata_regression() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let ui_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../benchmarks/phase13_6/ui_matrix");
+                let entry = ui_dir.join("src/app/page.tsx");
+                let mut compiler = crate::js_aot::JsCompilerSession::new(Some(&entry));
+                let loaded = compiler.load_import(&entry, "react-select").unwrap().unwrap();
+                assert!(loaded.exports.contains_key("default"));
+                assert!(loaded.exports.contains_key("useStateManager"));
+                let snap = pingnative_runtime::browser::aot_snapshot_fn_props();
+                let has_select_render = snap.iter().any(|(_, k, v)| {
+                    k == "prototype" && !matches!(v.get_prop("render"), pingnative_runtime::StateValue::Null)
+                });
+                let has_default_props = snap.iter().any(|(_, k, v)| {
+                    k == "defaultProps" && !matches!(v.get_prop("isSearchable"), pingnative_runtime::StateValue::Null)
+                });
+                assert!(has_select_render, "Select.prototype.render must be preserved after _createClass");
+                assert!(has_default_props, "Select.defaultProps must be attached to frozen Select constructor");
+                if std::env::var("PN_DIAG_EVAL").is_ok() {
+                    let it_loaded = compiler.load_import(&entry, "@babel/runtime/helpers/esm/iterableToArrayLimit");
+                    println!("=== iterableToArrayLimit import: {:?} ===", it_loaded.map(|o| o.map(|m| m.exports)));
+                    for fid in (0usize..26).chain([36, 574, 588, 593, 597, 602, 603, 605]) {
+                        println!("=== FN[{fid}] ===");
+                        if let Some(f) = compiler.bundle.functions.get(fid) {
+                            println!("name={} src={} params={:?} caps={:?}", f.name, f.source_file, f.params, f.captures);
+                            for (i, s) in f.body.iter().enumerate() {
+                                println!("  {fid}[{i}]: {:?}", s);
+                            }
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

@@ -1014,7 +1014,14 @@ fn emit_node_builder(
     if node.text_segments.len() == 1 {
         if let TextSegmentIr::Expr(ref expr) = node.text_segments[0] {
             let expr_val = emit_expr_value(expr, ir);
-            let _ = writeln!(out, "{pad}    .with_vnode_or_text({id_expr}, {expr_val})");
+            let reconciled = if !ir.js_bundle.functions.is_empty() {
+                format!(
+                    "{{ pingnative_runtime::browser::aot_react_push_frame(&format!(\"rn_{{}}\", {id_expr})); let __v = {expr_val}; pingnative_runtime::browser::aot_react_pop_frame(); __ping_js_reconcile_vnode(__v, &format!(\"rn_{{}}\", {id_expr}), 0) }}"
+                )
+            } else {
+                expr_val
+            };
+            let _ = writeln!(out, "{pad}    .with_vnode_or_text({id_expr}, {reconciled})");
         } else if let TextSegmentIr::Literal(ref lit) = node.text_segments[0] {
             let _ = writeln!(out, "{pad}    .with_text({lit:?})");
         }
@@ -1941,6 +1948,62 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
                     "StateValue::Int(pingnative_runtime::web_apis::js_date_utc_ms(&[{}]))",
                     arg_rs.join(", ")
                 ),
+                "Promise.new" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("pingnative_runtime::browser::aot_promise_new(&({a0}))")
+                }
+                "Promise.resolve" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("pingnative_runtime::browser::aot_promise_resolve(&({a0}))")
+                }
+                "Promise.reject" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("pingnative_runtime::browser::aot_promise_reject(&({a0}))")
+                }
+                "Promise.all" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("pingnative_runtime::browser::aot_promise_all(&({a0}))")
+                }
+                "Promise.race" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("pingnative_runtime::browser::aot_promise_race(&({a0}))")
+                }
+                "Promise.allSettled" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("pingnative_runtime::browser::aot_promise_all_settled(&({a0}))")
+                }
+                "queueMicrotask" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    format!("{{ pingnative_runtime::browser::aot_queue_microtask(&({a0})); StateValue::Null }}")
+                }
+                "setTimeout" => {
+                    let cb = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Null".into());
+                    let ms = arg_rs.get(1).cloned().unwrap_or_else(|| "StateValue::Int(0)".into());
+                    let extra = if arg_rs.len() > 2 {
+                        arg_rs[2..].join(", ")
+                    } else {
+                        String::new()
+                    };
+                    format!("StateValue::Int(pingnative_runtime::browser::aot_set_timeout(&({cb}), ({ms}).as_f64(), &[{extra}]))")
+                }
+                "clearTimeout" => {
+                    let a0 = arg_rs.first().cloned().unwrap_or_else(|| "StateValue::Int(0)".into());
+                    format!("{{ pingnative_runtime::browser::aot_clear_timeout(({a0}).as_i64()); StateValue::Null }}")
+                }
+                other if other.starts_with("Math.") => {
+                    let m = &other["Math.".len()..];
+                    format!(
+                        "pingnative_runtime::web_apis::js_math_call({m:?}, &[{}])",
+                        arg_rs.join(", ")
+                    )
+                }
+                other if other.starts_with("Object.") => {
+                    let m = &other["Object.".len()..];
+                    format!(
+                        "pingnative_runtime::web_apis::js_object_call({m:?}, &[{}])",
+                        arg_rs.join(", ")
+                    )
+                }
                 _ => "StateValue::Null".into(),
             }
         }
@@ -1971,7 +2034,7 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
                 "StateValue::Null".to_string()
             } else {
                 format!(
-                    "if {method:?} == \"__call__\" {{ if let StateValue::Text(ref __ft) = __mr {{ if let Some(__fid) = __ft.strip_prefix(\"__ping_fn__:\").and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }} else {{ let __cls = __mr.get_prop(\"__cls\").display(); if let Some(__mid) = __ping_js_lookup_method(&__cls, {method:?}) {{ __ping_js_dispatch_this_fn(__mid, __mr, &__ma).0 }} else if let StateValue::Text(ref t) = __mr.get_prop({method:?}) {{ if let Some(__fid) = t.strip_prefix(\"__ping_fn__:\").and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }}"
+                    "if {method:?} == \"__call__\" {{ if let StateValue::Text(ref __ft) = __mr {{ if let Some(__fid) = __ft.strip_prefix(\"__ping_fn__:\").and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ __ping_js_invoke_val(__mr.clone(), StateValue::Null, &__ma) }} }} else {{ StateValue::Null }} }} else {{ let __cls = __mr.get_prop(\"__cls\").display(); if let Some(__mid) = __ping_js_lookup_method(&__cls, {method:?}) {{ __ping_js_dispatch_this_fn(__mid, __mr, &__ma).0 }} else {{ let __mv = __mr.get_prop({method:?}); __ping_js_invoke_val(__mv, __mr, &__ma) }} }}"
                 )
             };
             format!(

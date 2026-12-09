@@ -1498,8 +1498,10 @@ impl<A: NativeApp> PingEngine<A> {
             .focused_input_id
             .and_then(|fid| find_node_by_id(layout, fid))
             .and_then(|n| n.dom_id.clone());
+        let vnode_tree = self.host.tree().clone();
         if let Ok(mut b) = self.host.state.browser.lock() {
             b.sync_layout_state(vp, snaps);
+            b.sync_vnode_tree_listeners(&vnode_tree);
             if let Some(ref did) = focused_dom_id {
                 if let Some(eid) = b.dom.get_element_by_id(did) {
                     b.dom.focus(eid);
@@ -1713,20 +1715,22 @@ impl<A: NativeApp> PingEngine<A> {
             .last_layout
             .as_ref()
             .and_then(|l| find_dom_id_at_point_scrolled(l, x, y, scroll_y));
-        let dom_target_id = self
+        let (prev_dom_focus, dom_target_id, focus_eid) = self
             .host
             .state
             .browser
             .lock()
             .ok()
-            .and_then(|mut b| {
+            .map(|mut b| {
+                let prev_f = b.dom.active_element_id();
                 let eid = hit_dom_str
                     .as_deref()
                     .and_then(|did| b.dom.get_element_by_id(did));
                 b.dom.set_active(eid);
-                eid.or(Some(pingnative_runtime::dom::BODY_ID))
+                let tid = eid.unwrap_or(pingnative_runtime::dom::BODY_ID);
+                (Some(prev_f), tid, eid)
             })
-            .unwrap_or(pingnative_runtime::dom::BODY_ID);
+            .unwrap_or((None, pingnative_runtime::dom::BODY_ID, None));
 
         let mut ptr_init = std::collections::BTreeMap::new();
         ptr_init.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(true));
@@ -1734,6 +1738,8 @@ impl<A: NativeApp> PingEngine<A> {
             "cancelable".into(),
             pingnative_runtime::StateValue::Bool(true),
         );
+        ptr_init.insert("button".into(), pingnative_runtime::StateValue::Int(0));
+        ptr_init.insert("buttons".into(), pingnative_runtime::StateValue::Int(1));
         ptr_init.insert(
             "clientX".into(),
             pingnative_runtime::StateValue::Float(f64::from(x)),
@@ -1760,6 +1766,35 @@ impl<A: NativeApp> PingEngine<A> {
             .as_ref()
             .and_then(|layout| find_input_at_point(layout, x, y, scroll_y))
             .map(|n| (n.id, n.text.as_deref().unwrap_or("").chars().count()));
+        if hit_input.is_some() || focus_eid.is_some() {
+            if let Ok(mut b) = self.host.state.browser.lock() {
+                if let Some(eid) = focus_eid {
+                    b.dom.focus(eid);
+                }
+            }
+            if let Some(eid) = focus_eid {
+                if prev_dom_focus != Some(eid) {
+                    if let Some(pf) = prev_dom_focus {
+                        if pf != pingnative_runtime::dom::BODY_ID {
+                            let mut bi = std::collections::BTreeMap::new();
+                            bi.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(false));
+                            let (_, d1) = self.host.dispatch_browser_event(pf, "FocusEvent", "blur", bi);
+                            let mut foi = std::collections::BTreeMap::new();
+                            foi.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(true));
+                            let (_, d2) = self.host.dispatch_browser_event(pf, "FocusEvent", "focusout", foi);
+                            dom_dirty |= d1 | d2;
+                        }
+                    }
+                    let mut fi = std::collections::BTreeMap::new();
+                    fi.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(false));
+                    let (_, d1) = self.host.dispatch_browser_event(eid, "FocusEvent", "focus", fi);
+                    let mut fii = std::collections::BTreeMap::new();
+                    fii.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(true));
+                    let (_, d2) = self.host.dispatch_browser_event(eid, "FocusEvent", "focusin", fii);
+                    dom_dirty |= d1 | d2;
+                }
+            }
+        }
         let mut focus_changed = false;
         if let Some((input_id, char_len)) = hit_input {
             self.focused_input_id = Some(input_id);
@@ -1813,7 +1848,8 @@ impl<A: NativeApp> PingEngine<A> {
         let (_, click_dirty) =
             self.host
                 .dispatch_browser_event(dom_target_id, "MouseEvent", "click", ptr_init);
-        if dirty || dom_dirty || click_dirty || focus_changed {
+        let react_dirty = pingnative_runtime::browser::aot_react_take_dirty();
+        if dirty || dom_dirty || click_dirty || focus_changed || react_dirty {
             self.relayout();
             return true;
         }

@@ -2339,6 +2339,10 @@ impl<'a> Parser<'a> {
                 if child.tag == "__fragment__"
                     && child.condition.is_none()
                     && child.repeat.is_none()
+                    && child.text_segments.is_empty()
+                    && child.on_click.is_none()
+                    && child.portal.is_none()
+                    && child.dom_id.is_none()
                 {
                     children.extend(child.children);
                 } else if matches!(
@@ -2767,7 +2771,13 @@ impl<'a> Parser<'a> {
         if let Some(node) = item_node {
             let rep_id = self.next_node_id;
             self.next_node_id += 1;
-            let inner_children = if node.tag == "__fragment__" && node.condition.is_none() {
+            let inner_children = if node.tag == "__fragment__"
+                && node.condition.is_none()
+                && node.text_segments.is_empty()
+                && node.on_click.is_none()
+                && node.portal.is_none()
+                && node.dom_id.is_none()
+            {
                 node.children
             } else {
                 vec![node]
@@ -3131,7 +3141,11 @@ impl<'a> Parser<'a> {
             let k = &self.peek_n(end - start).kind;
             match k {
                 TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
-                TokenKind::RBrace if depth == 0 => break,
+                TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket | TokenKind::Comma
+                    if depth == 0 =>
+                {
+                    break;
+                }
                 TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => depth -= 1,
                 TokenKind::Semicolon if depth == 0 => {
                     end += 1;
@@ -3482,7 +3496,13 @@ impl<'a> Parser<'a> {
                 }
             }
             if let Some(node) = item_node {
-                if node.tag == "__fragment__" && node.condition.is_none() {
+                if node.tag == "__fragment__"
+                    && node.condition.is_none()
+                    && node.text_segments.is_empty()
+                    && node.on_click.is_none()
+                    && node.portal.is_none()
+                    && node.dom_id.is_none()
+                {
                     children.extend(node.children);
                 } else {
                     children.push(node);
@@ -5881,8 +5901,10 @@ impl<'a> Parser<'a> {
                         "Unsupported dynamic JavaScript: `eval()` cannot execute in zero-JS Native AOT",
                     ));
                 }
-                if matches!(id.as_str(), "String" | "Number" | "Boolean")
-                    && self.peek().kind == TokenKind::LParen
+                if matches!(
+                    id.as_str(),
+                    "String" | "Number" | "Boolean" | "queueMicrotask" | "setTimeout" | "clearTimeout"
+                ) && self.peek().kind == TokenKind::LParen
                 {
                     self.bump(); // (
                     let mut args = Vec::new();
@@ -5914,9 +5936,18 @@ impl<'a> Parser<'a> {
                         args: vec![arg],
                     });
                 }
-                if id == "Date"
+                if ((id == "Date"
                     && self.peek().kind == TokenKind::Dot
-                    && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if matches!(m.as_str(), "now" | "parse" | "UTC"))
+                    && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if matches!(m.as_str(), "now" | "parse" | "UTC")))
+                    || (id == "Math"
+                        && self.peek().kind == TokenKind::Dot
+                        && matches!(&self.peek_n(1).kind, TokenKind::Ident(_)))
+                    || (id == "Promise"
+                        && self.peek().kind == TokenKind::Dot
+                        && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if matches!(m.as_str(), "resolve" | "reject" | "all" | "race" | "allSettled")))
+                    || (id == "Object"
+                        && self.peek().kind == TokenKind::Dot
+                        && matches!(&self.peek_n(1).kind, TokenKind::Ident(m) if matches!(m.as_str(), "keys" | "values" | "entries" | "assign" | "hasOwn" | "freeze" | "getPrototypeOf" | "fromEntries"))))
                     && self.peek_n(2).kind == TokenKind::LParen
                 {
                     self.bump(); // .
@@ -5935,7 +5966,7 @@ impl<'a> Parser<'a> {
                     }
                     self.expect_kind(&TokenKind::RParen)?;
                     return Ok(ExprIr::JsBuiltinCall {
-                        name: format!("Date.{method}"),
+                        name: format!("{id}.{method}"),
                         args,
                     });
                 }
@@ -5967,8 +5998,10 @@ impl<'a> Parser<'a> {
                                 "Unsupported dynamic JavaScript: `Proxy` runtime reflection is unsupported in Native AOT",
                             ));
                         }
-                        if ctor == "Date" && self.peek_n(1).kind == TokenKind::LParen {
-                            self.bump(); // Date
+                        if (ctor == "Date" || ctor == "Promise")
+                            && self.peek_n(1).kind == TokenKind::LParen
+                        {
+                            self.bump(); // Date | Promise
                             self.bump(); // (
                             let mut args = Vec::new();
                             while self.peek().kind != TokenKind::RParen
@@ -5983,7 +6016,7 @@ impl<'a> Parser<'a> {
                             }
                             self.expect_kind(&TokenKind::RParen)?;
                             return Ok(ExprIr::JsBuiltinCall {
-                                name: "Date.new".into(),
+                                name: format!("{ctor}.new"),
                                 args,
                             });
                         }
@@ -6197,11 +6230,28 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if self.peek().kind == TokenKind::Arrow {
+                    let save_arrow_start = self.pos - 1;
                     let start_byte = tok.start;
                     self.bump(); // =>
                     self.skip_inline_arrow_body();
                     let end_byte = self.tokens[self.pos.saturating_sub(1)].end;
                     if let Some(src_slice) = self.src.get(start_byte..end_byte) {
+                        let touches_react_setter = self
+                            .states
+                            .iter()
+                            .any(|st| !st.setter_name.is_empty() && src_slice.contains(&st.setter_name));
+                        if touches_react_setter {
+                            let end_after = self.pos;
+                            self.pos = save_arrow_start;
+                            if let Ok((ev_id, param_slot)) = self.parse_inline_event_callback() {
+                                let tag = match param_slot {
+                                    Some(slot) => format!("__pn_ev__:{ev_id}:{slot}"),
+                                    None => format!("__pn_ev__:{ev_id}"),
+                                };
+                                return Ok(ExprIr::Literal(StateValue::Text(tag)));
+                            }
+                            self.pos = end_after;
+                        }
                         if let Some(fid) = self.compile_inline_lambda_src(src_slice) {
                             return Ok(ExprIr::Literal(StateValue::Text(format!(
                                 "__ping_fn__:{fid}"
@@ -6217,6 +6267,7 @@ impl<'a> Parser<'a> {
             TokenKind::LParen => {
                 self.pos -= 1;
                 if self.looks_like_paren_arrow() {
+                    let save_arrow_start = self.pos;
                     self.bump(); // (
                     let start_byte = tok.start;
                     self.skip_balanced(TokenKind::LParen, TokenKind::RParen)?;
@@ -6229,6 +6280,22 @@ impl<'a> Parser<'a> {
                         self.skip_inline_arrow_body();
                         let end_byte = self.tokens[self.pos.saturating_sub(1)].end;
                         if let Some(src_slice) = self.src.get(start_byte..end_byte) {
+                            let touches_react_setter = self
+                                .states
+                                .iter()
+                                .any(|st| !st.setter_name.is_empty() && src_slice.contains(&st.setter_name));
+                            if touches_react_setter {
+                                let end_after = self.pos;
+                                self.pos = save_arrow_start;
+                                if let Ok((ev_id, param_slot)) = self.parse_inline_event_callback() {
+                                    let tag = match param_slot {
+                                        Some(slot) => format!("__pn_ev__:{ev_id}:{slot}"),
+                                        None => format!("__pn_ev__:{ev_id}"),
+                                    };
+                                    return Ok(ExprIr::Literal(StateValue::Text(tag)));
+                                }
+                                self.pos = end_after;
+                            }
                             if let Some(fid) = self.compile_inline_lambda_src(src_slice) {
                                 return Ok(ExprIr::Literal(StateValue::Text(format!(
                                     "__ping_fn__:{fid}"
@@ -6841,16 +6908,14 @@ impl<'a> Parser<'a> {
                                             }
                                         }
                                         JsExportTarget::Const(v) => {
+                                            if let Some(fid) = Self::extract_fn_id_from_val(v) {
+                                                self.js_fn_vars.insert(d.clone(), fid);
+                                            }
                                             if let StateValue::Object(obj) = v {
                                                 let mut ns = BTreeMap::new();
                                                 for (k, val) in obj {
-                                                    let s = val.display();
-                                                    let raw_fid = s
-                                                        .strip_prefix("__ping_fn__:")
-                                                        .or_else(|| s.strip_prefix("__pn_fn:"));
-                                                    if let Some(fid) = raw_fid
-                                                        .and_then(|r| r.split([':', '@']).next())
-                                                        .and_then(|n| n.parse::<usize>().ok())
+                                                    if let Some(fid) =
+                                                        Self::extract_fn_id_from_val(val)
                                                     {
                                                         ns.insert(
                                                             k.clone(),
@@ -6886,16 +6951,14 @@ impl<'a> Parser<'a> {
                                             }
                                         }
                                         JsExportTarget::Const(v) => {
+                                            if let Some(fid) = Self::extract_fn_id_from_val(v) {
+                                                self.js_fn_vars.insert(alias.clone(), fid);
+                                            }
                                             if let StateValue::Object(obj) = v {
                                                 let mut ns = BTreeMap::new();
                                                 for (k, val) in obj {
-                                                    let s = val.display();
-                                                    let raw_fid = s
-                                                        .strip_prefix("__ping_fn__:")
-                                                        .or_else(|| s.strip_prefix("__pn_fn:"));
-                                                    if let Some(fid) = raw_fid
-                                                        .and_then(|r| r.split([':', '@']).next())
-                                                        .and_then(|n| n.parse::<usize>().ok())
+                                                    if let Some(fid) =
+                                                        Self::extract_fn_id_from_val(val)
                                                     {
                                                         ns.insert(
                                                             k.clone(),
@@ -6925,6 +6988,26 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn extract_fn_id_from_val(v: &StateValue) -> Option<usize> {
+        if let StateValue::Object(m) = v {
+            if let Some(inner) = m.get("__pn_forward_ref") {
+                return Self::extract_fn_id_from_val(inner);
+            }
+        }
+        if let StateValue::Text(s) = v {
+            let raw_fid = s
+                .strip_prefix("__ping_fn__:")
+                .or_else(|| s.strip_prefix("__pn_fn:"));
+            if let Some(fid) = raw_fid
+                .and_then(|r| r.split([':', '@']).next())
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                return Some(fid);
+            }
+        }
+        None
     }
 
     fn check_server_only_import(&self, spec: &str) -> Result<(), CompileError> {
@@ -9716,7 +9799,11 @@ fn optimize_node(node: &mut JsxNodeIr, target: CompileTarget) {
                 None => {}
             }
         }
-        let is_frag = child.tag == "__fragment__";
+        let is_frag = child.tag == "__fragment__"
+            && child.text_segments.is_empty()
+            && child.on_click.is_none()
+            && child.portal.is_none()
+            && child.dom_id.is_none();
         optimize_node(&mut child, target);
         if is_frag && child.condition.is_none() && child.repeat.is_none() {
             kept.extend(child.children);

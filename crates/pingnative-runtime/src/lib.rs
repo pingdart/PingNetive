@@ -1106,6 +1106,7 @@ pub struct RenderNode {
     pub system_bar: Option<SystemBarStyle>,
     pub portal: Option<PortalSpec>,
     pub virtual_spec: Option<VirtualSpec>,
+    pub vnode_listeners: Vec<(String, String)>,
     pub children: Vec<RenderNode>,
 }
 
@@ -1130,6 +1131,7 @@ impl RenderNode {
             system_bar: None,
             portal: None,
             virtual_spec: None,
+            vnode_listeners: Vec::new(),
             children: Vec::new(),
         }
     }
@@ -1378,19 +1380,25 @@ impl<A: NativeApp> RuntimeHost<A> {
         }
         for _ in 0..32 {
             let _ = self.drain_browser_checkout_queues();
-            let dom_evs = self
+            let (dom_evs, dom_payloads) = self
                 .state
                 .browser
                 .lock()
-                .map(|mut b| b.take_pending_dom_events())
+                .map(|mut b| (b.take_pending_dom_events(), b.take_pending_dom_event_payloads()))
                 .unwrap_or_default();
             let mut pending = self.state.drain_deferred_events();
             pending.extend(dom_evs.into_iter().map(EventId));
-            if pending.is_empty() {
+            if pending.is_empty() && dom_payloads.is_empty() {
                 break;
             }
             for ev in pending {
                 self.app.dispatch(ev, &mut self.state);
+            }
+            for (ev_id, param_slot, arg0) in dom_payloads {
+                if let Some(slot) = param_slot {
+                    self.state.set(slot, arg0);
+                }
+                self.app.dispatch(EventId(ev_id), &mut self.state);
             }
         }
         let _ = self.drain_browser_checkout_queues();
@@ -1494,8 +1502,9 @@ impl<A: NativeApp> RuntimeHost<A> {
         self.pump_deferred();
         self.app.sync_effects(&mut self.state);
         self.pump_deferred();
-        let mutated = self.state.is_dirty();
+        let mutated = self.state.is_dirty() || browser::aot_react_take_dirty();
         if mutated {
+            self.state.dirty = true;
             self.cached_tree = None;
         }
         (not_canceled, mutated)
@@ -1539,8 +1548,9 @@ impl<A: NativeApp> RuntimeHost<A> {
             .state
             .browser
             .lock()
-            .map(|b| !b.pending_dom_events.is_empty())
-            .unwrap_or(false);
+            .map(|b| !b.pending_dom_events.is_empty() || !b.pending_dom_event_payloads.is_empty())
+            .unwrap_or(false)
+            || browser::aot_react_take_dirty();
         if checkout_changed || has_dom_evs {
             self.pump_deferred();
             self.app.sync_effects(&mut self.state);
@@ -1575,15 +1585,51 @@ pub fn render_node_from_vnode(val: &StateValue, next_id: &mut u32) -> Option<Ren
         .unwrap_or_else(|| "div".into());
     let tag = if is_portal {
         "portal"
-    } else if raw_tag.is_empty() {
+    } else if raw_tag.is_empty()
+        || raw_tag == "__pn_builtin:React.Fragment"
+        || raw_tag == "__pn_sym:react.fragment"
+        || raw_tag == "Fragment"
+    {
         "div"
     } else {
         raw_tag.as_str()
     };
     let mut node = RenderNode::element(id, tag, &cls);
-    let did = props.get_prop("id").display();
+    let mut did = props.get_prop("id").display();
+    for (react_ev, dom_ev) in [
+        ("onClick", "click"),
+        ("onMouseDown", "mousedown"),
+        ("onMouseUp", "mouseup"),
+        ("onMouseEnter", "mouseenter"),
+        ("onMouseOver", "mouseover"),
+        ("onMouseMove", "mousemove"),
+        ("onTouchEnd", "touchend"),
+        ("onKeyDown", "keydown"),
+        ("onKeyUp", "keyup"),
+        ("onInput", "input"),
+        ("onChange", "change"),
+        ("onFocus", "focus"),
+        ("onBlur", "blur"),
+    ] {
+        let cb = props.get_prop(react_ev).display();
+        if cb.starts_with("__ping_fn__:") || cb.starts_with("__pn_fn:") {
+            node.vnode_listeners.push((dom_ev.to_string(), cb));
+        }
+    }
+    if !node.vnode_listeners.is_empty() && std::env::var("PN_TRACE_VNODE").is_ok() {
+        eprintln!("[PN_TRACE_VN_NODE] id={id} tag={tag} did={did:?} listeners={:?}", node.vnode_listeners);
+    }
+    if did.is_empty() && (!node.vnode_listeners.is_empty() || tag == "input") {
+        did = format!("__pn_vn_{id}");
+    }
     if !did.is_empty() {
         node = node.with_dom_id(did);
+    }
+    if tag == "input" {
+        let val_str = props.get_prop("value").display();
+        if !val_str.is_empty() {
+            node = node.with_text(val_str);
+        }
     }
     if is_portal {
         let layer = match props.get_prop("__portal_layer") {
@@ -1625,15 +1671,30 @@ pub fn render_node_from_vnode(val: &StateValue, next_id: &mut u32) -> Option<Ren
     let mut children = Vec::new();
     let mut text_parts = Vec::new();
     if let Some(StateValue::Array(ch)) = m.get("children") {
-        for item in ch {
-            if let Some(child_node) = render_node_from_vnode(item, next_id) {
+        fn push_vnode_item(
+            item: &StateValue,
+            next_id: &mut u32,
+            children: &mut Vec<RenderNode>,
+            text_parts: &mut Vec<String>,
+        ) {
+            if let StateValue::Array(sub) = item {
+                for s in sub {
+                    push_vnode_item(s, next_id, children, text_parts);
+                }
+            } else if let Some(child_node) = render_node_from_vnode(item, next_id) {
                 children.push(child_node);
-            } else {
+            } else if !matches!(
+                item,
+                StateValue::Object(_) | StateValue::Null | StateValue::Bool(_)
+            ) {
                 let s = item.display();
                 if !s.is_empty() {
                     text_parts.push(s);
                 }
             }
+        }
+        for item in ch {
+            push_vnode_item(item, next_id, &mut children, &mut text_parts);
         }
     }
     if !text_parts.is_empty() {
