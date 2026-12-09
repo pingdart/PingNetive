@@ -1,7 +1,64 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { native, os, stor } from "@pingnative/core";
+
+type RazorpayPaymentResponse = {
+  razorpay_payment_id: string;
+  razorpay_order_id: string;
+  razorpay_signature: string;
+};
+
+type RazorpayCheckoutOptions = {
+  key: string;
+  amount: number;
+  currency: string;
+  name: string;
+  description: string;
+  order_id: string;
+  prefill: {
+    email: string;
+    contact: string;
+  };
+  theme: {
+    color: string;
+  };
+  handler: (response: RazorpayPaymentResponse) => void;
+  modal: {
+    ondismiss: () => void;
+  };
+};
+
+type RazorpayCheckout = {
+  open: () => void;
+  on: (
+    event: "payment.failed",
+    handler: (response: { error?: { description?: string } }) => void,
+  ) => void;
+};
+
+type RazorpayOrderApiData = {
+  error?: string;
+  keyId?: string;
+  order?: {
+    id: string;
+    amount: number;
+    currency: string;
+  };
+};
+
+type RazorpayVerifyApiData = {
+  error?: string;
+  ok?: boolean;
+  paymentId?: string;
+  orderId?: string;
+};
+
+declare global {
+  interface Window {
+    Razorpay?: new (options: RazorpayCheckoutOptions) => RazorpayCheckout;
+  }
+};
 
 export default function Home() {
   const [count, setCount] = useState(0);
@@ -10,21 +67,33 @@ export default function Home() {
   const [actionStatus, setActionStatus] = useState("Ready");
 
   const [planInr, setPlanInr] = useState(499);
-  const [paymentMethod, setPaymentMethod] = useState("UPI");
-  const [orderSeq, setOrderSeq] = useState(1);
-  const [orderId, setOrderId] = useState(stor.get("rzp_order_id", ""));
-  const [paymentId, setPaymentId] = useState(stor.get("rzp_payment_id", ""));
+  const [orderId, setOrderId] = useState(stor.get("rzp_checkout_order_id", ""));
+  const [paymentId, setPaymentId] = useState(stor.get("rzp_checkout_payment_id", ""));
   const [paymentStatus, setPaymentStatus] = useState(
-    stor.get("rzp_status", "Idle (Frontend Razorpay Test)")
+    stor.get("rzp_checkout_status", "Idle (Razorpay Test)")
   );
-
-  // Interactive Razorpay Checkout modal state (100% frontend Web + Native)
-  const [checkoutOpen, setCheckoutOpen] = useState(false);
-  const [upiId, setUpiId] = useState("success@razorpay");
-  const [cardNumber, setCardNumber] = useState("4111 1111 1111 1111");
-  const [selectedBank, setSelectedBank] = useState("HDFC Test Bank");
+  const [razorpayLoaded, setRazorpayLoaded] = useState(false);
+  const [paymentBusy, setPaymentBusy] = useState(false);
   const [customerEmail, setCustomerEmail] = useState("dev@pingnative.dev");
   const [customerPhone, setCustomerPhone] = useState("+91 9876543210");
+
+  useEffect(() => {
+    if (window.Razorpay) {
+      setRazorpayLoaded(true);
+      return;
+    }
+
+    const existingScript = document.querySelector("script[data-razorpay-checkout]");
+    if (existingScript) return;
+
+    const script = document.createElement("script");
+    script.src = "https://checkout.razorpay.com/v1/checkout.js";
+    script.async = true;
+    script.dataset.razorpayCheckout = "true";
+    script.onload = () => setRazorpayLoaded(true);
+    script.onerror = () => setPaymentStatus("Could not load Razorpay Checkout.");
+    document.body.appendChild(script);
+  }, []);
 
   const changefont = () => {
     const current = stor.get("font", "magettas");
@@ -82,6 +151,10 @@ export default function Home() {
   };
 
   const cyclePlanAmount = () => {
+    setOrderId("");
+    setPaymentId("");
+    stor.set("rzp_checkout_order_id", "");
+    stor.set("rzp_checkout_payment_id", "");
     if (planInr === 499) {
       setPlanInr(999);
     } else if (planInr === 999) {
@@ -91,86 +164,104 @@ export default function Home() {
     }
   };
 
-  const cyclePaymentMethod = () => {
-    if (paymentMethod === "UPI") {
-      setPaymentMethod("Card");
-    } else if (paymentMethod === "Card") {
-      setPaymentMethod("NetBanking");
-    } else {
-      setPaymentMethod("UPI");
-    }
-  };
-
-  const cycleBank = () => {
-    if (selectedBank === "HDFC Test Bank") {
-      setSelectedBank("ICICI Test Bank");
-    } else if (selectedBank === "ICICI Test Bank") {
-      setSelectedBank("SBI Test Bank");
-    } else {
-      setSelectedBank("HDFC Test Bank");
-    }
-  };
-
-  const createFrontendTestOrder = () => {
-    const nextOrder = `order_rzp_test_${planInr}_${orderSeq}`;
-    const paise = planInr * 100;
-    const statusText = `Created ₹${planInr} (${paise} paise): ${nextOrder}`;
-    setOrderSeq(orderSeq + 1);
-    setOrderId(nextOrder);
-    setPaymentId("");
-    setPaymentStatus(statusText);
-    stor.set("rzp_order_id", nextOrder);
-    stor.set("rzp_payment_id", "");
-    stor.set("rzp_status", statusText);
-  };
-
-  const openRazorpayCheckout = () => {
-    if (!orderId) {
-      const nextOrder = `order_rzp_test_${planInr}_${orderSeq}`;
-      setOrderSeq(orderSeq + 1);
-      setOrderId(nextOrder);
-      setPaymentId("");
-      stor.set("rzp_order_id", nextOrder);
-      stor.set("rzp_payment_id", "");
-      setPaymentStatus(`Checkout opened for ${nextOrder}`);
-    }
-    setCheckoutOpen(true);
-  };
-
-  const confirmRazorpayPayment = () => {
-    const activeOrder = orderId ? orderId : `order_rzp_test_${planInr}_${orderSeq}`;
-    const nextPayment = `pay_rzp_test_${orderSeq}_${count}`;
-    const statusText = `Captured ₹${planInr} via ${paymentMethod}: ${nextPayment}`;
-    setOrderId(activeOrder);
-    setPaymentId(nextPayment);
-    setPaymentStatus(statusText);
-    setCheckoutOpen(false);
-    stor.set("rzp_order_id", activeOrder);
-    stor.set("rzp_payment_id", nextPayment);
-    stor.set("rzp_status", statusText);
-  };
-
-  const failRazorpayPayment = () => {
-    const activeOrder = orderId ? orderId : `order_rzp_test_${planInr}_${orderSeq}`;
-    const statusText = `Payment failed on ${paymentMethod} for ${activeOrder} (test declined)`;
-    setPaymentStatus(statusText);
-    setCheckoutOpen(false);
-    stor.set("rzp_status", statusText);
-  };
-
-  const closeRazorpayCheckout = () => {
-    setCheckoutOpen(false);
-    setPaymentStatus("Checkout dismissed by user");
-  };
-
   const resetRazorpayTest = () => {
     setOrderId("");
     setPaymentId("");
-    setCheckoutOpen(false);
-    setPaymentStatus("Idle (Frontend Razorpay Test)");
-    stor.set("rzp_order_id", "");
-    stor.set("rzp_payment_id", "");
-    stor.set("rzp_status", "Idle (Frontend Razorpay Test)");
+    setPaymentBusy(false);
+    setPaymentStatus("Idle (Razorpay Test)");
+    stor.set("rzp_checkout_order_id", "");
+    stor.set("rzp_checkout_payment_id", "");
+    stor.set("rzp_checkout_status", "Idle (Razorpay Test)");
+  };
+
+  const openRazorpayCheckout = async () => {
+    if (!razorpayLoaded || !window.Razorpay) {
+      setPaymentStatus("Razorpay Checkout is still loading.");
+      return;
+    }
+
+    setPaymentBusy(true);
+    setPaymentStatus("Creating Razorpay test order...");
+    try {
+      const apiBaseUrl = os.isWeb ? "" : "http://localhost:3000";
+      const orderResponse = await fetch(`${apiBaseUrl}/api/razorpay/order`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: planInr * 100 }),
+      });
+      const orderData: RazorpayOrderApiData = await orderResponse.json();
+
+      if (!orderResponse.ok || !orderData.order || !orderData.keyId) {
+        throw new Error(orderData.error || "Could not create Razorpay order");
+      }
+
+      const nextOrderId = orderData.order.id;
+      setOrderId(nextOrderId);
+      setPaymentId("");
+      stor.set("rzp_checkout_order_id", nextOrderId);
+      stor.set("rzp_checkout_payment_id", "");
+
+      const checkout = new window.Razorpay({
+        key: orderData.keyId,
+        amount: orderData.order.amount,
+        currency: orderData.order.currency,
+        name: "PingNative Store",
+        description: `PingNative plan - INR ${planInr}`,
+        order_id: nextOrderId,
+        prefill: {
+          email: customerEmail,
+          contact: customerPhone.replace(/\D/g, ""),
+        },
+        theme: { color: "#1d4ed8" },
+        handler: async (response) => {
+          setPaymentStatus("Verifying Razorpay payment...");
+          try {
+            const verifyResponse = await fetch(`${apiBaseUrl}/api/razorpay/verify`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(response),
+            });
+            const verifyData: RazorpayVerifyApiData = await verifyResponse.json();
+
+            if (!verifyResponse.ok || !verifyData.ok) {
+              setPaymentBusy(false);
+              setPaymentStatus(verifyData.error || "Payment verification failed.");
+              return;
+            }
+
+            setPaymentBusy(false);
+            setPaymentId(response.razorpay_payment_id);
+            setPaymentStatus(`Payment verified: ${response.razorpay_payment_id}`);
+            stor.set("rzp_checkout_payment_id", response.razorpay_payment_id);
+            stor.set("rzp_checkout_status", `Payment verified: ${response.razorpay_payment_id}`);
+          } catch {
+            setPaymentBusy(false);
+            setPaymentStatus("Could not verify Razorpay payment.");
+            stor.set("rzp_checkout_status", "Could not verify Razorpay payment.");
+          }
+        },
+        modal: {
+          ondismiss: () => {
+            setPaymentBusy(false);
+            setPaymentStatus("Checkout dismissed by user.");
+          },
+        },
+      });
+
+      checkout.on("payment.failed", (response) => {
+        setPaymentBusy(false);
+        const statusText = response.error?.description || "Razorpay payment failed.";
+        setPaymentStatus(statusText);
+        stor.set("rzp_checkout_status", statusText);
+      });
+      checkout.open();
+      setPaymentStatus(`Checkout opened for ${nextOrderId}`);
+    } catch (error) {
+      setPaymentBusy(false);
+      const message = error instanceof Error ? error.message : "Could not open Razorpay Checkout.";
+      setPaymentStatus(message);
+      stor.set("rzp_checkout_status", message);
+    }
   };
 
   return (
@@ -257,9 +348,12 @@ export default function Home() {
       </p>
 
       <div className="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-5 flex flex-col gap-3">
-        <h2 className="text-base font-semibold text-slate-900">Razorpay Frontend Test Checkout</h2>
+        <h2 className="text-base font-semibold text-slate-900">Razorpay Embedded Test Checkout</h2>
         <p className="text-xs text-slate-600">
-          Plan: ₹{planInr} INR | Method: {paymentMethod}
+          Plan: ₹{planInr} INR | Test mode
+        </p>
+        <p className="text-xs text-slate-600">
+          {razorpayLoaded ? "Razorpay Checkout is ready." : "Loading Razorpay Checkout..."}
         </p>
         <p suppressHydrationWarning className="text-xs text-slate-700">
           {paymentStatus}
@@ -275,22 +369,11 @@ export default function Home() {
             Plan ₹{planInr}
           </button>
           <button
-            className="bg-slate-200 text-slate-900 px-3 py-2 rounded-lg"
-            onClick={cyclePaymentMethod}
-          >
-            Method: {paymentMethod}
-          </button>
-          <button
-            className="bg-slate-800 text-white px-4 py-2 rounded-lg"
-            onClick={createFrontendTestOrder}
-          >
-            Create Test Order
-          </button>
-          <button
-            className="bg-blue-700 text-white px-4 py-2 rounded-lg"
+            className={`px-4 py-2 rounded-lg text-white ${paymentBusy ? "bg-slate-500" : "bg-blue-700"}`}
             onClick={openRazorpayCheckout}
+            disabled={paymentBusy}
           >
-            Pay (Open Razorpay)
+            Pay with Razorpay
           </button>
           <button
             className="bg-rose-700 text-white px-3 py-2 rounded-lg"
@@ -299,130 +382,22 @@ export default function Home() {
             Clear Payment
           </button>
         </div>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            value={customerEmail}
+            onChange={(event) => setCustomerEmail(event.target.value)}
+            placeholder="Customer email"
+            className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+          />
+          <input
+            value={customerPhone}
+            onChange={(event) => setCustomerPhone(event.target.value)}
+            placeholder="Customer phone"
+            className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+          />
+        </div>
       </div>
 
-      {checkoutOpen && (
-        <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/50 p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-xl flex flex-col overflow-hidden">
-            <div className="bg-blue-700 px-5 py-4 text-white flex flex-row items-center justify-between">
-              <div className="flex flex-col gap-1">
-                <span className="text-base font-bold">Razorpay Test Checkout</span>
-                <span className="text-xs text-blue-100">
-                  PingNative Store · ₹{planInr}.00 INR
-                </span>
-              </div>
-              <button
-                className="rounded-lg bg-blue-800 px-3 py-1 text-xs font-semibold text-white"
-                onClick={closeRazorpayCheckout}
-              >
-                Close
-              </button>
-            </div>
-
-            <div className="p-5 flex flex-col gap-3">
-              <p className="text-xs text-slate-500">
-                Order ID: {orderId ? orderId : "auto-generated"} | Key: rzp_test_frontend_demo
-              </p>
-
-              <div className="flex flex-row gap-2">
-                <button
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold ${paymentMethod === "UPI"
-                    ? "bg-blue-700 text-white"
-                    : "bg-slate-100 text-slate-700"
-                    }`}
-                  onClick={() => setPaymentMethod("UPI")}
-                >
-                  UPI
-                </button>
-                <button
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold ${paymentMethod === "Card"
-                    ? "bg-blue-700 text-white"
-                    : "bg-slate-100 text-slate-700"
-                    }`}
-                  onClick={() => setPaymentMethod("Card")}
-                >
-                  Card
-                </button>
-                <button
-                  className={`px-3 py-2 rounded-lg text-xs font-semibold ${paymentMethod === "NetBanking"
-                    ? "bg-blue-700 text-white"
-                    : "bg-slate-100 text-slate-700"
-                    }`}
-                  onClick={() => setPaymentMethod("NetBanking")}
-                >
-                  NetBanking
-                </button>
-              </div>
-
-              {paymentMethod === "UPI" && (
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs font-medium text-slate-700">UPI ID / VPA</label>
-                  <input
-                    value={upiId}
-                    onChange={(e) => setUpiId(e.target.value)}
-                    placeholder="success@razorpay"
-                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
-                  />
-                </div>
-              )}
-
-              {paymentMethod === "Card" && (
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs font-medium text-slate-700">Test Card Number</label>
-                  <input
-                    value={cardNumber}
-                    onChange={(e) => setCardNumber(e.target.value)}
-                    placeholder="4111 1111 1111 1111"
-                    className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900"
-                  />
-                </div>
-              )}
-
-              {paymentMethod === "NetBanking" && (
-                <div className="flex flex-col gap-2">
-                  <p className="text-xs font-medium text-slate-700">Selected Bank: {selectedBank}</p>
-                  <button
-                    className="rounded-lg bg-slate-100 px-3 py-2 text-xs text-slate-800"
-                    onClick={cycleBank}
-                  >
-                    Switch Test Bank
-                  </button>
-                </div>
-              )}
-
-              <div className="flex flex-col gap-2">
-                <input
-                  value={customerEmail}
-                  onChange={(e) => setCustomerEmail(e.target.value)}
-                  placeholder="Email"
-                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
-                />
-                <input
-                  value={customerPhone}
-                  onChange={(e) => setCustomerPhone(e.target.value)}
-                  placeholder="Phone"
-                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
-                />
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 pt-2">
-                <button
-                  className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm font-semibold"
-                  onClick={confirmRazorpayPayment}
-                >
-                  Confirm Pay ₹{planInr}
-                </button>
-                <button
-                  className="bg-rose-600 text-white px-3 py-2 rounded-lg text-xs font-semibold"
-                  onClick={failRazorpayPayment}
-                >
-                  Simulate Failure
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

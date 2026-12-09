@@ -166,6 +166,20 @@ pub enum ExprIr {
         method: String,
         args: Vec<ExprIr>,
     },
+    WindowObj,
+    DocumentObj,
+    InstanceofError(Box<ExprIr>),
+    RegexReplace {
+        target: Box<ExprIr>,
+        pattern: String,
+        flags: String,
+        replacement: Box<ExprIr>,
+    },
+    RazorpayNew {
+        options: Box<ExprIr>,
+        handler_event: Option<(u32, Option<usize>)>,
+        ondismiss_event: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +269,18 @@ pub enum HandlerActionIr {
     NavReplace(ExprIr),
     NavBack,
     EvalExpr(ExprIr),
+    Return,
+    BrowserSetProp {
+        target: ExprIr,
+        path: Vec<String>,
+        value: ExprIr,
+    },
+    CheckoutOn {
+        target: ExprIr,
+        event_name: String,
+        callback_event: u32,
+        param_slot: Option<usize>,
+    },
     If {
         cond: ExprIr,
         then_actions: Vec<HandlerActionIr>,
@@ -434,6 +460,7 @@ fn offset_actions_events(actions: &mut [HandlerActionIr], event_offset: u32) {
                 }
             }
             HandlerActionIr::DispatchEvent(ev) => *ev += event_offset,
+            HandlerActionIr::CheckoutOn { callback_event, .. } => *callback_event += event_offset,
             HandlerActionIr::If {
                 then_actions,
                 else_actions,
@@ -554,6 +581,19 @@ fn offset_actions_slots(actions: &mut [HandlerActionIr], offset: usize) {
             HandlerActionIr::EvalExpr(expr) => {
                 offset_expr_slots(expr, offset);
             }
+            HandlerActionIr::Return => {}
+            HandlerActionIr::BrowserSetProp { target, value, .. } => {
+                offset_expr_slots(target, offset);
+                offset_expr_slots(value, offset);
+            }
+            HandlerActionIr::CheckoutOn {
+                target, param_slot, ..
+            } => {
+                offset_expr_slots(target, offset);
+                if let Some(s) = param_slot {
+                    *s += offset;
+                }
+            }
             HandlerActionIr::NativeCall { arg, .. } => offset_expr_slots(arg, offset),
             HandlerActionIr::NativeAsyncToSlot {
                 arg, target_slot, ..
@@ -585,7 +625,28 @@ pub fn offset_expr_slots(expr: &mut ExprIr, offset: usize) {
         | ExprIr::NativeAvailable { .. }
         | ExprIr::RouterProp(_)
         | ExprIr::RandomUuid
-        | ExprIr::EventValue => {}
+        | ExprIr::EventValue
+        | ExprIr::WindowObj
+        | ExprIr::DocumentObj => {}
+        ExprIr::InstanceofError(inner) => offset_expr_slots(inner, offset),
+        ExprIr::RegexReplace {
+            target,
+            replacement,
+            ..
+        } => {
+            offset_expr_slots(target, offset);
+            offset_expr_slots(replacement, offset);
+        }
+        ExprIr::RazorpayNew {
+            options,
+            handler_event,
+            ..
+        } => {
+            offset_expr_slots(options, offset);
+            if let Some((_, Some(s))) = handler_event {
+                *s += offset;
+            }
+        }
         ExprIr::StateRef(slot) | ExprIr::RefGet(slot) => *slot += offset,
         ExprIr::UnaryNot(inner)
         | ExprIr::UnaryNeg(inner)

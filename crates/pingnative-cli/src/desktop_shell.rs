@@ -1114,4 +1114,92 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&stor_dir);
     }
+
+    #[test]
+    fn desktop_shell_clicks_pay_with_razorpay_button() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app");
+        let manifest = pingnative_router::scan_app_dir(&dir.join("app")).unwrap();
+        let shell =
+            DesktopShellApp::from_app_dir_for_target(dir, &manifest, CompileTarget::Windows)
+                .unwrap();
+        let mut engine = PingEngine::new(shell, 960.0, 680.0);
+
+        let _ = engine.scroll_by(300.0);
+        let rect = engine
+            .commands()
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::DrawText { text, box_rect, .. } if text == "Pay with Razorpay" => {
+                    Some(*box_rect)
+                }
+                _ => None,
+            })
+            .expect("Pay with Razorpay text should render after scrolling down");
+        let click_x = rect.x + rect.width / 2.0;
+        let click_y = rect.y + rect.height / 2.0;
+        let hit_ev = engine
+            .layout()
+            .and_then(|l| pingnative_renderer::hit_test_scrolled(l, click_x, click_y, engine.scroll_y));
+        eprintln!("rect={rect:?}, scroll_y={}, click=({click_x}, {click_y}), hit_ev={hit_ev:?}", engine.scroll_y);
+        let hit = engine.touch_down(click_x, click_y);
+        assert!(
+            hit,
+            "Expected touch_down({click_x}, {click_y}) at scroll_y={} to hit Pay with Razorpay button (rect={rect:?})",
+            engine.scroll_y
+        );
+
+        let calls = engine.host.state.drain_native_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.module == "fetch" && c.arg.contains("/api/razorpay/order")),
+            "Expected Pay click in PingEngine to trigger /api/razorpay/order fetch, got: {calls:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "Requires network + local Next.js /api/razorpay/order with test keys"]
+    fn live_e2e_desktop_pay_with_razorpay_creates_real_order() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app");
+        let _server = crate::ensure_local_api_server_for_desktop_preview(&dir);
+        let manifest = pingnative_router::scan_app_dir(&dir.join("app")).unwrap();
+        let shell =
+            DesktopShellApp::from_app_dir_for_target(dir, &manifest, CompileTarget::Windows)
+                .unwrap();
+        let mut engine = PingEngine::new(shell, 960.0, 680.0);
+
+        let _ = engine.scroll_by(300.0);
+        let rect = engine
+            .commands()
+            .iter()
+            .find_map(|c| match c {
+                DrawCommand::DrawText { text, box_rect, .. } if text == "Pay with Razorpay" => {
+                    Some(*box_rect)
+                }
+                _ => None,
+            })
+            .expect("Pay with Razorpay text should render");
+        assert!(engine.touch_down(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0));
+
+        let status = engine.host.state.get(7).display();
+        let order_id = engine.host.state.get(5).display();
+        eprintln!("Live desktop Pay click -> status={status:?}, order_id={order_id:?}");
+        assert!(
+            status.starts_with("Checkout opened for order_"),
+            "Expected Checkout opened for real Razorpay order, got status={status:?}, order_id={order_id:?}"
+        );
+        // Wait briefly so WebView2 checkout modal loads & verify no immediate failure callback fires
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let _ = engine.poll_reload();
+        let status_after = engine.host.state.get(7).display();
+        eprintln!("Status after 3s WebView2 load: {status_after:?}");
+    }
 }

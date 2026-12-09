@@ -222,6 +222,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         }
                         let manifest =
                             scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
+                        let _api_server = ensure_local_api_server_for_desktop_preview(&app_dir);
                         let shell = DesktopShellApp::from_app_dir(app_dir.clone(), &manifest)?;
                         let title = format!("{} (Desktop)", cfg.app_name);
                         println!(
@@ -251,6 +252,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         }
                         let manifest =
                             scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
+                        let _api_server = ensure_local_api_server_for_desktop_preview(&app_dir);
                         let shell = DesktopShellApp::from_app_dir(app_dir.clone(), &manifest)?;
                         let title = format!("{} (macOS)", cfg.app_name);
                         println!(
@@ -280,6 +282,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                         }
                         let manifest =
                             scan_app_dir(&app_dir.join("app")).map_err(|e| e.to_string())?;
+                        let _api_server = ensure_local_api_server_for_desktop_preview(&app_dir);
                         let shell = DesktopShellApp::from_app_dir_for_target(
                             app_dir.clone(),
                             &manifest,
@@ -301,6 +304,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 "android" => {
                     let cfg = load_app_config(&app_dir);
                     term_log::set_terminal_title(&format!("{} • Android", cfg.app_name));
+                    let _api_server = ensure_local_api_server_for_desktop_preview(&app_dir);
                     let apk = build_android_apk(
                         &app_dir,
                         &out_dir,
@@ -1886,6 +1890,16 @@ fn install_and_launch_android_apk(
                 "Warning: `adb reverse` exited with {rev_status}; live UI updates unavailable."
             ));
         }
+        if is_local_port_open(3000) {
+            let api_rev = adb_command(&adb, adb_port)
+                .args(["-s", &serial, "reverse", "tcp:3000", "tcp:3000"])
+                .status();
+            if api_rev.is_ok_and(|s| s.success()) {
+                term_log::log_success(
+                    "Forwarded device localhost:3000 -> host localhost:3000 for Next.js API routes",
+                );
+            }
+        }
     }
 
     let _ = adb_command(&adb, adb_port)
@@ -3284,6 +3298,144 @@ fn strip_flag_pair(args: &[String], flag: &str) -> Vec<String> {
         out.push(a.clone());
     }
     out
+}
+
+struct ManagedApiServer(Option<std::process::Child>);
+
+impl Drop for ManagedApiServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            #[cfg(target_os = "windows")]
+            {
+                let pid = child.id().to_string();
+                let _ = Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &pid])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn is_local_port_open(port: u16) -> bool {
+    let timeout = std::time::Duration::from_millis(80);
+    for ip in ["127.0.0.1", "::1"] {
+        let addr_str = if ip.contains(':') {
+            format!("[{ip}]:{port}")
+        } else {
+            format!("{ip}:{port}")
+        };
+        if let Ok(addr) = addr_str.parse::<std::net::SocketAddr>() {
+            if std::net::TcpStream::connect_timeout(&addr, timeout).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_next_api_routes(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !matches!(name, "node_modules" | ".next" | ".pingnative" | ".git")
+                && has_next_api_routes(&p)
+            {
+                return true;
+            }
+        } else if matches!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("route.ts" | "route.tsx" | "route.js" | "route.mjs")
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ensures Next.js API route handlers (`app/**/route.{ts,js}`) are reachable on `http://localhost:3000`
+/// during `pingnative dev desktop` so client `fetch` calls work out-of-the-box without running
+/// a separate server terminal.
+fn ensure_local_api_server_for_desktop_preview(app_dir: &Path) -> Option<ManagedApiServer> {
+    if std::env::var_os("PINGNATIVE_SMOKE_EXIT_MS").is_some()
+        || std::env::var_os("PINGNATIVE_NO_AUTO_API_SERVER").is_some()
+        || !has_next_api_routes(&app_dir.join("app"))
+    {
+        return None;
+    }
+    if is_local_port_open(3000) {
+        return None;
+    }
+    let abs_app = if app_dir.is_absolute() {
+        app_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(app_dir))
+            .unwrap_or_else(|_| app_dir.to_path_buf())
+    };
+    let next_bin = abs_app
+        .join("node_modules")
+        .join("next")
+        .join("dist")
+        .join("bin")
+        .join("next");
+    if !next_bin.is_file() || !abs_app.join("package.json").is_file() {
+        return None;
+    }
+    let log_dir = abs_app.join(".pingnative");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("next-api.log");
+    let stdout_cfg = std::fs::File::create(&log_path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
+    let stderr_cfg = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
+
+    let mut child = match Command::new("node")
+        .arg(&next_bin)
+        .args(["dev", "-p", "3000"])
+        .current_dir(&abs_app)
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            crate::term_log::log_warn(&format!(
+                "[PingNative] Could not auto-start local Next.js API server (`node`): {e}"
+            ));
+            return None;
+        }
+    };
+    println!("[PingNative] Starting local Next.js API route server on http://localhost:3000...");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(4000);
+    while std::time::Instant::now() < deadline {
+        if is_local_port_open(3000) {
+            println!("[PingNative] Local Next.js API server ready at http://localhost:3000");
+            return Some(ManagedApiServer(Some(child)));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let err_msg = std::fs::read_to_string(&log_path).unwrap_or_default();
+            crate::term_log::log_warn(&format!(
+                "[PingNative] Local Next.js API server exited early ({status}): {}",
+                err_msg.trim()
+            ));
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Some(ManagedApiServer(Some(child)))
 }
 
 fn print_help() {

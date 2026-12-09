@@ -157,7 +157,9 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
                     eff.slot
                 );
             }
+            let _ = writeln!(out, "        ((|state: &mut StateStore| {{");
             emit_actions(&mut out, &eff.actions, 3, ir);
+            let _ = writeln!(out, "        }})(state));");
             let _ = writeln!(out, "        }}");
         }
         let _ = writeln!(out, "    }}");
@@ -305,6 +307,39 @@ fn emit_actions(out: &mut String, actions: &[HandlerActionIr], indent: usize, ir
             HandlerActionIr::EvalExpr(expr) => {
                 let ev = emit_expr_value(expr, ir);
                 let _ = writeln!(out, "{pad}let _ = {ev}; state.mark_dirty();");
+            }
+            HandlerActionIr::Return => {
+                let _ = writeln!(out, "{pad}return;");
+            }
+            HandlerActionIr::BrowserSetProp {
+                target,
+                path,
+                value,
+            } => {
+                let tgt = emit_expr_value(target, ir);
+                let val = emit_expr_value(value, ir);
+                let path_lits: Vec<String> = path.iter().map(|s| format!("{s:?}")).collect();
+                let _ = writeln!(
+                    out,
+                    "{pad}pingnative_runtime::browser::aot_browser_set_nested_prop(&({tgt}), &[{}], &({val})); state.mark_dirty();",
+                    path_lits.join(", ")
+                );
+            }
+            HandlerActionIr::CheckoutOn {
+                target,
+                event_name,
+                callback_event,
+                param_slot,
+            } => {
+                let tgt = emit_expr_value(target, ir);
+                let pslot = match param_slot {
+                    Some(s) => format!("Some({s})"),
+                    None => "None".to_string(),
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}pingnative_runtime::browser::aot_checkout_on(&({tgt}), {event_name:?}, {callback_event}, {pslot});"
+                );
             }
             HandlerActionIr::If {
                 cond,
@@ -1429,7 +1464,12 @@ fn emit_expr_display(expr: &ExprIr, ir: &ComponentIr) -> String {
         | ExprIr::JsBuiltinCall { .. }
         | ExprIr::DateMethod { .. }
         | ExprIr::JsModuleCall { .. }
-        | ExprIr::JsMethodCall { .. } => format!("{}.display()", emit_expr_value(expr, ir)),
+        | ExprIr::JsMethodCall { .. }
+        | ExprIr::WindowObj
+        | ExprIr::DocumentObj
+        | ExprIr::InstanceofError(_)
+        | ExprIr::RegexReplace { .. }
+        | ExprIr::RazorpayNew { .. } => format!("{}.display()", emit_expr_value(expr, ir)),
         ExprIr::EventValue => "state.event_text".into(),
         ExprIr::UnaryNot(_)
         | ExprIr::Binary {
@@ -1469,10 +1509,26 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
             format!("StateValue::Bool(!{})", emit_bool_expr(inner, ir))
         }
         ExprIr::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+        } => format!(
+            "{{ let __or_l = {}; if __or_l.as_bool() {{ __or_l }} else {{ {} }} }}",
+            emit_expr_value(left, ir),
+            emit_expr_value(right, ir)
+        ),
+        ExprIr::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => format!(
+            "{{ let __and_l = {}; if __and_l.as_bool() {{ {} }} else {{ __and_l }} }}",
+            emit_expr_value(left, ir),
+            emit_expr_value(right, ir)
+        ),
+        ExprIr::Binary {
             op:
-                BinOp::And
-                | BinOp::Or
-                | BinOp::Eq
+                BinOp::Eq
                 | BinOp::NotEq
                 | BinOp::Lt
                 | BinOp::LtEq
@@ -1558,7 +1614,10 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
             stmts
         }
         ExprIr::PropAccess { target, prop } => {
-            format!("({}).get_prop({prop:?})", emit_expr_value(target, ir))
+            format!(
+                "{{ let __pa = {}; pingnative_runtime::browser::aot_browser_prop(&__pa, {prop:?}).unwrap_or_else(|| __pa.get_prop({prop:?})) }}",
+                emit_expr_value(target, ir)
+            )
         }
         ExprIr::IndexAccess { target, index } => format!(
             "{{ let __t = {}; let __i = {}; match __i {{ StateValue::Text(k) => __t.get_prop(&k), other => __t.get_index(other.as_i64().max(0) as usize) }} }}",
@@ -1908,9 +1967,54 @@ fn emit_expr_value(expr: &ExprIr, ir: &ComponentIr) -> String {
         } => {
             let t = emit_expr_value(target, ir);
             let arg_rs: Vec<String> = args.iter().map(|a| emit_expr_value(a, ir)).collect();
+            let js_fallback = if ir.js_bundle.functions.is_empty() {
+                "StateValue::Null".to_string()
+            } else {
+                format!(
+                    "if {method:?} == \"__call__\" {{ if let StateValue::Text(ref __ft) = __mr {{ if let Some(__fid) = __ft.strip_prefix(\"__ping_fn__:\").and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }} else {{ let __cls = __mr.get_prop(\"__cls\").display(); if let Some(__mid) = __ping_js_lookup_method(&__cls, {method:?}) {{ __ping_js_dispatch_this_fn(__mid, __mr, &__ma).0 }} else if let StateValue::Text(ref t) = __mr.get_prop({method:?}) {{ if let Some(__fid) = t.strip_prefix(\"__ping_fn__:\").and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }}"
+                )
+            };
             format!(
-                "{{ let __mr = {t}; let __ma = [{}]; if {method:?} == \"__call__\" {{ if let StateValue::Text(ref __ft) = __mr {{ if let Some(__fid) = __ft.strip_prefix(\"__ping_fn__:\").and_then(|s| s.split([':', '@']).next()).and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }} else if pingnative_runtime::web_apis::is_js_date_object(&__mr).is_some() {{ pingnative_runtime::web_apis::js_date_call(&__mr, {method:?}, &__ma).0 }} else {{ let __cls = __mr.get_prop(\"__cls\").display(); if let Some(__mid) = __ping_js_lookup_method(&__cls, {method:?}) {{ __ping_js_dispatch_this_fn(__mid, __mr, &__ma).0 }} else if let StateValue::Text(ref t) = __mr.get_prop({method:?}) {{ if let Some(__fid) = t.strip_prefix(\"__ping_fn__:\").and_then(|s| s.parse::<usize>().ok()) {{ __ping_js_dispatch_fn(__fid, &__ma) }} else {{ StateValue::Null }} }} else {{ StateValue::Null }} }} }}",
+                "{{ let __mr = {t}; let __ma = [{}]; if __mr.get_prop(\"__type\").display() == \"Response\" && {method:?} == \"json\" {{ let __d = __mr.get_prop(\"data\"); if !matches!(__d, StateValue::Null) {{ __d }} else {{ pingnative_runtime::json::parse_json(&__mr.get_prop(\"body\").display()).unwrap_or(StateValue::Null) }} }} else if let Some(__bres) = pingnative_runtime::browser::aot_browser_method(&__mr, {method:?}, &__ma) {{ __bres }} else if pingnative_runtime::web_apis::is_js_date_object(&__mr).is_some() {{ pingnative_runtime::web_apis::js_date_call(&__mr, {method:?}, &__ma).0 }} else {{ {js_fallback} }} }}",
                 arg_rs.join(", ")
+            )
+        }
+        ExprIr::WindowObj => "pingnative_runtime::browser::aot_window_handle()".into(),
+        ExprIr::DocumentObj => "pingnative_runtime::browser::aot_document_handle()".into(),
+        ExprIr::InstanceofError(inner) => format!(
+            "{{ let __ev = {}; StateValue::Bool(__ev.get_prop(\"__type\").display() == \"Error\" || matches!(&__ev, StateValue::Text(s) if !s.is_empty())) }}",
+            emit_expr_value(inner, ir)
+        ),
+        ExprIr::RegexReplace {
+            target,
+            pattern,
+            flags,
+            replacement,
+        } => format!(
+            "StateValue::Text(pingnative_runtime::web_apis::js_regex_replace(&({}), {pattern:?}, {flags:?}, &({})))",
+            emit_expr_display(target, ir),
+            emit_expr_display(replacement, ir)
+        ),
+        ExprIr::RazorpayNew {
+            options,
+            handler_event,
+            ondismiss_event,
+        } => {
+            let opts = emit_expr_value(options, ir);
+            let h_ev = match handler_event.map(|(e, _)| e) {
+                Some(e) => format!("Some({e})"),
+                None => "None".into(),
+            };
+            let h_slot = match handler_event.and_then(|(_, s)| s) {
+                Some(s) => format!("Some({s})"),
+                None => "None".into(),
+            };
+            let d_ev = match ondismiss_event {
+                Some(e) => format!("Some({e})"),
+                None => "None".into(),
+            };
+            format!(
+                "pingnative_runtime::browser::aot_checkout_new(&({opts}), {h_ev}, {h_slot}, {d_ev})"
             )
         }
         ExprIr::Binary {
@@ -1942,9 +2046,10 @@ fn expr_may_be_text(expr: &ExprIr) -> bool {
         | ExprIr::OsProp(_)
         | ExprIr::JsModuleCall { .. }
         | ExprIr::JsMethodCall { .. }
-        | ExprIr::JsBuiltinCall { .. } => true,
+        | ExprIr::JsBuiltinCall { .. }
+        | ExprIr::RegexReplace { .. } => true,
         ExprIr::Binary {
-            op: BinOp::Add,
+            op: BinOp::Add | BinOp::Or | BinOp::And,
             left,
             right,
         } => expr_may_be_text(left) || expr_may_be_text(right),
@@ -2036,7 +2141,12 @@ fn emit_bool_expr_inner(expr: &ExprIr, ir: &ComponentIr, top_level: bool) -> Str
         | ExprIr::JsBuiltinCall { .. }
         | ExprIr::DateMethod { .. }
         | ExprIr::JsModuleCall { .. }
-        | ExprIr::JsMethodCall { .. } => format!("({}).as_bool()", emit_expr_value(expr, ir)),
+        | ExprIr::JsMethodCall { .. }
+        | ExprIr::WindowObj
+        | ExprIr::DocumentObj
+        | ExprIr::InstanceofError(_)
+        | ExprIr::RegexReplace { .. }
+        | ExprIr::RazorpayNew { .. } => format!("({}).as_bool()", emit_expr_value(expr, ir)),
         ExprIr::RouterProp(RouterPropKind::CanGoBack) => "(state.nav_history.len() > 1)".into(),
         ExprIr::RouterProp(_) => format!("!({}).is_empty()", emit_expr_display(expr, ir)),
         ExprIr::EventValue => "!state.event_text.is_empty()".into(),
@@ -2122,7 +2232,12 @@ fn emit_int_or_bool_expr(expr: &ExprIr, ir: &ComponentIr) -> String {
         | ExprIr::JsBuiltinCall { .. }
         | ExprIr::DateMethod { .. }
         | ExprIr::JsModuleCall { .. }
-        | ExprIr::JsMethodCall { .. } => {
+        | ExprIr::JsMethodCall { .. }
+        | ExprIr::WindowObj
+        | ExprIr::DocumentObj
+        | ExprIr::InstanceofError(_)
+        | ExprIr::RegexReplace { .. }
+        | ExprIr::RazorpayNew { .. } => {
             format!("({}).as_i64()", emit_expr_value(expr, ir))
         }
         ExprIr::StrLen(inner) => match inner.as_ref() {

@@ -305,7 +305,10 @@ impl<'a> Parser<'a> {
                 self.parse_and_register_import()?;
                 continue;
             }
-            if self.eat_ident("type") || self.eat_ident("interface") {
+            if self.eat_ident("type")
+                || self.eat_ident("interface")
+                || self.eat_ident("declare")
+            {
                 self.skip_statement();
                 continue;
             }
@@ -394,7 +397,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 continue;
             }
-            if self.eat_ident("type") || self.eat_ident("interface") {
+            if self.eat_ident("type")
+                || self.eat_ident("interface")
+                || self.eat_ident("declare")
+            {
                 self.skip_statement();
                 continue;
             }
@@ -3097,15 +3103,10 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn try_parse_single_effect_step(
-        &mut self,
-    ) -> Result<Option<Vec<HandlerActionIr>>, CompileError> {
-        // Parse an inner `{ ... }` slice cleanly until `return` or `}` by rewinding or parsing 1 statement.
-        if self.peek().kind == TokenKind::Semicolon {
-            self.bump();
-            return Ok(Some(Vec::new()));
+    fn parse_single_stmt_as_block(&mut self) -> Result<Vec<HandlerActionIr>, CompileError> {
+        if self.eat_ident("if") {
+            return Ok(self.parse_handler_if()?.into_iter().collect());
         }
-        // Wrap single statement or run handler block parser up to `return` / `}`.
         let start = self.pos;
         let mut depth = 0isize;
         let mut end = start;
@@ -3155,7 +3156,17 @@ impl<'a> Parser<'a> {
         };
         self.tokens = saved_tokens;
         self.pos = end;
-        res.map(Some)
+        res
+    }
+
+    fn try_parse_single_effect_step(
+        &mut self,
+    ) -> Result<Option<Vec<HandlerActionIr>>, CompileError> {
+        if self.peek().kind == TokenKind::Semicolon {
+            self.bump();
+            return Ok(Some(Vec::new()));
+        }
+        self.parse_single_stmt_as_block().map(Some)
     }
 
     fn parse_block_return_expr(&mut self) -> Result<ExprIr, CompileError> {
@@ -3917,6 +3928,7 @@ impl<'a> Parser<'a> {
                     Vec::new()
                 };
 
+                let catch_uses_err = Self::actions_read_slot(&catch_actions, err_slot);
                 if !finally_actions.is_empty() {
                     catch_actions.extend(finally_actions.clone());
                 }
@@ -3925,7 +3937,13 @@ impl<'a> Parser<'a> {
                     actions: catch_actions,
                 });
 
-                self.attach_try_handlers(&mut try_actions, catch_id, err_slot, &finally_actions);
+                self.attach_try_handlers(
+                    &mut try_actions,
+                    catch_id,
+                    err_slot,
+                    catch_uses_err,
+                    &finally_actions,
+                );
                 actions.extend(try_actions);
                 continue;
             }
@@ -3946,6 +3964,7 @@ impl<'a> Parser<'a> {
                         value: err_expr,
                     });
                     actions.push(HandlerActionIr::DispatchEvent(catch_id));
+                    actions.push(HandlerActionIr::Return);
                     // Skip remaining statements in current try block after throw until `}`
                     while self.peek().kind != TokenKind::RBrace
                         && self.peek().kind != TokenKind::Eof
@@ -3954,6 +3973,17 @@ impl<'a> Parser<'a> {
                     }
                     break;
                 }
+                continue;
+            }
+            if self.eat_ident("return") {
+                if self.peek().kind != TokenKind::Semicolon && self.peek().kind != TokenKind::RBrace
+                {
+                    let _ = self.parse_expr();
+                }
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.bump();
+                }
+                actions.push(HandlerActionIr::Return);
                 continue;
             }
             if self.eat_ident("const") || self.eat_ident("let") {
@@ -4010,7 +4040,7 @@ impl<'a> Parser<'a> {
                                 let cont_id = self.push_synthetic_event(cont_actions);
                                 actions.push(HandlerActionIr::NativeAsyncToSlot {
                                     module: "fetch".into(),
-                                    method: "request".into(),
+                                    method: "response".into(),
                                     arg: req_arg,
                                     target_slot: tmp_slot,
                                     resolve_event: Some(cont_id),
@@ -4089,7 +4119,17 @@ impl<'a> Parser<'a> {
                                 continue;
                             }
                         } else if let Ok(expr) = self.parse_expr() {
-                            self.derived_exprs.insert(var_name, expr);
+                            if Self::expr_needs_slot_capture(&expr) {
+                                let tmp_slot = self.alloc_hidden_slot(&var_name);
+                                actions.push(HandlerActionIr::SetState {
+                                    slot: tmp_slot,
+                                    value: expr,
+                                });
+                                self.derived_exprs
+                                    .insert(var_name, ExprIr::StateRef(tmp_slot));
+                            } else {
+                                self.derived_exprs.insert(var_name, expr);
+                            }
                         }
                     }
                 }
@@ -4352,6 +4392,76 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                 }
+                // `checkout.on("payment.failed", (response) => { ... })`
+                if self.peek_n(1).kind == TokenKind::Dot
+                    && matches!(&self.peek_n(2).kind, TokenKind::Ident(m) if m == "on")
+                    && self.peek_n(3).kind == TokenKind::LParen
+                {
+                    if let Ok(target) = self.resolve_ident_or_derived(&callee) {
+                        let saved_on = self.pos;
+                        self.bump(); // callee
+                        self.bump(); // .
+                        self.bump(); // on
+                        self.bump(); // (
+                        if let TokenKind::StringLit(ev_name) = self.peek().kind.clone() {
+                            self.bump();
+                            if self.peek().kind == TokenKind::Comma {
+                                self.bump();
+                                if let Ok((cb_ev, param_slot)) = self.parse_inline_event_callback()
+                                {
+                                    let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                                    if self.peek().kind == TokenKind::Semicolon {
+                                        self.bump();
+                                    }
+                                    actions.push(HandlerActionIr::CheckoutOn {
+                                        target,
+                                        event_name: ev_name,
+                                        callback_event: cb_ev,
+                                        param_slot,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        self.pos = saved_on;
+                    }
+                }
+                // Property assignment: `script.src = ...`, `script.dataset.razorpayCheckout = "true"`, `script.onload = () => ...`
+                if self.peek_n(1).kind == TokenKind::Dot {
+                    let saved_pa = self.pos;
+                    if let Ok(target) = self.resolve_ident_or_derived(&callee) {
+                        self.bump(); // callee
+                        let mut path = Vec::new();
+                        while self.peek().kind == TokenKind::Dot {
+                            self.bump();
+                            if let TokenKind::Ident(prop) = self.peek().kind.clone() {
+                                self.bump();
+                                path.push(prop);
+                            } else {
+                                break;
+                            }
+                        }
+                        if !path.is_empty() && self.peek().kind == TokenKind::Equal {
+                            self.bump(); // =
+                            let val_expr = if self.looks_like_inline_callback() {
+                                let (ev_id, _) = self.parse_inline_event_callback()?;
+                                ExprIr::Literal(StateValue::Text(format!("__pn_ev__:{ev_id}")))
+                            } else {
+                                self.parse_expr()?
+                            };
+                            if self.peek().kind == TokenKind::Semicolon {
+                                self.bump();
+                            }
+                            actions.push(HandlerActionIr::BrowserSetProp {
+                                target,
+                                path,
+                                value: val_expr,
+                            });
+                            continue;
+                        }
+                    }
+                    self.pos = saved_pa;
+                }
             }
             let saved_h = self.pos;
             if let Ok(act_expr) = self.parse_expr() {
@@ -4400,14 +4510,100 @@ impl<'a> Parser<'a> {
         id
     }
 
+    fn expr_reads_slot(expr: &ExprIr, slot: usize) -> bool {
+        match expr {
+            ExprIr::StateRef(s) => *s == slot,
+            ExprIr::UnaryNot(e) | ExprIr::InstanceofError(e) | ExprIr::JsonParse(e) | ExprIr::JsonStringify(e) => {
+                Self::expr_reads_slot(e, slot)
+            }
+            ExprIr::Binary { left, right, .. } => {
+                Self::expr_reads_slot(left, slot) || Self::expr_reads_slot(right, slot)
+            }
+            ExprIr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                Self::expr_reads_slot(cond, slot)
+                    || Self::expr_reads_slot(then_expr, slot)
+                    || Self::expr_reads_slot(else_expr, slot)
+            }
+            ExprIr::PropAccess { target, .. } => Self::expr_reads_slot(target, slot),
+            ExprIr::JsMethodCall { target, args, .. } => {
+                Self::expr_reads_slot(target, slot)
+                    || args.iter().any(|a| Self::expr_reads_slot(a, slot))
+            }
+            ExprIr::JsModuleCall { args, .. } => args.iter().any(|a| Self::expr_reads_slot(a, slot)),
+            ExprIr::Template(segs) => segs.iter().any(|s| match s {
+                TextSegmentIr::Expr(e) => Self::expr_reads_slot(e, slot),
+                _ => false,
+            }),
+            ExprIr::ObjectLit(props) => props.iter().any(|p| match p {
+                ObjectEntryIr::Prop(_, v) | ObjectEntryIr::Spread(v) => {
+                    Self::expr_reads_slot(v, slot)
+                }
+            }),
+            ExprIr::ArrayLit(items) => items.iter().any(|i| match i {
+                ArrayItemIr::Value(e) | ArrayItemIr::Spread(e) => Self::expr_reads_slot(e, slot),
+            }),
+            _ => false,
+        }
+    }
+
+    fn actions_read_slot(actions: &[HandlerActionIr], slot: usize) -> bool {
+        actions.iter().any(|a| match a {
+            HandlerActionIr::SetState { value, .. }
+            | HandlerActionIr::SetRef { value, .. }
+            | HandlerActionIr::StorSet { value, .. } => Self::expr_reads_slot(value, slot),
+            HandlerActionIr::If {
+                cond,
+                then_actions,
+                else_actions,
+            } => {
+                Self::expr_reads_slot(cond, slot)
+                    || Self::actions_read_slot(then_actions, slot)
+                    || Self::actions_read_slot(else_actions, slot)
+            }
+            _ => false,
+        })
+    }
+
+    fn make_reject_bridge(
+        next_event_id: &mut u32,
+        extra_events: &mut Vec<EventHandlerIr>,
+        catch_id: u32,
+        err_slot: usize,
+        src_slot: usize,
+        catch_uses_err: bool,
+    ) -> u32 {
+        if !catch_uses_err || src_slot == err_slot {
+            return catch_id;
+        }
+        let bridge_id = *next_event_id;
+        *next_event_id += 1;
+        extra_events.push(EventHandlerIr {
+            id: bridge_id,
+            actions: vec![
+                HandlerActionIr::SetState {
+                    slot: err_slot,
+                    value: ExprIr::StateRef(src_slot),
+                },
+                HandlerActionIr::DispatchEvent(catch_id),
+            ],
+        });
+        bridge_id
+    }
+
     fn attach_try_handlers(
         &mut self,
         actions: &mut Vec<HandlerActionIr>,
         catch_id: u32,
         err_slot: usize,
+        catch_uses_err: bool,
         finally_actions: &[HandlerActionIr],
     ) {
         let mut had_async_chain = false;
+        let mut extra_events = Vec::new();
         for act in actions.iter_mut() {
             if let HandlerActionIr::NativeAsyncToSlot {
                 resolve_event,
@@ -4417,7 +4613,14 @@ impl<'a> Parser<'a> {
             } = act
             {
                 if reject_event.is_none() {
-                    *reject_event = Some(catch_id);
+                    *reject_event = Some(Self::make_reject_bridge(
+                        &mut self.next_event_id,
+                        &mut extra_events,
+                        catch_id,
+                        err_slot,
+                        *target_slot,
+                        catch_uses_err,
+                    ));
                 }
                 if let Some(res_id) = *resolve_event {
                     had_async_chain = true;
@@ -4425,11 +4628,19 @@ impl<'a> Parser<'a> {
                         for sub in &mut ev.actions {
                             if let HandlerActionIr::NativeAsyncToSlot {
                                 reject_event: sub_rej,
+                                target_slot: sub_slot,
                                 ..
                             } = sub
                             {
                                 if sub_rej.is_none() {
-                                    *sub_rej = Some(catch_id);
+                                    *sub_rej = Some(Self::make_reject_bridge(
+                                        &mut self.next_event_id,
+                                        &mut extra_events,
+                                        catch_id,
+                                        err_slot,
+                                        *sub_slot,
+                                        catch_uses_err,
+                                    ));
                                 }
                             }
                         }
@@ -4438,18 +4649,29 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                let _ = err_slot;
-                let _ = target_slot;
             } else if let HandlerActionIr::If {
                 then_actions,
                 else_actions,
                 ..
             } = act
             {
-                self.attach_try_handlers(then_actions, catch_id, err_slot, finally_actions);
-                self.attach_try_handlers(else_actions, catch_id, err_slot, finally_actions);
+                self.attach_try_handlers(
+                    then_actions,
+                    catch_id,
+                    err_slot,
+                    catch_uses_err,
+                    finally_actions,
+                );
+                self.attach_try_handlers(
+                    else_actions,
+                    catch_id,
+                    err_slot,
+                    catch_uses_err,
+                    finally_actions,
+                );
             }
         }
+        self.events.extend(extra_events);
         if !had_async_chain && !finally_actions.is_empty() {
             actions.extend(finally_actions.iter().cloned());
         }
@@ -4484,6 +4706,161 @@ impl<'a> Parser<'a> {
             && matches!(&self.peek_n(4).kind, TokenKind::Ident(v) if v == resp_var)
             && self.peek_n(5).kind == TokenKind::Dot;
         !next_is_resp_method && self.peek().kind != TokenKind::RBrace
+    }
+
+    fn resolve_ident_or_derived(&self, id: &str) -> Result<ExprIr, CompileError> {
+        self.resolve_ident_expr(id)
+    }
+
+    fn expr_needs_slot_capture(expr: &ExprIr) -> bool {
+        matches!(
+            expr,
+            ExprIr::JsMethodCall { .. }
+                | ExprIr::JsModuleCall { .. }
+                | ExprIr::JsBuiltinCall { .. }
+                | ExprIr::RazorpayNew { .. }
+                | ExprIr::NativeCall { .. }
+                | ExprIr::ObjectLit(_)
+                | ExprIr::ArrayLit(_)
+                | ExprIr::Ternary { .. }
+                | ExprIr::JsonParse(_)
+        )
+    }
+
+    fn looks_like_inline_callback(&self) -> bool {
+        let mut idx = 0usize;
+        if matches!(&self.peek_n(idx).kind, TokenKind::Ident(k) if k == "async") {
+            idx += 1;
+        }
+        if matches!(&self.peek_n(idx).kind, TokenKind::Ident(_))
+            && self.peek_n(idx + 1).kind == TokenKind::Arrow
+        {
+            return true;
+        }
+        if self.peek_n(idx).kind == TokenKind::LParen {
+            let mut depth = 1isize;
+            idx += 1;
+            while depth > 0 && self.peek_n(idx).kind != TokenKind::Eof {
+                match self.peek_n(idx).kind {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen => depth -= 1,
+                    _ => {}
+                }
+                idx += 1;
+            }
+            return self.peek_n(idx).kind == TokenKind::Arrow;
+        }
+        false
+    }
+
+    fn parse_inline_event_callback(&mut self) -> Result<(u32, Option<usize>), CompileError> {
+        let _ = self.eat_ident("async");
+        let (params, _) = self.parse_lambda_params()?;
+        self.expect_kind(&TokenKind::Arrow)?;
+
+        let param_name = params.into_iter().next();
+        let mut param_slot = None;
+        let mut prev_binding = None;
+        if let Some(ref p) = param_name {
+            let slot = self.alloc_hidden_slot(p);
+            prev_binding = self
+                .derived_exprs
+                .insert(p.clone(), ExprIr::StateRef(slot));
+            param_slot = Some(slot);
+        }
+
+        let actions = if self.peek().kind == TokenKind::LBrace {
+            self.parse_handler_block()?
+        } else {
+            self.parse_single_stmt_as_block()?
+        };
+
+        if let Some(p) = param_name {
+            if let Some(old) = prev_binding {
+                self.derived_exprs.insert(p, old);
+            } else {
+                self.derived_exprs.remove(&p);
+            }
+        }
+
+        let ev_id = self.push_synthetic_event(actions);
+        Ok((ev_id, param_slot))
+    }
+
+    fn parse_razorpay_new(&mut self) -> Result<ExprIr, CompileError> {
+        self.expect_kind(&TokenKind::LParen)?;
+        self.expect_kind(&TokenKind::LBrace)?;
+        let mut clean_entries = Vec::new();
+        let mut handler_event: Option<(u32, Option<usize>)> = None;
+        let mut ondismiss_event: Option<u32> = None;
+
+        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
+            if self.peek().kind == TokenKind::Comma {
+                self.bump();
+                continue;
+            }
+            if self.peek().kind == TokenKind::DotDotDot {
+                self.bump();
+                clean_entries.push(ObjectEntryIr::Spread(self.parse_expr()?));
+                continue;
+            }
+            let key = match self.bump().kind {
+                TokenKind::Ident(k) | TokenKind::StringLit(k) => k,
+                _ => return Err(self.err("Expected Razorpay options property name")),
+            };
+            if self.peek().kind == TokenKind::Colon {
+                self.bump();
+                if key == "handler" && self.looks_like_inline_callback() {
+                    handler_event = Some(self.parse_inline_event_callback()?);
+                } else if key == "modal" && self.peek().kind == TokenKind::LBrace {
+                    self.bump(); // {
+                    let mut modal_entries = Vec::new();
+                    while self.peek().kind != TokenKind::RBrace
+                        && self.peek().kind != TokenKind::Eof
+                    {
+                        if self.peek().kind == TokenKind::Comma {
+                            self.bump();
+                            continue;
+                        }
+                        let mkey = match self.bump().kind {
+                            TokenKind::Ident(k) | TokenKind::StringLit(k) => k,
+                            _ => break,
+                        };
+                        if self.peek().kind == TokenKind::Colon {
+                            self.bump();
+                            if mkey == "ondismiss" && self.looks_like_inline_callback() {
+                                let (ev_id, _) = self.parse_inline_event_callback()?;
+                                ondismiss_event = Some(ev_id);
+                            } else {
+                                let mv = self.parse_expr()?;
+                                modal_entries.push(ObjectEntryIr::Prop(mkey, mv));
+                            }
+                        } else {
+                            let mv = self.resolve_ident_expr(&mkey)?;
+                            modal_entries.push(ObjectEntryIr::Prop(mkey, mv));
+                        }
+                    }
+                    self.expect_kind(&TokenKind::RBrace)?;
+                    clean_entries.push(ObjectEntryIr::Prop(
+                        "modal".into(),
+                        ExprIr::ObjectLit(modal_entries),
+                    ));
+                } else {
+                    let val = self.parse_expr()?;
+                    clean_entries.push(ObjectEntryIr::Prop(key, val));
+                }
+            } else {
+                let val = self.resolve_ident_expr(&key)?;
+                clean_entries.push(ObjectEntryIr::Prop(key, val));
+            }
+        }
+        self.expect_kind(&TokenKind::RBrace)?;
+        self.expect_kind(&TokenKind::RParen)?;
+        Ok(ExprIr::RazorpayNew {
+            options: Box::new(ExprIr::ObjectLit(clean_entries)),
+            handler_event,
+            ondismiss_event,
+        })
     }
 
     fn parse_fetch_call_arg(&mut self) -> ExprIr {
@@ -4525,7 +4902,13 @@ impl<'a> Parser<'a> {
                     .unwrap_or_else(|_| ExprIr::Literal(StateValue::Text("Error".into())))
             };
             let _ = self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
-            msg
+            ExprIr::ObjectLit(vec![
+                ObjectEntryIr::Prop(
+                    "__type".into(),
+                    ExprIr::Literal(StateValue::Text("Error".into())),
+                ),
+                ObjectEntryIr::Prop("message".into(), msg),
+            ])
         } else {
             self.parse_expr()
                 .unwrap_or_else(|_| ExprIr::Literal(StateValue::Text("Error".into())))
@@ -4539,7 +4922,7 @@ impl<'a> Parser<'a> {
         let then_actions = if self.peek().kind == TokenKind::LBrace {
             self.parse_handler_block()?
         } else {
-            Vec::new()
+            self.parse_single_stmt_as_block()?
         };
         let else_actions = if self.eat_ident("else") {
             if self.eat_ident("if") {
@@ -4547,7 +4930,7 @@ impl<'a> Parser<'a> {
             } else if self.peek().kind == TokenKind::LBrace {
                 self.parse_handler_block()?
             } else {
-                Vec::new()
+                self.parse_single_stmt_as_block()?
             }
         } else {
             Vec::new()
@@ -5180,6 +5563,15 @@ impl<'a> Parser<'a> {
     fn parse_rel(&mut self) -> Result<ExprIr, CompileError> {
         let mut left = self.parse_add_sub()?;
         loop {
+            if self.eat_ident("instanceof") {
+                let ctor = self.expect_ident()?;
+                if ctor == "Error" {
+                    left = ExprIr::InstanceofError(Box::new(left));
+                } else {
+                    left = ExprIr::Literal(StateValue::Bool(false));
+                }
+                continue;
+            }
             let op = match self.peek().kind {
                 TokenKind::LAngle => BinOp::Lt,
                 TokenKind::LtEq => BinOp::LtEq,
@@ -5398,7 +5790,21 @@ impl<'a> Parser<'a> {
                     });
                 }
                 if id == "new" {
+                    if self.is_ident("window")
+                        && self.peek_n(1).kind == TokenKind::Dot
+                        && matches!(&self.peek_n(2).kind, TokenKind::Ident(c) if c == "Razorpay")
+                        && self.peek_n(3).kind == TokenKind::LParen
+                    {
+                        self.bump(); // window
+                        self.bump(); // .
+                        self.bump(); // Razorpay
+                        return self.parse_razorpay_new();
+                    }
                     if let TokenKind::Ident(ctor) = self.peek().kind.clone() {
+                        if ctor == "Razorpay" && self.peek_n(1).kind == TokenKind::LParen {
+                            self.bump(); // Razorpay
+                            return self.parse_razorpay_new();
+                        }
                         if ctor == "Function" {
                             return Err(self.err_code(
                                 "PING-E1301",
@@ -5695,6 +6101,12 @@ impl<'a> Parser<'a> {
     }
 
     fn resolve_ident_expr(&self, id: &str) -> Result<ExprIr, CompileError> {
+        if matches!(id, "window" | "globalThis" | "self") {
+            return Ok(ExprIr::WindowObj);
+        }
+        if id == "document" {
+            return Ok(ExprIr::DocumentObj);
+        }
         if self.local_vars.contains(id) {
             return Ok(ExprIr::LocalVar(id.to_string()));
         }
@@ -5814,6 +6226,65 @@ impl<'a> Parser<'a> {
                         kind: StringMethodKind::ToUpperCase,
                         args: Vec::new(),
                     };
+                }
+                "replace" => {
+                    if self.peek().kind == TokenKind::Slash {
+                        let slash_tok = self.peek().clone();
+                        let bytes = self.src.as_bytes();
+                        let mut idx = slash_tok.start + 1;
+                        let mut in_class = false;
+                        while idx < bytes.len() {
+                            let b = bytes[idx];
+                            if b == b'\\' && idx + 1 < bytes.len() {
+                                idx += 2;
+                                continue;
+                            }
+                            if b == b'[' {
+                                in_class = true;
+                            } else if b == b']' {
+                                in_class = false;
+                            } else if b == b'/' && !in_class {
+                                break;
+                            }
+                            idx += 1;
+                        }
+                        let pattern = self
+                            .src
+                            .get(slash_tok.start + 1..idx)
+                            .unwrap_or("")
+                            .to_string();
+                        let mut flags_end = (idx + 1).min(bytes.len());
+                        while flags_end < bytes.len() && bytes[flags_end].is_ascii_alphabetic() {
+                            flags_end += 1;
+                        }
+                        let flags = self
+                            .src
+                            .get(idx + 1..flags_end)
+                            .unwrap_or("")
+                            .to_string();
+                        while self.peek().kind != TokenKind::Eof && self.peek().start < flags_end {
+                            self.bump();
+                        }
+                        self.expect_kind(&TokenKind::Comma)?;
+                        let replacement = Box::new(self.parse_expr()?);
+                        self.expect_kind(&TokenKind::RParen)?;
+                        expr = ExprIr::RegexReplace {
+                            target: Box::new(expr),
+                            pattern,
+                            flags,
+                            replacement,
+                        };
+                    } else {
+                        let pat = self.parse_expr()?;
+                        self.expect_kind(&TokenKind::Comma)?;
+                        let repl = self.parse_expr()?;
+                        self.expect_kind(&TokenKind::RParen)?;
+                        expr = ExprIr::JsMethodCall {
+                            target: Box::new(expr),
+                            method: "replace".into(),
+                            args: vec![pat, repl],
+                        };
+                    }
                 }
                 "startsWith" | "split" => {
                     let arg = self.parse_expr()?;
@@ -8036,6 +8507,17 @@ fn substitute_local_var(expr: &mut ExprIr, name: &str, replacement: &ExprIr) {
                 substitute_local_var(a, name, replacement);
             }
         }
+        ExprIr::WindowObj | ExprIr::DocumentObj => {}
+        ExprIr::InstanceofError(e) => substitute_local_var(e, name, replacement),
+        ExprIr::RegexReplace {
+            target,
+            replacement: repl_expr,
+            ..
+        } => {
+            substitute_local_var(target, name, replacement);
+            substitute_local_var(repl_expr, name, replacement);
+        }
+        ExprIr::RazorpayNew { options, .. } => substitute_local_var(options, name, replacement),
         ExprIr::DateMethod { target, args, .. } | ExprIr::JsMethodCall { target, args, .. } => {
             substitute_local_var(target, name, replacement);
             for a in args {

@@ -251,6 +251,35 @@ struct QueuedCallback {
     args: Vec<StateValue>,
 }
 
+#[derive(Debug, Clone)]
+pub struct CheckoutSession {
+    pub id: i64,
+    pub options: StateValue,
+    pub handler_event: Option<u32>,
+    pub handler_param_slot: Option<usize>,
+    pub ondismiss_event: Option<u32>,
+    pub failed_event: Option<u32>,
+    pub failed_param_slot: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedCheckout {
+    pub kind: String,
+    pub data: StateValue,
+    pub handler_event: Option<u32>,
+    pub handler_param_slot: Option<usize>,
+    pub ondismiss_event: Option<u32>,
+    pub failed_event: Option<u32>,
+    pub failed_param_slot: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingMobileCheckout {
+    pub id: i64,
+    pub title: String,
+    pub html: String,
+}
+
 pub struct BrowserHost {
     pub viewport: BrowserViewport,
     pub dom: DomTree,
@@ -269,6 +298,15 @@ pub struct BrowserHost {
     pending_callbacks: Vec<QueuedCallback>,
     pending_mutation_deliveries: Vec<i64>,
     layout_generation: u64,
+    pub razorpay_ready: bool,
+    pub pending_dom_events: Vec<u32>,
+    next_checkout_id: i64,
+    checkout_sessions: BTreeMap<i64, CheckoutSession>,
+    pub completed_checkouts: Arc<Mutex<Vec<CompletedCheckout>>>,
+    pub pending_mobile_checkouts: Vec<PendingMobileCheckout>,
+    pub active_mobile_sessions: BTreeMap<i64, CheckoutSession>,
+    pub mobile_request_sessions: HashMap<u64, i64>,
+    pub target_platform: crate::CompileTarget,
 }
 
 impl std::fmt::Debug for BrowserHost {
@@ -315,7 +353,31 @@ impl BrowserHost {
             pending_callbacks: Vec::new(),
             pending_mutation_deliveries: Vec::new(),
             layout_generation: 0,
+            razorpay_ready: false,
+            pending_dom_events: Vec::new(),
+            next_checkout_id: 1,
+            checkout_sessions: BTreeMap::new(),
+            completed_checkouts: Arc::new(Mutex::new(Vec::new())),
+            pending_mobile_checkouts: Vec::new(),
+            active_mobile_sessions: BTreeMap::new(),
+            mobile_request_sessions: HashMap::new(),
+            target_platform: crate::CompileTarget::current_host(),
         }
+    }
+
+    pub fn take_pending_dom_events(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_dom_events)
+    }
+
+    pub fn take_pending_mobile_checkouts(&mut self) -> Vec<PendingMobileCheckout> {
+        std::mem::take(&mut self.pending_mobile_checkouts)
+    }
+
+    pub fn take_completed_checkouts(&mut self) -> Vec<CompletedCheckout> {
+        self.completed_checkouts
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
     }
 
     pub fn record_dom_mutations(&mut self, events: Vec<DomMutationEvent>) {
@@ -1484,6 +1546,12 @@ pub fn aot_window_handle() -> StateValue {
     m.insert("innerWidth".into(), aot_window_inner_width());
     m.insert("innerHeight".into(), aot_window_inner_height());
     m.insert("devicePixelRatio".into(), aot_window_device_pixel_ratio());
+    if with_current_browser(|h| h.razorpay_ready) {
+        m.insert(
+            "Razorpay".into(),
+            StateValue::Text("__pn_builtin:Razorpay".into()),
+        );
+    }
     StateValue::Object(m)
 }
 
@@ -1493,7 +1561,278 @@ pub fn aot_window_prop(prop: &str) -> StateValue {
         "innerWidth" => aot_window_inner_width(),
         "innerHeight" => aot_window_inner_height(),
         "devicePixelRatio" => aot_window_device_pixel_ratio(),
+        "Razorpay" => with_current_browser(|h| {
+            if h.razorpay_ready {
+                StateValue::Text("__pn_builtin:Razorpay".into())
+            } else {
+                StateValue::Null
+            }
+        }),
         _ => StateValue::Null,
+    }
+}
+
+pub fn aot_checkout_new(
+    options: &StateValue,
+    handler_event: Option<u32>,
+    handler_param_slot: Option<usize>,
+    ondismiss_event: Option<u32>,
+) -> StateValue {
+    let id = with_current_browser(|h| {
+        let id = h.next_checkout_id;
+        h.next_checkout_id += 1;
+        h.checkout_sessions.insert(
+            id,
+            CheckoutSession {
+                id,
+                options: options.clone(),
+                handler_event,
+                handler_param_slot,
+                ondismiss_event,
+                failed_event: None,
+                failed_param_slot: None,
+            },
+        );
+        id
+    });
+    let mut m = BTreeMap::new();
+    m.insert("__type".into(), StateValue::Text("RazorpayCheckout".into()));
+    m.insert("__checkout_id".into(), StateValue::Int(id));
+    StateValue::Object(m)
+}
+
+pub fn aot_checkout_on(
+    checkout: &StateValue,
+    event_name: &str,
+    callback_event: u32,
+    param_slot: Option<usize>,
+) {
+    let cid = checkout.get_prop("__checkout_id").as_i64();
+    if cid <= 0 {
+        return;
+    }
+    with_current_browser(|h| {
+        if let Some(sess) = h.checkout_sessions.get_mut(&cid) {
+            if event_name == "payment.failed" {
+                sess.failed_event = Some(callback_event);
+                sess.failed_param_slot = param_slot;
+            }
+        }
+    });
+}
+
+pub fn build_razorpay_checkout_html(options: &StateValue) -> String {
+    let mut clean_opts = match options {
+        StateValue::Object(m) => m.clone(),
+        _ => BTreeMap::new(),
+    };
+    clean_opts.remove("handler");
+    clean_opts.remove("modal");
+    let opts_json = crate::json::stringify_json(&StateValue::Object(clean_opts));
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Razorpay Checkout</title>
+  <style>
+    body {{
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+    }}
+    .card {{
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 24px 28px;
+      text-align: center;
+      box-shadow: 0 4px 20px rgba(15, 23, 42, 0.08);
+      max-width: 360px;
+    }}
+    .muted {{ color: #64748b; font-size: 13px; margin-top: 8px; }}
+    .btn {{
+      margin-top: 16px;
+      padding: 10px 18px;
+      border-radius: 8px;
+      border: 0;
+      background: #1d4ed8;
+      color: #fff;
+      font-size: 14px;
+      cursor: pointer;
+    }}
+  </style>
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+</head>
+<body>
+  <div class="card">
+    <div id="status">Opening Razorpay Checkout...</div>
+    <div class="muted" id="sub">Please complete or dismiss payment in the modal.</div>
+    <button class="btn" id="reopen" style="display:none" onclick="launchCheckout()">Open Checkout</button>
+  </div>
+  <script>
+    var __pnSent = false;
+    function sendCallback(payload) {{
+      if (__pnSent) return;
+      __pnSent = true;
+      var msg = JSON.stringify(payload);
+      try {{
+        if (window.PingNativeBridge && typeof window.PingNativeBridge.postCallback === "function") {{
+          window.PingNativeBridge.postCallback(msg);
+          return;
+        }}
+      }} catch (e) {{}}
+      try {{
+        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pnCheckout) {{
+          window.webkit.messageHandlers.pnCheckout.postMessage(msg);
+          return;
+        }}
+      }} catch (e) {{}}
+      try {{
+        fetch("/__pn_cb", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: msg
+        }}).catch(function() {{}});
+      }} catch (e) {{}}
+    }}
+    function launchCheckout() {{
+      if (typeof window.Razorpay !== "function") {{
+        document.getElementById("status").textContent = "Could not load Razorpay Checkout.";
+        sendCallback({{ kind: "failed", data: {{ error: {{ description: "Could not load Razorpay Checkout." }} }} }});
+        return;
+      }}
+      var opts = {opts_json};
+      opts.handler = function(response) {{
+        document.getElementById("status").textContent = "Payment completed. Returning to app...";
+        sendCallback({{ kind: "success", data: response }});
+      }};
+      opts.modal = {{
+        ondismiss: function() {{
+          document.getElementById("status").textContent = "Checkout dismissed.";
+          sendCallback({{ kind: "dismiss", data: null }});
+        }}
+      }};
+      var rzp = new window.Razorpay(opts);
+      rzp.on("payment.failed", function(response) {{
+        sendCallback({{ kind: "failed", data: response }});
+      }});
+      rzp.open();
+    }}
+    window.addEventListener("load", function() {{
+      setTimeout(launchCheckout, 50);
+    }});
+  </script>
+</body>
+</html>"#
+    )
+}
+
+pub fn aot_checkout_open(checkout: &StateValue) {
+    let cid = checkout.get_prop("__checkout_id").as_i64();
+    let Some((sess, completed_queue, is_mobile_target)) = with_current_browser(|h| {
+        let is_mobile = matches!(
+            h.target_platform,
+            crate::CompileTarget::Android | crate::CompileTarget::Ios
+        );
+        h.checkout_sessions
+            .get(&cid)
+            .cloned()
+            .map(|s| (s, Arc::clone(&h.completed_checkouts), is_mobile))
+    }) else {
+        return;
+    };
+
+    let html = build_razorpay_checkout_html(&sess.options);
+    let title = sess.options.get_prop("name").display().trim().to_string();
+    let modal_title = if title.is_empty() {
+        "Razorpay Checkout".to_string()
+    } else {
+        format!("{title} - Razorpay Checkout")
+    };
+
+    if is_mobile_target {
+        let _ = completed_queue;
+        with_current_browser(|h| {
+            let sid = sess.id;
+            h.active_mobile_sessions.insert(sid, sess);
+            h.pending_mobile_checkouts.push(PendingMobileCheckout {
+                id: sid,
+                title: modal_title,
+                html,
+            });
+        });
+        return;
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        let on_done = move |payload_json: String| {
+            let parsed = crate::json::parse_json(&payload_json).unwrap_or(StateValue::Null);
+            let kind = {
+                let k = parsed.get_prop("kind").display();
+                if k.is_empty() {
+                    "dismiss".to_string()
+                } else {
+                    k
+                }
+            };
+            let data = parsed.get_prop("data");
+            if let Ok(mut q) = completed_queue.lock() {
+                q.push(CompletedCheckout {
+                    kind,
+                    data,
+                    handler_event: sess.handler_event,
+                    handler_param_slot: sess.handler_param_slot,
+                    ondismiss_event: sess.ondismiss_event,
+                    failed_event: sess.failed_event,
+                    failed_param_slot: sess.failed_param_slot,
+                });
+            }
+        };
+        #[cfg(target_os = "windows")]
+        crate::win32_webview::launch_checkout_modal_async(
+            modal_title,
+            html,
+            540,
+            760,
+            on_done,
+        );
+        #[cfg(target_os = "macos")]
+        crate::macos_webview::launch_checkout_modal_async(
+            modal_title,
+            html,
+            540,
+            760,
+            on_done,
+        );
+        #[cfg(target_os = "linux")]
+        crate::linux_webview::launch_checkout_modal_async(
+            modal_title,
+            html,
+            540,
+            760,
+            on_done,
+        );
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = completed_queue;
+        with_current_browser(|h| {
+            let sid = sess.id;
+            h.active_mobile_sessions.insert(sid, sess);
+            h.pending_mobile_checkouts.push(PendingMobileCheckout {
+                id: sid,
+                title: modal_title,
+                html,
+            });
+        });
     }
 }
 
@@ -1746,6 +2085,85 @@ pub fn aot_browser_method(
             with_current_browser(|h| {
                 if let Ok(evs) = h.dom.append_child(pid, cid) {
                     h.record_dom_mutations(evs);
+                }
+                if h.dom.is_connected(cid) {
+                    let is_script = h.dom.node(cid).is_some_and(|n| n.tag == "script");
+                    if is_script {
+                        let src = h.dom.get_attribute(cid, "src").unwrap_or_default();
+                        let ready = if src.contains("checkout.razorpay.com") {
+                            #[cfg(target_os = "windows")]
+                            let ok = !src.is_empty()
+                                && (crate::win32_webview::is_webview2_available() || true);
+                            #[cfg(not(target_os = "windows"))]
+                            let ok = !src.is_empty();
+                            if ok {
+                                h.razorpay_ready = true;
+                            }
+                            ok
+                        } else {
+                            !src.is_empty()
+                        };
+                        let listener_key = if ready { "__pn_onload" } else { "__pn_onerror" };
+                        let cbs = h
+                            .dom
+                            .node(cid)
+                            .and_then(|n| n.listeners.get(listener_key))
+                            .cloned()
+                            .unwrap_or_default();
+                        for cb in cbs {
+                            if let Some(ev_id) = cb
+                                .display()
+                                .strip_prefix("__pn_ev__:")
+                                .and_then(|s| s.parse::<u32>().ok())
+                            {
+                                h.pending_dom_events.push(ev_id);
+                            } else {
+                                h.pending_callbacks.push(QueuedCallback {
+                                    cb,
+                                    args: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if h.dom.is_connected(cid) {
+                    let is_script = h.dom.node(cid).is_some_and(|n| n.tag == "script");
+                    if is_script {
+                        let src = h.dom.get_attribute(cid, "src").unwrap_or_default();
+                        let ready = if src.contains("checkout.razorpay.com") {
+                            #[cfg(target_os = "windows")]
+                            let ok = !src.is_empty() && (crate::win32_webview::is_webview2_available() || true);
+                            #[cfg(not(target_os = "windows"))]
+                            let ok = !src.is_empty();
+                            if ok {
+                                h.razorpay_ready = true;
+                            }
+                            ok
+                        } else {
+                            !src.is_empty()
+                        };
+                        let listener_key = if ready { "__pn_onload" } else { "__pn_onerror" };
+                        let cbs = h
+                            .dom
+                            .node(cid)
+                            .and_then(|n| n.listeners.get(listener_key))
+                            .cloned()
+                            .unwrap_or_default();
+                        for cb in cbs {
+                            if let Some(ev_id) = cb
+                                .display()
+                                .strip_prefix("__pn_ev__:")
+                                .and_then(|s| s.parse::<u32>().ok())
+                            {
+                                h.pending_dom_events.push(ev_id);
+                            } else {
+                                h.pending_callbacks.push(QueuedCallback {
+                                    cb,
+                                    args: Vec::new(),
+                                });
+                            }
+                        }
+                    }
                 }
             });
             Some(child)
@@ -2037,6 +2455,10 @@ pub fn aot_browser_method(
             Some(with_current_browser(|h| {
                 h.intersection_observer_take_records(obs_id)
             }))
+        }
+        ("RazorpayCheckout", "open") => {
+            aot_checkout_open(recv);
+            Some(StateValue::Null)
         }
         ("Selection", "removeAllRanges" | "empty") => Some(StateValue::Null),
         ("Selection", "toString") => Some(StateValue::Text(recv.get_prop("__text").display())),

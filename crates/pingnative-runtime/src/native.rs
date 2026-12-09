@@ -189,6 +189,12 @@ impl NativeRuntime {
         &self.pending_calls
     }
 
+    pub fn in_flight_entry(&self, request_id: u64) -> Option<(String, String)> {
+        self.in_flight
+            .get(&request_id)
+            .map(|e| (e.module.clone(), e.method.clone()))
+    }
+
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
     }
@@ -441,8 +447,10 @@ impl NativeRuntime {
             self.last_error = Some(err_msg.clone());
             self.last_status = format!("{}.{}:error", entry.module, entry.method);
             let final_err_val = if entry.module == "fetch"
-                && entry.method == "axios"
-                && matches!(&value, StateValue::Object(m) if m.contains_key("isAxiosError"))
+                && ((entry.method == "axios"
+                    && matches!(&value, StateValue::Object(m) if m.contains_key("isAxiosError")))
+                    || (entry.method == "response"
+                        && matches!(&value, StateValue::Object(m) if m.get("__type").is_some_and(|v| v.display() == "Error"))))
             {
                 value
             } else {
@@ -1844,6 +1852,7 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "preferences"
                 | "cache"
                 | "fetch"
+                | "webview"
                 | "secureStorage"
                 | "keystore"
         ),
@@ -1884,6 +1893,7 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "preferences"
                 | "cache"
                 | "fetch"
+                | "webview"
                 | "secureStorage"
                 | "keychain"
         ),
@@ -1910,6 +1920,7 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "preferences"
                 | "cache"
                 | "fetch"
+                | "webview"
                 | "secureStorage"
         ),
         CompileTarget::Web => matches!(
@@ -2007,6 +2018,7 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "preferences"
                 | "cache"
                 | "fetch"
+                | "webview"
                 | "secureStorage"
                 | "keychain"
         ),
@@ -2037,6 +2049,7 @@ pub fn is_module_implemented(target: CompileTarget, module: &str) -> bool {
                 | "preferences"
                 | "cache"
                 | "fetch"
+                | "webview"
                 | "secureStorage"
                 | "keystore"
         ),
@@ -2416,12 +2429,12 @@ pub fn get_module_capabilities(target: CompileTarget, module: &str) -> NativeCap
         | "clipboard" | "printer" | "filePicker" | "dragAndDrop" | "keyboard" | "gamepad"
         | "device" | "deviceInfo" | "cache" | "crypto" | "permissions" | "app" | "appLifecycle"
         | "dialog" | "toast" | "network" | "systemTheme" | "deepLinks" | "fileDownloader"
-        | "fileUploader" | "fullscreen" | "window" | "fetch" => match target {
-            T::Android => (S::Supported, "Android HttpURLConnection / SDK"),
-            T::Ios => (S::Supported, "Apple URLSession / Foundation"),
-            T::Windows => (S::Supported, "Win32 / HTTP TCP Client"),
-            T::MacOS => (S::Supported, "AppKit / Foundation"),
-            T::Linux => (S::Supported, "D-Bus / GTK / XDG"),
+        | "fileUploader" | "fullscreen" | "window" | "fetch" | "webview" => match target {
+            T::Android => (S::Supported, "Android HttpURLConnection / WebView / SDK"),
+            T::Ios => (S::Supported, "Apple URLSession / WKWebView / Foundation"),
+            T::Windows => (S::Supported, "Win32 / Edge WebView2 / HTTP TCP Client"),
+            T::MacOS => (S::Supported, "AppKit / WKWebView / Foundation"),
+            T::Linux => (S::Supported, "D-Bus / GTK / WebKitGTK / XDG"),
             T::Web => (S::Limited, "Browser Web APIs"),
         },
         "photoLibrary" | "mediaSession" | "screenCapture" | "contacts" | "phone" | "sms"
@@ -2664,14 +2677,33 @@ pub fn http_fetch_detailed(arg: &str) -> Result<HttpResponseDetails, String> {
     }
 
     let timeout = Duration::from_millis(spec.timeout_ms.max(100));
-    let addr = (host, port)
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("HARDWARE_ERROR: DNS lookup failed for {host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("HARDWARE_ERROR: No address found for {host}"))?;
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("HARDWARE_ERROR: No address found for {host}"));
+    }
 
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("TIMEOUT: Connect to {host_port} failed: {e}"))?;
+    let mut stream = None;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        let err = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "connection failed".to_string());
+        format!("TIMEOUT: Connect to {host_port} failed: {err}")
+    })?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 

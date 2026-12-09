@@ -538,14 +538,37 @@ if (errs.length > 0) {
         }
     }
 
-    // Fallback to local node_modules/.bin/tsc --noEmit when present
-    let local_tsc = app_dir.join("node_modules").join(".bin").join("tsc");
-    if local_tsc.is_file() {
-        let out = Command::new(local_tsc)
-            .args(["--noEmit", "-p"])
-            .arg(app_dir.join("tsconfig.json"))
-            .output()
-            .map_err(|e| e.to_string())?;
+    // Fallback to local typescript/bin/tsc via node (cross-platform) or .bin/tsc
+    let node_tsc = app_dir
+        .join("node_modules")
+        .join("typescript")
+        .join("bin")
+        .join("tsc");
+    let local_tsc = if cfg!(target_os = "windows") {
+        app_dir.join("node_modules").join(".bin").join("tsc.cmd")
+    } else {
+        app_dir.join("node_modules").join(".bin").join("tsc")
+    };
+    let out_res = if node_tsc.is_file() {
+        Some(
+            Command::new("node")
+                .arg(&node_tsc)
+                .args(["--noEmit", "-p"])
+                .arg(app_dir.join("tsconfig.json"))
+                .output(),
+        )
+    } else if local_tsc.is_file() {
+        Some(
+            Command::new(&local_tsc)
+                .args(["--noEmit", "-p"])
+                .arg(app_dir.join("tsconfig.json"))
+                .output(),
+        )
+    } else {
+        None
+    };
+    if let Some(res) = out_res {
+        let out = res.map_err(|e| e.to_string())?;
         if !out.status.success() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);

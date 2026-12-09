@@ -1,14 +1,22 @@
 //! PingRuntime: Zero-JS-engine reactive state and RenderNode tree runtime.
 
 pub mod browser;
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub mod checkout_server;
 pub mod dom;
 pub mod json;
+#[cfg(target_os = "linux")]
+pub mod linux_webview;
+#[cfg(target_os = "macos")]
+pub mod macos_webview;
 pub mod native;
 pub mod os;
 pub mod security;
 pub mod socketio;
 pub mod stor;
 pub mod web_apis;
+#[cfg(target_os = "windows")]
+pub mod win32_webview;
 
 use std::collections::BTreeMap;
 
@@ -566,6 +574,48 @@ impl StateStore {
                             }
                         }
                     }
+                } else if method == "response" {
+                    match native::http_fetch_detailed(arg) {
+                        Ok(resp) => {
+                            let body_text = String::from_utf8_lossy(&resp.body).into_owned();
+                            let parsed_data =
+                                json::parse_json(&body_text).unwrap_or(StateValue::Null);
+                            let mut obj = BTreeMap::new();
+                            obj.insert("__type".into(), StateValue::Text("Response".into()));
+                            obj.insert("ok".into(), StateValue::Bool(resp.status < 400));
+                            obj.insert("status".into(), StateValue::Int(resp.status as i64));
+                            obj.insert("statusText".into(), StateValue::Text(resp.status_text));
+                            obj.insert("body".into(), StateValue::Text(body_text));
+                            obj.insert("data".into(), parsed_data);
+                            let resp_val = StateValue::Object(obj);
+                            if let Some((Some(slot), res_ev, val)) =
+                                self.native.resolve_async_full(req_id, true, resp_val, None)
+                            {
+                                self.set(slot, val);
+                                if let Some(ev) = res_ev {
+                                    self.native.push_deferred_event(ev);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let mut err_obj = BTreeMap::new();
+                            err_obj.insert("__type".into(), StateValue::Text("Error".into()));
+                            err_obj.insert("message".into(), StateValue::Text(e.clone()));
+                            if let Some((Some(slot), Some(rej_ev), val)) =
+                                self.native.resolve_async_full(
+                                    req_id,
+                                    false,
+                                    StateValue::Object(err_obj),
+                                    Some(e.clone()),
+                                )
+                            {
+                                self.set(slot, val);
+                                self.native.push_deferred_event(rej_ev);
+                            } else {
+                                self.native.last_error = Some(e);
+                            }
+                        }
+                    }
                 } else {
                     match http_fetch_arg(arg) {
                         Ok(body) => {
@@ -624,7 +674,100 @@ impl StateStore {
         value_text: &str,
         error: Option<&str>,
     ) -> (bool, Option<EventId>) {
-        let val = if ok && (value_text.starts_with('{') || value_text.starts_with('[')) {
+        let entry_meta = self.native.in_flight_entry(request_id);
+        if let Some((ref mod_name, ref fn_name)) = entry_meta {
+            if mod_name == "webview" && fn_name == "openCheckoutModal" {
+                let _ = self.native.resolve_async_full(
+                    request_id,
+                    ok,
+                    StateValue::Null,
+                    error.map(str::to_string),
+                );
+                let parsed = json::parse_json(value_text).unwrap_or(StateValue::Null);
+                let kind = if !ok {
+                    "failed".to_string()
+                } else {
+                    let k = parsed.get_prop("kind").display();
+                    if k.is_empty() {
+                        "dismiss".to_string()
+                    } else {
+                        k
+                    }
+                };
+                let data = if !ok {
+                    let mut err_obj = BTreeMap::new();
+                    let mut inner = BTreeMap::new();
+                    inner.insert(
+                        "description".into(),
+                        StateValue::Text(
+                            error
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Payment checkout failed.")
+                                .to_string(),
+                        ),
+                    );
+                    err_obj.insert("error".into(), StateValue::Object(inner));
+                    StateValue::Object(err_obj)
+                } else {
+                    parsed.get_prop("data")
+                };
+                if let Ok(mut b) = self.browser.lock() {
+                    if let Some(cid) = b.mobile_request_sessions.remove(&request_id) {
+                        if let Some(sess) = b.active_mobile_sessions.remove(&cid) {
+                            if let Ok(mut q) = b.completed_checkouts.lock() {
+                                q.push(browser::CompletedCheckout {
+                                    kind,
+                                    data,
+                                    handler_event: sess.handler_event,
+                                    handler_param_slot: sess.handler_param_slot,
+                                    ondismiss_event: sess.ondismiss_event,
+                                    failed_event: sess.failed_event,
+                                    failed_param_slot: sess.failed_param_slot,
+                                });
+                            }
+                        }
+                    }
+                }
+                self.dirty = true;
+                return (true, None);
+            }
+        }
+
+        let is_fetch_response = matches!(
+            entry_meta.as_ref(),
+            Some((m, f)) if m == "fetch" && f == "response"
+        );
+        let val = if is_fetch_response {
+            if !ok {
+                let mut err_obj = BTreeMap::new();
+                err_obj.insert("__type".into(), StateValue::Text("Error".into()));
+                err_obj.insert(
+                    "message".into(),
+                    StateValue::Text(
+                        error
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(value_text)
+                            .to_string(),
+                    ),
+                );
+                StateValue::Object(err_obj)
+            } else {
+                let parsed = json::parse_json(value_text)
+                    .unwrap_or_else(|_| StateValue::Text(value_text.to_string()));
+                if parsed.get_prop("__type").display() == "Response" {
+                    parsed
+                } else {
+                    let mut obj = BTreeMap::new();
+                    obj.insert("__type".into(), StateValue::Text("Response".into()));
+                    obj.insert("ok".into(), StateValue::Bool(true));
+                    obj.insert("status".into(), StateValue::Int(200));
+                    obj.insert("statusText".into(), StateValue::Text("OK".into()));
+                    obj.insert("body".into(), StateValue::Text(value_text.to_string()));
+                    obj.insert("data".into(), parsed);
+                    StateValue::Object(obj)
+                }
+            }
+        } else if ok && (value_text.starts_with('{') || value_text.starts_with('[')) {
             json::parse_json(value_text)
                 .unwrap_or_else(|_| StateValue::Text(value_text.to_string()))
         } else {
@@ -1169,9 +1312,86 @@ impl<A: NativeApp> RuntimeHost<A> {
         count
     }
 
+    fn drain_browser_checkout_queues(&mut self) -> bool {
+        let (mobile_modals, checkouts) = self
+            .state
+            .browser
+            .lock()
+            .map(|mut b| {
+                (
+                    b.take_pending_mobile_checkouts(),
+                    b.take_completed_checkouts(),
+                )
+            })
+            .unwrap_or_default();
+
+        for m in mobile_modals {
+            let mut payload = BTreeMap::new();
+            payload.insert("sessionId".into(), StateValue::Int(m.id));
+            payload.insert("title".into(), StateValue::Text(m.title));
+            payload.insert("html".into(), StateValue::Text(m.html));
+            let arg = json::stringify_json(&StateValue::Object(payload));
+            let req_id = self.state.native.enqueue_async_full(
+                "webview",
+                "openCheckoutModal",
+                &arg,
+                None,
+                None,
+                None,
+            );
+            if let Ok(mut b) = self.state.browser.lock() {
+                b.mobile_request_sessions.insert(req_id, m.id);
+            }
+            self.state.dirty = true;
+        }
+
+        let mut checkout_changed = false;
+        for c in checkouts {
+            checkout_changed = true;
+            match c.kind.as_str() {
+                "success" => {
+                    if let Some(slot) = c.handler_param_slot {
+                        self.state.set(slot, c.data);
+                    }
+                    if let Some(ev) = c.handler_event {
+                        self.state.native.push_deferred_event(ev);
+                    }
+                }
+                "failed" => {
+                    if let Some(slot) = c.failed_param_slot {
+                        self.state.set(slot, c.data);
+                    }
+                    if let Some(ev) = c.failed_event {
+                        self.state.native.push_deferred_event(ev);
+                    }
+                }
+                _ => {
+                    if let Some(ev) = c.ondismiss_event {
+                        self.state.native.push_deferred_event(ev);
+                    }
+                }
+            }
+        }
+        checkout_changed
+    }
+
     pub fn pump_deferred(&mut self) {
+        let _scope =
+            browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
+        let _roots = browser::StateRootsScope::enter(self.state.collect_live_fn_ids());
+        if let Ok(mut b) = self.state.browser.lock() {
+            b.target_platform = self.state.os.target;
+        }
         for _ in 0..32 {
-            let pending = self.state.drain_deferred_events();
+            let _ = self.drain_browser_checkout_queues();
+            let dom_evs = self
+                .state
+                .browser
+                .lock()
+                .map(|mut b| b.take_pending_dom_events())
+                .unwrap_or_default();
+            let mut pending = self.state.drain_deferred_events();
+            pending.extend(dom_evs.into_iter().map(EventId));
             if pending.is_empty() {
                 break;
             }
@@ -1179,6 +1399,7 @@ impl<A: NativeApp> RuntimeHost<A> {
                 self.app.dispatch(ev, &mut self.state);
             }
         }
+        let _ = self.drain_browser_checkout_queues();
     }
 
     pub fn invalidate_tree(&mut self) {
@@ -1204,6 +1425,9 @@ impl<A: NativeApp> RuntimeHost<A> {
         let _scope =
             browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
         let _roots = browser::StateRootsScope::enter(self.state.collect_live_fn_ids());
+        if let Ok(mut b) = self.state.browser.lock() {
+            b.target_platform = self.state.os.target;
+        }
         self.state.begin_batch();
         self.app.dispatch(event, &mut self.state);
         self.pump_deferred();
@@ -1288,7 +1512,20 @@ impl<A: NativeApp> RuntimeHost<A> {
             browser::BrowserContextScope::enter(std::sync::Arc::clone(&self.state.browser));
         let now_ms = browser::monotonic_now_ms();
         let stepped = self.step_frame(now_ms, 16);
-        if self.app.poll_reload(&mut self.state) || stepped {
+        let checkout_changed = self.drain_browser_checkout_queues();
+        let has_dom_evs = self
+            .state
+            .browser
+            .lock()
+            .map(|b| !b.pending_dom_events.is_empty())
+            .unwrap_or(false);
+        if checkout_changed || has_dom_evs {
+            self.pump_deferred();
+            self.app.sync_effects(&mut self.state);
+            self.pump_deferred();
+            self.cached_tree = None;
+        }
+        if self.app.poll_reload(&mut self.state) || stepped || checkout_changed || has_dom_evs {
             self.cached_tree = None;
             return true;
         }

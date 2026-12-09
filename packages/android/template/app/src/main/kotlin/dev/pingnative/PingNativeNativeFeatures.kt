@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -52,8 +53,17 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -373,7 +383,8 @@ object PingNativeNativeFeatures {
                 val (connected, netType) = readNetwork(context)
                 onResult?.invoke(true, if (connected) "connected ($netType)" else "offline", null)
             }
-            "fetch" -> handleFetch(arg, onResult)
+            "fetch" -> handleFetch(method, arg, onResult)
+            "webview" -> handleWebViewModal(context, method, arg, onResult)
             "secureStorage", "keystore" -> handleSecureStorage(context, method, arg, onResult)
             "filesystem" -> handleFilesystem(context, method, arg, onResult)
             "flashlight" -> {
@@ -471,6 +482,7 @@ object PingNativeNativeFeatures {
     }
 
     private fun handleFetch(
+        method: String,
         arg: String,
         onResult: ((ok: Boolean, valueText: String, errorText: String?) -> Unit)?,
     ) {
@@ -529,28 +541,58 @@ object PingNativeNativeFeatures {
                         else -> ""
                     }
                 }
-                val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
-                    requestMethod = httpMethod
-                    connectTimeout = timeoutMs
-                    readTimeout = timeoutMs
-                    var hasContentType = false
-                    for ((k, v) in customHeaders) {
-                        if (k.equals("content-type", ignoreCase = true)) hasContentType = true
-                        setRequestProperty(k, v)
-                    }
-                    if (reqBody.isNotEmpty() && httpMethod != "GET" && httpMethod != "HEAD") {
-                        doOutput = true
-                        if (!hasContentType) {
-                            setRequestProperty("Content-Type", "application/json")
+                fun executeRequest(targetUrl: String): Pair<Int, String> {
+                    val conn = (java.net.URL(targetUrl).openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = httpMethod
+                        connectTimeout = timeoutMs
+                        readTimeout = timeoutMs
+                        var hasContentType = false
+                        for ((k, v) in customHeaders) {
+                            if (k.equals("content-type", ignoreCase = true)) hasContentType = true
+                            setRequestProperty(k, v)
                         }
-                        outputStream.use { it.write(reqBody.toByteArray(Charsets.UTF_8)) }
+                        if (reqBody.isNotEmpty() && httpMethod != "GET" && httpMethod != "HEAD") {
+                            doOutput = true
+                            if (!hasContentType) {
+                                setRequestProperty("Content-Type", "application/json")
+                            }
+                            outputStream.use { it.write(reqBody.toByteArray(Charsets.UTF_8)) }
+                        }
+                    }
+                    val code = conn.responseCode
+                    val stream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                    val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                    conn.disconnect()
+                    return Pair(code, text)
+                }
+
+                val (code, text) = try {
+                    executeRequest(urlStr)
+                } catch (ce: java.net.ConnectException) {
+                    val emuUrl = urlStr
+                        .replace("://localhost:", "://10.0.2.2:")
+                        .replace("://127.0.0.1:", "://10.0.2.2:")
+                    if (emuUrl != urlStr) {
+                        executeRequest(emuUrl)
+                    } else {
+                        throw ce
                     }
                 }
-                val code = conn.responseCode
-                val stream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-                val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-                conn.disconnect()
-                if (code >= 400) {
+                if (method == "response") {
+                    val respObj = JSONObject()
+                        .put("__type", "Response")
+                        .put("ok", code in 200..399)
+                        .put("status", code)
+                        .put("statusText", if (code in 200..399) "OK" else "HTTP $code")
+                        .put("body", text)
+                    val parsedData: Any = try {
+                        org.json.JSONTokener(text.trim()).nextValue() ?: JSONObject.NULL
+                    } catch (_: Exception) {
+                        JSONObject.NULL
+                    }
+                    respObj.put("data", parsedData)
+                    onResult?.invoke(true, respObj.toString(), null)
+                } else if (code >= 400) {
                     onResult?.invoke(false, "", "HTTP $code: $text")
                 } else {
                     onResult?.invoke(true, text, null)
@@ -1377,6 +1419,128 @@ object PingNativeNativeFeatures {
             }
         } catch (e: Exception) {
             onResult?.invoke(false, "", "HARDWARE_ERROR: Android Keystore failed (${e.message})")
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun handleWebViewModal(
+        context: Context,
+        method: String,
+        arg: String,
+        onResult: ((ok: Boolean, valueText: String, errorText: String?) -> Unit)?,
+    ) {
+        if (method != "openCheckoutModal") {
+            onResult?.invoke(false, "", "UNSUPPORTED: Unknown webview.$method")
+            return
+        }
+        val act = context as? Activity
+        if (act == null || act.isFinishing || act.isDestroyed) {
+            onResult?.invoke(false, "", "UNAVAILABLE: Active Android Activity required for WebView modal")
+            return
+        }
+        val (title, html) = try {
+            val obj = JSONObject(arg)
+            Pair(
+                obj.optString("title", "Checkout"),
+                obj.optString("html", ""),
+            )
+        } catch (e: Exception) {
+            onResult?.invoke(false, "", "INVALID_ARGUMENT: Invalid webview modal payload (${e.message})")
+            return
+        }
+        if (html.isEmpty()) {
+            onResult?.invoke(false, "", "INVALID_ARGUMENT: Empty checkout HTML")
+            return
+        }
+        mainHandler.post {
+            val sent = AtomicBoolean(false)
+            var dialogRef: Dialog? = null
+            var webViewRef: WebView? = null
+            fun finish(ok: Boolean, payload: String, err: String?) {
+                if (!sent.compareAndSet(false, true)) return
+                mainHandler.post {
+                    try {
+                        dialogRef?.dismiss()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        webViewRef?.stopLoading()
+                        webViewRef?.destroy()
+                    } catch (_: Exception) {
+                    }
+                    onResult?.invoke(ok, payload, err)
+                }
+            }
+
+            try {
+                val dialog = Dialog(act, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen)
+                dialogRef = dialog
+
+                val root = LinearLayout(act).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    setBackgroundColor(android.graphics.Color.WHITE)
+                }
+
+                val header = LinearLayout(act).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setBackgroundColor(android.graphics.Color.parseColor("#0F172A"))
+                    setPadding(32, 20, 20, 20)
+                }
+                val titleView = TextView(act).apply {
+                    text = title
+                    setTextColor(android.graphics.Color.WHITE)
+                    textSize = 15f
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val closeBtn = Button(act).apply {
+                    text = "Close"
+                    setTextColor(android.graphics.Color.WHITE)
+                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                    setOnClickListener {
+                        finish(true, """{"kind":"dismiss"}""", null)
+                    }
+                }
+                header.addView(titleView)
+                header.addView(closeBtn)
+
+                val wv = WebView(act).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f,
+                    )
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.javaScriptCanOpenWindowsAutomatically = true
+                    webViewClient = WebViewClient()
+                    webChromeClient = WebChromeClient()
+                }
+                webViewRef = wv
+
+                class PnBridge {
+                    @JavascriptInterface
+                    fun postCallback(payloadJson: String) {
+                        finish(true, payloadJson, null)
+                    }
+                }
+                wv.addJavascriptInterface(PnBridge(), "PingNativeBridge")
+
+                root.addView(header)
+                root.addView(wv)
+                dialog.setContentView(root)
+                dialog.setOnDismissListener {
+                    finish(true, """{"kind":"dismiss"}""", null)
+                }
+                dialog.show()
+                wv.loadDataWithBaseURL("http://127.0.0.1/", html, "text/html", "utf-8", null)
+            } catch (e: Exception) {
+                finish(false, "", "HARDWARE_ERROR: Android WebView failed (${e.message})")
+            }
         }
     }
 }

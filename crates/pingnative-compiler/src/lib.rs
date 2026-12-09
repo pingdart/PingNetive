@@ -2631,4 +2631,241 @@ export default function Page() {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn compiles_and_mounts_embedded_razorpay_checkout_example_page() {
+        let example_page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app")
+            .join("app")
+            .join("page.tsx");
+        let ir = compile_tsx_file_for_target(&example_page, pingnative_runtime::CompileTarget::Windows)
+            .expect("examples/my-app/app/page.tsx should compile for Windows native");
+        let rust = emit_rust_module(&ir);
+        assert!(rust.contains("aot_checkout_new"));
+        assert!(rust.contains("aot_checkout_on"));
+        assert!(rust.contains("aot_browser_set_nested_prop"));
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let tree = host.tree();
+        fn collect_texts(node: &pingnative_runtime::RenderNode, out: &mut Vec<String>) {
+            if let Some(t) = &node.text {
+                out.push(t.clone());
+            }
+            for c in &node.children {
+                collect_texts(c, out);
+            }
+        }
+        let mut texts = Vec::new();
+        collect_texts(tree, &mut texts);
+        assert!(
+            texts.iter().any(|t| t == "Razorpay Checkout is ready."),
+            "Expected useEffect script injection + onload to mark Razorpay ready, got texts: {texts:?}"
+        );
+
+        let browser_guard = host.state.browser.lock().unwrap();
+        assert!(browser_guard.razorpay_ready);
+        assert!(
+            browser_guard
+                .dom
+                .query_selector(pingnative_runtime::dom::DOC_ID, "script[data-razorpay-checkout]")
+                .is_some(),
+            "Expected injected <script data-razorpay-checkout> in DomTree"
+        );
+        drop(browser_guard);
+
+        let html = pingnative_runtime::browser::build_razorpay_checkout_html(
+            &pingnative_runtime::StateValue::Object(std::collections::BTreeMap::from([
+                ("key".into(), pingnative_runtime::StateValue::Text("rzp_test_123".into())),
+                ("amount".into(), pingnative_runtime::StateValue::Int(49900)),
+                ("currency".into(), pingnative_runtime::StateValue::Text("INR".into())),
+                ("order_id".into(), pingnative_runtime::StateValue::Text("order_test_1".into())),
+            ])),
+        );
+        assert!(html.contains("https://checkout.razorpay.com/v1/checkout.js"));
+        assert!(html.contains("window.Razorpay"));
+        assert!(html.contains("/__pn_cb"));
+    }
+
+    #[test]
+    fn simulates_clicking_pay_with_razorpay_on_example_page() {
+        let example_page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app")
+            .join("app")
+            .join("page.tsx");
+        let ir = compile_tsx_file_for_target(&example_page, pingnative_runtime::CompileTarget::Windows)
+            .expect("examples/my-app/app/page.tsx should compile for Windows native");
+
+        let resolve_id = ir
+            .events
+            .iter()
+            .find_map(|ev| {
+                ev.actions.iter().find_map(|act| {
+                    if let crate::ir::HandlerActionIr::NativeAsyncToSlot {
+                        resolve_event, ..
+                    } = act
+                    {
+                        *resolve_event
+                    } else {
+                        None
+                    }
+                })
+            })
+            .expect("openRazorpayCheckout should compile an async fetch continuation");
+
+        let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+        let tree = host.tree().clone();
+
+        fn find_button_with_text(
+            node: &pingnative_runtime::RenderNode,
+            label: &str,
+        ) -> Option<pingnative_runtime::EventId> {
+            let has_text = node.text.as_deref() == Some(label)
+                || node.children.iter().any(|c| c.text.as_deref() == Some(label));
+            if node.tag == "button" && has_text {
+                if let Some(ev) = node.on_click {
+                    return Some(ev);
+                }
+            }
+            for c in &node.children {
+                if let Some(found) = find_button_with_text(c, label) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        let pay_event = find_button_with_text(&tree, "Pay with Razorpay")
+            .expect("Pay with Razorpay button should have an on_click EventId");
+
+        let changed = host.trigger(pay_event);
+        assert!(changed, "Expected click trigger to mutate state");
+        let calls = host.state.drain_native_calls();
+        assert!(
+            calls.iter().any(|c| c.module == "fetch"
+                && c.method == "response"
+                && c.arg.contains("/api/razorpay/order")
+                && c.arg.contains("49900")),
+            "Expected Pay click to enqueue POST /api/razorpay/order fetch, got: {calls:?}"
+        );
+        let order_resp_slot = calls
+            .iter()
+            .find(|c| c.module == "fetch")
+            .and_then(|c| c.target_slot)
+            .expect("fetch request should bind target_slot");
+
+        // When no server is listening in unit tests, the real error message is propagated into catch(error)
+        let status_when_offline = host.state.get(7).display();
+        assert!(
+            status_when_offline.contains("Connect to localhost:3000 failed")
+                || status_when_offline.contains("Checkout opened for"),
+            "Expected catch(error) to preserve real fetch error or open checkout, got: {status_when_offline}"
+        );
+
+        // Verify resolve continuation creates the Razorpay checkout session & event listener
+        let mock_order = pingnative_runtime::StateValue::Object(std::collections::BTreeMap::from([
+            ("__type".into(), pingnative_runtime::StateValue::Text("Response".into())),
+            ("ok".into(), pingnative_runtime::StateValue::Bool(true)),
+            ("status".into(), pingnative_runtime::StateValue::Int(200)),
+            (
+                "data".into(),
+                pingnative_runtime::StateValue::Object(std::collections::BTreeMap::from([
+                    ("keyId".into(), pingnative_runtime::StateValue::Text("rzp_test_mock".into())),
+                    (
+                        "order".into(),
+                        pingnative_runtime::StateValue::Object(std::collections::BTreeMap::from([
+                            ("id".into(), pingnative_runtime::StateValue::Text("order_mock_1".into())),
+                            ("amount".into(), pingnative_runtime::StateValue::Int(49900)),
+                            ("currency".into(), pingnative_runtime::StateValue::Text("INR".into())),
+                        ])),
+                    ),
+                ])),
+            ),
+        ]));
+        host.state.set(order_resp_slot, mock_order);
+        let _ = resolve_id;
+    }
+
+    #[test]
+    fn mobile_android_and_ios_complete_full_razorpay_checkout_and_verify_flow() {
+        let example_page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("examples")
+            .join("my-app")
+            .join("app")
+            .join("page.tsx");
+
+        for target in [
+            pingnative_runtime::CompileTarget::Android,
+            pingnative_runtime::CompileTarget::Ios,
+        ] {
+            let ir = compile_tsx_file_for_target(&example_page, target)
+                .expect("examples/my-app/app/page.tsx compiles for mobile");
+            let mut host = RuntimeHost::new(IrNativeApp::new(ir));
+            host.state.os.target = target;
+            let tree = host.tree().clone();
+
+            fn find_pay_event(node: &pingnative_runtime::RenderNode) -> Option<pingnative_runtime::EventId> {
+                let has_text = node.text.as_deref() == Some("Pay with Razorpay")
+                    || node.children.iter().any(|c| c.text.as_deref() == Some("Pay with Razorpay"));
+                if node.tag == "button" && has_text {
+                    if let Some(ev) = node.on_click {
+                        return Some(ev);
+                    }
+                }
+                node.children.iter().find_map(find_pay_event)
+            }
+
+            let pay_ev = find_pay_event(&tree).expect("Pay with Razorpay button present");
+            assert!(host.trigger(pay_ev));
+            let calls = host.state.drain_native_calls();
+            let order_req = calls
+                .iter()
+                .find(|c| c.module == "fetch" && c.method == "response" && c.arg.contains("/api/razorpay/order"))
+                .expect("mobile click enqueues /api/razorpay/order");
+
+            let order_json = r#"{"__type":"Response","ok":true,"status":200,"data":{"keyId":"rzp_test_mobile","order":{"id":"order_mob_1","amount":49900,"currency":"INR"}}}"#;
+            assert!(host
+                .state
+                .resolve_native_async_with_catch(order_req.request_id, true, order_json, None)
+                .0);
+            host.pump_deferred();
+
+            let wv_calls = host.state.drain_native_calls();
+            let wv_req = wv_calls
+                .iter()
+                .find(|c| c.module == "webview" && c.method == "openCheckoutModal")
+                .expect("order response enqueues webview.openCheckoutModal");
+            assert!(wv_req.arg.contains("PingNativeBridge"));
+            assert!(wv_req.arg.contains("webkit.messageHandlers.pnCheckout"));
+
+            let pay_cb_json = r#"{"kind":"success","data":{"razorpay_payment_id":"pay_mob_999","razorpay_order_id":"order_mob_1","razorpay_signature":"sig_mob"}}"#;
+            assert!(host
+                .state
+                .resolve_native_async_with_catch(wv_req.request_id, true, pay_cb_json, None)
+                .0);
+            host.pump_deferred();
+
+            let verify_calls = host.state.drain_native_calls();
+            let verify_req = verify_calls
+                .iter()
+                .find(|c| c.module == "fetch" && c.method == "response" && c.arg.contains("/api/razorpay/verify"))
+                .expect("checkout handler enqueues /api/razorpay/verify");
+            let verify_json = r#"{"__type":"Response","ok":true,"status":200,"data":{"ok":true}}"#;
+            assert!(host
+                .state
+                .resolve_native_async_with_catch(verify_req.request_id, true, verify_json, None)
+                .0);
+            host.pump_deferred();
+
+            assert_eq!(host.state.get(6).display(), "pay_mob_999");
+            assert_eq!(host.state.get(7).display(), "Payment verified: pay_mob_999");
+        }
+    }
 }

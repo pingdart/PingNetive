@@ -145,7 +145,7 @@ impl NativeApp for IrNativeApp {
     }
 }
 
-fn exec_actions(actions: &[HandlerActionIr], state: &mut StateStore, env: &mut EvalEnv) {
+fn exec_actions(actions: &[HandlerActionIr], state: &mut StateStore, env: &mut EvalEnv) -> bool {
     for action in actions {
         match action {
             HandlerActionIr::SetState { slot, value } => {
@@ -226,19 +226,50 @@ fn exec_actions(actions: &[HandlerActionIr], state: &mut StateStore, env: &mut E
                 let _ = eval_expr_env(expr, state, env);
                 state.mark_dirty();
             }
+            HandlerActionIr::Return => {
+                return true;
+            }
+            HandlerActionIr::BrowserSetProp {
+                target,
+                path,
+                value,
+            } => {
+                let tgt = eval_expr_env(target, state, env);
+                let val = eval_expr_env(value, state, env);
+                let path_refs: Vec<&str> = path.iter().map(String::as_str).collect();
+                pingnative_runtime::browser::aot_browser_set_nested_prop(&tgt, &path_refs, &val);
+                state.mark_dirty();
+            }
+            HandlerActionIr::CheckoutOn {
+                target,
+                event_name,
+                callback_event,
+                param_slot,
+            } => {
+                let tgt = eval_expr_env(target, state, env);
+                pingnative_runtime::browser::aot_checkout_on(
+                    &tgt,
+                    event_name,
+                    *callback_event,
+                    *param_slot,
+                );
+            }
             HandlerActionIr::If {
                 cond,
                 then_actions,
                 else_actions,
             } => {
                 if eval_expr_env(cond, state, env).as_bool() {
-                    exec_actions(then_actions, state, env);
-                } else {
-                    exec_actions(else_actions, state, env);
+                    if exec_actions(then_actions, state, env) {
+                        return true;
+                    }
+                } else if exec_actions(else_actions, state, env) {
+                    return true;
                 }
             }
         }
     }
+    false
 }
 
 fn eval_segments(segs: &[TextSegmentIr], state: &StateStore, env: &mut EvalEnv) -> String {
@@ -633,7 +664,11 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
             }
             StateValue::Object(map)
         }
-        ExprIr::PropAccess { target, prop } => eval_expr_env(target, state, env).get_prop(prop),
+        ExprIr::PropAccess { target, prop } => {
+            let tgt = eval_expr_env(target, state, env);
+            pingnative_runtime::browser::aot_browser_prop(&tgt, prop)
+                .unwrap_or_else(|| tgt.get_prop(prop))
+        }
         ExprIr::IndexAccess { target, index } => {
             let tgt = eval_expr_env(target, state, env);
             let idx = eval_expr_env(index, state, env);
@@ -1042,6 +1077,19 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
             let recv = eval_expr_env(target, state, env);
             let eval_args: Vec<StateValue> =
                 args.iter().map(|a| eval_expr_env(a, state, env)).collect();
+            if recv.get_prop("__type").display() == "Response" && method == "json" {
+                let data = recv.get_prop("data");
+                if !matches!(data, StateValue::Null) {
+                    return data;
+                }
+                return pingnative_runtime::json::parse_json(&recv.get_prop("body").display())
+                    .unwrap_or(StateValue::Null);
+            }
+            if let Some(bres) =
+                pingnative_runtime::browser::aot_browser_method(&recv, method, &eval_args)
+            {
+                return bres;
+            }
             if let Some(bundle) = &env.js_bundle {
                 crate::js_aot::eval_compiled_js_method_with_hooks(
                     bundle,
@@ -1053,6 +1101,40 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
             } else {
                 StateValue::Null
             }
+        }
+        ExprIr::WindowObj => pingnative_runtime::browser::aot_window_handle(),
+        ExprIr::DocumentObj => pingnative_runtime::browser::aot_document_handle(),
+        ExprIr::InstanceofError(inner) => {
+            let v = eval_expr_env(inner, state, env);
+            StateValue::Bool(
+                v.get_prop("__type").display() == "Error"
+                    || (matches!(v, StateValue::Text(ref s) if !s.is_empty())),
+            )
+        }
+        ExprIr::RegexReplace {
+            target,
+            pattern,
+            flags,
+            replacement,
+        } => {
+            let t = eval_expr_env(target, state, env).display();
+            let repl = eval_expr_env(replacement, state, env).display();
+            StateValue::Text(pingnative_runtime::web_apis::js_regex_replace(
+                &t, pattern, flags, &repl,
+            ))
+        }
+        ExprIr::RazorpayNew {
+            options,
+            handler_event,
+            ondismiss_event,
+        } => {
+            let opts = eval_expr_env(options, state, env);
+            pingnative_runtime::browser::aot_checkout_new(
+                &opts,
+                handler_event.map(|(e, _)| e),
+                handler_event.and_then(|(_, s)| s),
+                *ondismiss_event,
+            )
         }
         ExprIr::Binary { op, left, right } => {
             if *op == BinOp::And {
