@@ -140,6 +140,9 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
                 JsAssignOp::BitOr => "|",
                 JsAssignOp::BitAnd => "&",
                 JsAssignOp::BitXor => "^",
+                JsAssignOp::NullishAssign => "??",
+                JsAssignOp::OrAssign => "||",
+                JsAssignOp::AndAssign => "&&",
             };
             match target {
                 JsAssignTarget::Var(name) => {
@@ -514,6 +517,9 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                 JsAssignOp::BitOr => "|",
                 JsAssignOp::BitAnd => "&",
                 JsAssignOp::BitXor => "^",
+                JsAssignOp::NullishAssign => "??",
+                JsAssignOp::OrAssign => "||",
+                JsAssignOp::AndAssign => "&&",
             };
             match target.as_ref() {
                 JsExpr::Var(v) => {
@@ -733,6 +739,15 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
         }
         JsExpr::Index { target, index } => format!(
             "{{ let __t = {}; let __i = {}; match __i {{ StateValue::Text(k) => __t.get_prop(&k), other => __t.get_index(other.as_i64().max(0) as usize) }} }}",
+            emit_js_expr_rust(target),
+            emit_js_expr_rust(index)
+        ),
+        JsExpr::OptionalProp { target, prop } => format!(
+            "{{ let __t = {}; if matches!(__t, StateValue::Null) {{ StateValue::Null }} else {{ __t.get_prop({prop:?}) }} }}",
+            emit_js_expr_rust(target)
+        ),
+        JsExpr::OptionalIndex { target, index } => format!(
+            "{{ let __t = {}; if matches!(__t, StateValue::Null) {{ StateValue::Null }} else {{ let __i = {}; match __i {{ StateValue::Text(k) => __t.get_prop(&k), other => __t.get_index(other.as_i64().max(0) as usize) }} }} }}",
             emit_js_expr_rust(target),
             emit_js_expr_rust(index)
         ),

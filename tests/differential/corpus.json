@@ -82,5 +82,41 @@
     "category": "m1-variables-and-types",
     "description": "Task M1.3 Test 5: Symbol uniqueness, Symbol.for registry, and object symbol property keys",
     "ts": "const a = Symbol(\"ping\");\nconst b = Symbol(\"ping\");\nconsole.log(typeof a);\nconsole.log(a === b);\nconsole.log(Symbol.for(\"ping\") === Symbol.for(\"ping\"));\nconst obj: any = {};\nobj[a] = 100;\nobj[b] = 200;\nconsole.log(obj[a]);\nconsole.log(obj[b]);"
+  },
+  {
+    "id": "ts_m2_1_arithmetic",
+    "category": "m2-operators-and-coercion",
+    "description": "Task M2.1: Arithmetic operators (+, -, *, /, %, **, negative modulo, 0/0, 10/0, -10/0)",
+    "ts": "console.log(10 + 3);\nconsole.log(10 - 3);\nconsole.log(10 * 3);\nconsole.log(10 / 4);\nconsole.log(10 % 3);\nconsole.log(2 ** 10);\nconsole.log(-10 % 3);\nconsole.log(0 / 0);\nconsole.log(10 / 0);\nconsole.log(-10 / 0);"
+  },
+  {
+    "id": "ts_m2_2_comparison_equality",
+    "category": "m2-operators-and-coercion",
+    "description": "Task M2.2: Comparison, loose/strict equality, string vs numeric comparison, NaN, [] == 0",
+    "ts": "console.log(5 == (\"5\" as any));\nconsole.log(5 === (\"5\" as any));\nconsole.log((false as any) == 0);\nconsole.log((false as any) === 0);\nconsole.log(null == undefined);\nconsole.log(null === undefined);\nconsole.log(\"10\" > \"2\");\nconsole.log((\"10\" as any) > 2);\nconsole.log(NaN < 10);\nconsole.log(NaN >= 10);\nconsole.log(([] as any) == 0);\nconsole.log(([] as any) === 0);"
+  },
+  {
+    "id": "ts_m2_3_logical_short_circuit",
+    "category": "m2-operators-and-coercion",
+    "description": "Task M2.3: Logical operators (||, &&, ??, ![], !{}) and short-circuit evaluation",
+    "ts": "console.log(0 || 100);\nconsole.log(10 && 20);\nconsole.log(\"\" || \"default\");\nconsole.log(null ?? 50);\nconsole.log(0 ?? 50);\nconsole.log(false ?? true);\nconsole.log(![]);\nconsole.log(!{});\nlet count = 0;\nfalse && ++count;\ntrue || ++count;\nconsole.log(count);\ntrue && ++count;\nfalse || ++count;\nconsole.log(count);"
+  },
+  {
+    "id": "ts_m2_4_bitwise",
+    "category": "m2-operators-and-coercion",
+    "description": "Task M2.4: Bitwise operators (&, |, ^, ~, <<, >>, >>>) and 32-bit integer conversion",
+    "ts": "console.log(5 & 3);\nconsole.log(5 | 3);\nconsole.log(5 ^ 3);\nconsole.log(~5);\nconsole.log(5 << 2);\nconsole.log(20 >> 2);\nconsole.log(-1 >>> 0);\nconsole.log(1 << 32);\nconsole.log(4294967296 | 0);\nconsole.log(3.9 | 0);"
+  },
+  {
+    "id": "ts_m2_5_optional_chaining_nullish",
+    "category": "m2-operators-and-coercion",
+    "description": "Task M2.5: Optional chaining (?., ?.[]) with short-circuiting and nullish coalescing (??)",
+    "ts": "const user: any = { profile: { name: \"PingNative\" } };\nconst missing: any = null;\nconsole.log(user?.profile?.name);\nconsole.log(user?.profile?.age);\nconsole.log(missing?.profile?.name);\nconsole.log(missing?.profile?.name ?? \"Unknown\");\nlet count = 0;\nmissing?.[++count];\nconsole.log(count);"
+  },
+  {
+    "id": "ts_m2_6_compound_assignments",
+    "category": "m2-operators-and-coercion",
+    "description": "Task M2.6: Compound and logical assignment operators (+=, -=, *=, /=, %=, ??=, ||=, &&=)",
+    "ts": "let a = 10;\na += 5;\nconsole.log(a);\na -= 3;\nconsole.log(a);\na *= 2;\nconsole.log(a);\na /= 4;\nconsole.log(a);\na %= 4;\nconsole.log(a);\nlet b: any = null;\nb ??= 100;\nconsole.log(b);\nlet c = 0;\nc ||= 50;\nconsole.log(c);\nlet d = 10;\nd &&= 20;\nconsole.log(d);"
   }
 ]

@@ -173,6 +173,9 @@ pub enum JsAssignOp {
     BitOr,
     BitAnd,
     BitXor,
+    NullishAssign,
+    OrAssign,
+    AndAssign,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -238,7 +241,15 @@ pub enum JsExpr {
         target: Box<JsExpr>,
         prop: String,
     },
+    OptionalProp {
+        target: Box<JsExpr>,
+        prop: String,
+    },
     Index {
+        target: Box<JsExpr>,
+        index: Box<JsExpr>,
+    },
+    OptionalIndex {
         target: Box<JsExpr>,
         index: Box<JsExpr>,
     },
@@ -3087,6 +3098,9 @@ enum JsTokKind {
     PipeEqual,
     AmpEqual,
     CaretEqual,
+    NullishEqual,
+    OrOrEqual,
+    AndAndEqual,
     PlusPlus,
     MinusMinus,
     EqEq,
@@ -3544,6 +3558,9 @@ fn tokenize_js(src: &str, path: &Path) -> Result<Vec<JsTok>, CompileError> {
             ("<=", JsTokKind::LtEq),
             (">=", JsTokKind::GtEq),
             ("=>", JsTokKind::Arrow),
+            ("??=", JsTokKind::NullishEqual),
+            ("||=", JsTokKind::OrOrEqual),
+            ("&&=", JsTokKind::AndAndEqual),
             ("&&", JsTokKind::AndAnd),
             ("||", JsTokKind::OrOr),
             ("??", JsTokKind::QuestionQuestion),
@@ -4602,6 +4619,9 @@ impl<'a> JsParser<'a> {
                     JsTokKind::PipeEqual => Some(JsAssignOp::BitOr),
                     JsTokKind::AmpEqual => Some(JsAssignOp::BitAnd),
                     JsTokKind::CaretEqual => Some(JsAssignOp::BitXor),
+                    JsTokKind::NullishEqual => Some(JsAssignOp::NullishAssign),
+                    JsTokKind::OrOrEqual => Some(JsAssignOp::OrAssign),
+                    JsTokKind::AndAndEqual => Some(JsAssignOp::AndAssign),
                     _ => None,
                 };
                 if let Some(op) = op_opt {
@@ -4717,6 +4737,9 @@ impl<'a> JsParser<'a> {
                 JsTokKind::PipeEqual => Some(JsAssignOp::BitOr),
                 JsTokKind::AmpEqual => Some(JsAssignOp::BitAnd),
                 JsTokKind::CaretEqual => Some(JsAssignOp::BitXor),
+                JsTokKind::NullishEqual => Some(JsAssignOp::NullishAssign),
+                JsTokKind::OrOrEqual => Some(JsAssignOp::OrAssign),
+                JsTokKind::AndAndEqual => Some(JsAssignOp::AndAssign),
                 _ => None,
             };
             if let Some(op) = op_opt {
@@ -4879,12 +4902,27 @@ impl<'a> JsParser<'a> {
     ) -> Result<JsExpr, CompileError> {
         let mut expr = self.parse_primary(bundle, local_fns, env_consts, local_classes)?;
         loop {
-            if self.eat_kind(&JsTokKind::Dot) || self.eat_kind(&JsTokKind::OptionalDot) {
+            if self.eat_kind(&JsTokKind::Dot) {
                 let prop = self.try_ident().unwrap_or_default();
                 expr = JsExpr::Prop {
                     target: Box::new(expr),
                     prop,
                 };
+            } else if self.eat_kind(&JsTokKind::OptionalDot) {
+                if self.eat_kind(&JsTokKind::LBracket) {
+                    let idx = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+                    self.expect_kind(&JsTokKind::RBracket)?;
+                    expr = JsExpr::OptionalIndex {
+                        target: Box::new(expr),
+                        index: Box::new(idx),
+                    };
+                } else {
+                    let prop = self.try_ident().unwrap_or_default();
+                    expr = JsExpr::OptionalProp {
+                        target: Box::new(expr),
+                        prop,
+                    };
+                }
             } else if self.eat_kind(&JsTokKind::LBracket) {
                 let idx = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
                 self.expect_kind(&JsTokKind::RBracket)?;
@@ -5451,8 +5489,10 @@ fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
                 }
             }
         }
-        JsExpr::Prop { target, .. } => collect_expr_vars(target, out),
-        JsExpr::Index { target, index } => {
+        JsExpr::Prop { target, .. } | JsExpr::OptionalProp { target, .. } => {
+            collect_expr_vars(target, out)
+        }
+        JsExpr::Index { target, index } | JsExpr::OptionalIndex { target, index } => {
             collect_expr_vars(target, out);
             collect_expr_vars(index, out);
         }
@@ -6921,6 +6961,7 @@ fn resolve_expr_alias(
             base.path.push(RuntimePathKey::Index(idx));
             Some(base)
         }
+        JsExpr::OptionalProp { .. } | JsExpr::OptionalIndex { .. } => None,
         JsExpr::Assign { target, .. } => resolve_expr_alias(target, bundle, frame),
         JsExpr::Call { callee, args } => {
             if let JsExpr::Prop { target, prop } = callee.as_ref() {
@@ -7387,6 +7428,27 @@ fn apply_assign_op(cur: &StateValue, op: JsAssignOp, rhs: &StateValue) -> StateV
         JsAssignOp::BitOr => apply_js_binop(JsBinOp::BitOr, cur, rhs),
         JsAssignOp::BitAnd => apply_js_binop(JsBinOp::BitAnd, cur, rhs),
         JsAssignOp::BitXor => apply_js_binop(JsBinOp::BitXor, cur, rhs),
+        JsAssignOp::NullishAssign => {
+            if matches!(cur, StateValue::Null) {
+                rhs.clone()
+            } else {
+                cur.clone()
+            }
+        }
+        JsAssignOp::OrAssign => {
+            if cur.as_bool() {
+                cur.clone()
+            } else {
+                rhs.clone()
+            }
+        }
+        JsAssignOp::AndAssign => {
+            if cur.as_bool() {
+                rhs.clone()
+            } else {
+                cur.clone()
+            }
+        }
     }
 }
 
@@ -8255,6 +8317,34 @@ fn eval_js_expr_inner(
                 return Ok(StateValue::Text(format!("__pn_builtin:arr.{prop}")));
             }
             Ok(read_prop_proto(&tgt, prop))
+        }
+        JsExpr::OptionalProp { target, prop } => {
+            let tgt = eval_js_expr_in(target, bundle, frame)?;
+            if matches!(tgt, StateValue::Null) {
+                return Ok(StateValue::Null);
+            }
+            eval_js_expr_in(
+                &JsExpr::Prop {
+                    target: Box::new(JsExpr::Lit(tgt)),
+                    prop: prop.clone(),
+                },
+                bundle,
+                frame,
+            )
+        }
+        JsExpr::OptionalIndex { target, index } => {
+            let tgt = eval_js_expr_in(target, bundle, frame)?;
+            if matches!(tgt, StateValue::Null) {
+                return Ok(StateValue::Null);
+            }
+            eval_js_expr_in(
+                &JsExpr::Index {
+                    target: Box::new(JsExpr::Lit(tgt)),
+                    index: index.clone(),
+                },
+                bundle,
+                frame,
+            )
         }
         JsExpr::Index { target, index } => {
             let tgt = eval_js_expr_in(target, bundle, frame)?;

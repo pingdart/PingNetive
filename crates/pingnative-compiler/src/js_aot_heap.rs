@@ -401,8 +401,10 @@ fn scan_expr_for_children(
                 }
             }
         }
-        JsExpr::Prop { target, .. } => scan_expr_for_children(target, chain, parents, queue),
-        JsExpr::Index { target, index } => {
+        JsExpr::Prop { target, .. } | JsExpr::OptionalProp { target, .. } => {
+            scan_expr_for_children(target, chain, parents, queue)
+        }
+        JsExpr::Index { target, index } | JsExpr::OptionalIndex { target, index } => {
             scan_expr_for_children(target, chain, parents, queue);
             scan_expr_for_children(index, chain, parents, queue);
         }
@@ -439,17 +441,39 @@ pub fn emit_rust_js_bundle_heap(bundle: &JsAotBundle) -> Result<String, String> 
     let parent_chains = build_fn_parent_chains(bundle);
     let mut out = String::from(
         r#"// --- PingNative Heap Semantics Runtime Bridge (M5.1 + M5.2 + M5.3) ---
-struct __PingNoObjCoercion;
-impl pingnative_js_runtime::equality::ObjectCoercion for __PingNoObjCoercion {
+struct __PingRealmObjCoercion<'a>(&'a mut pingnative_js_runtime::Realm);
+impl<'a> pingnative_js_runtime::equality::ObjectCoercion for __PingRealmObjCoercion<'a> {
     type Error = pingnative_js_runtime::Abrupt;
     fn to_primitive(
         &mut self,
-        _object: pingnative_js_runtime::ObjectId,
+        object: pingnative_js_runtime::ObjectId,
         _hint: pingnative_js_runtime::value::PrimitiveHint,
     ) -> Result<pingnative_js_runtime::JsValue, Self::Error> {
-        Err(pingnative_js_runtime::Abrupt::unsupported(
-            "PING-E1310: Object-to-primitive coercion in `==` requires M5.4+ valueOf/toString",
-        ))
+        use pingnative_js_runtime::{property::PropKey, JsString, JsValue};
+        let is_arr = self
+            .0
+            .heap()
+            .get(object)
+            .map(|o| o.is_array())
+            .unwrap_or(false);
+        if is_arr {
+            let len = self.0.array_length(object).unwrap_or(0);
+            let mut parts = Vec::with_capacity(len as usize);
+            for i in 0..len {
+                let elem = self.0.get(object, &PropKey::Index(i))?;
+                match elem {
+                    JsValue::Undefined | JsValue::Null => parts.push(String::new()),
+                    JsValue::Object(sub) => {
+                        let sub_prim = self.to_primitive(sub, _hint)?;
+                        parts.push(__ping_heap_to_string(&sub_prim)?.to_string_lossy());
+                    }
+                    other => parts.push(__ping_heap_to_string(&other)?.to_string_lossy()),
+                }
+            }
+            Ok(JsValue::String(JsString::new(&parts.join(","))))
+        } else {
+            Ok(JsValue::String(JsString::new("[object Object]")))
+        }
     }
 }
 
@@ -857,7 +881,7 @@ fn __ping_heap_cmp_lt(
 
 #[allow(dead_code)]
 fn __ping_heap_binop(
-    realm: &pingnative_js_runtime::Realm,
+    realm: &mut pingnative_js_runtime::Realm,
     op: &str,
     l: &pingnative_js_runtime::JsValue,
     r: &pingnative_js_runtime::JsValue,
@@ -866,8 +890,14 @@ fn __ping_heap_binop(
     match op {
         "===" => Ok(JsValue::Bool(equality::strict_equals(l, r))),
         "!==" => Ok(JsValue::Bool(!equality::strict_equals(l, r))),
-        "==" => Ok(JsValue::Bool(equality::loose_equals(&mut __PingNoObjCoercion, l, r)?)),
-        "!=" => Ok(JsValue::Bool(!equality::loose_equals(&mut __PingNoObjCoercion, l, r)?)),
+        "==" => {
+            let mut coercion = __PingRealmObjCoercion(realm);
+            Ok(JsValue::Bool(equality::loose_equals(&mut coercion, l, r)?))
+        }
+        "!=" => {
+            let mut coercion = __PingRealmObjCoercion(realm);
+            Ok(JsValue::Bool(!equality::loose_equals(&mut coercion, l, r)?))
+        }
         "in" => match r {
             JsValue::Object(id) => {
                 let pk = __ping_heap_to_prop_key(l)?;
@@ -2079,8 +2109,7 @@ fn emit_heap_state_lit(v: &StateValue) -> Result<String, String> {
         StateValue::Null => Ok("pingnative_js_runtime::JsValue::Null".to_string()),
         StateValue::Bool(b) => Ok(format!("pingnative_js_runtime::JsValue::Bool({b})")),
         StateValue::Int(i) => Ok(format!(
-            "pingnative_js_runtime::JsValue::Number({} as f64)",
-            i
+            "pingnative_js_runtime::JsValue::Number({i}_i64 as f64)",
         )),
         StateValue::Float(f) => {
             if f.is_nan() {
@@ -2111,6 +2140,7 @@ fn assign_op_sym(op: JsAssignOp) -> Option<&'static str> {
         JsAssignOp::BitOr => Some("|"),
         JsAssignOp::BitAnd => Some("&"),
         JsAssignOp::BitXor => Some("^"),
+        JsAssignOp::NullishAssign | JsAssignOp::OrAssign | JsAssignOp::AndAssign => None,
     }
 }
 
@@ -2274,6 +2304,26 @@ fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Resul
         JsStmt::Assign { target, op, value } => {
             let val_code = emit_heap_expr(value, chain)?;
             match target {
+                JsAssignTarget::Var(name)
+                    if matches!(
+                        op,
+                        JsAssignOp::NullishAssign | JsAssignOp::OrAssign | JsAssignOp::AndAssign
+                    ) =>
+                {
+                    let r = emit_scope_read(chain, name)?;
+                    let w = emit_scope_write(chain, name, "__next")?;
+                    let cond = match op {
+                        JsAssignOp::NullishAssign => {
+                            "matches!(__cur, pingnative_js_runtime::JsValue::Undefined | pingnative_js_runtime::JsValue::Null)"
+                        }
+                        JsAssignOp::OrAssign => "!__cur.to_boolean()",
+                        JsAssignOp::AndAssign => "__cur.to_boolean()",
+                        _ => unreachable!(),
+                    };
+                    Ok(format!(
+                        "{pad}{{ let __cur = {r}; if {cond} {{ let __next = {val_code}; {w} }} }}\n"
+                    ))
+                }
                 JsAssignTarget::Var(name) => match assign_op_sym(*op) {
                     None => {
                         let w = emit_scope_write(chain, name, "__v")?;
@@ -2761,6 +2811,19 @@ fn emit_heap_expr(expr: &JsExpr, chain: &HeapScopeChain) -> Result<String, Strin
                 "{{ let __t = {t}; let __i = {i}; __ping_heap_get_index(__realm, &__t, &__i)? }}"
             ))
         }
+        JsExpr::OptionalProp { target, prop } => {
+            let t = emit_heap_expr(target, chain)?;
+            Ok(format!(
+                "{{ let __t = {t}; if matches!(__t, pingnative_js_runtime::JsValue::Undefined | pingnative_js_runtime::JsValue::Null) {{ pingnative_js_runtime::JsValue::Undefined }} else {{ __ping_heap_get_prop(__realm, &__t, {prop:?})? }} }}"
+            ))
+        }
+        JsExpr::OptionalIndex { target, index } => {
+            let t = emit_heap_expr(target, chain)?;
+            let i = emit_heap_expr(index, chain)?;
+            Ok(format!(
+                "{{ let __t = {t}; if matches!(__t, pingnative_js_runtime::JsValue::Undefined | pingnative_js_runtime::JsValue::Null) {{ pingnative_js_runtime::JsValue::Undefined }} else {{ let __i = {i}; __ping_heap_get_index(__realm, &__t, &__i)? }} }}"
+            ))
+        }
         JsExpr::Call { callee, args } => emit_heap_call(callee, args, chain),
         JsExpr::PostfixUpdate { var, inc } => {
             let delta = if *inc { 1.0_f64 } else { -1.0_f64 };
@@ -2773,6 +2836,26 @@ fn emit_heap_expr(expr: &JsExpr, chain: &HeapScopeChain) -> Result<String, Strin
         JsExpr::Assign { target, op, value } => {
             let v = emit_heap_expr(value, chain)?;
             match target.as_ref() {
+                JsExpr::Var(name)
+                    if matches!(
+                        op,
+                        JsAssignOp::NullishAssign | JsAssignOp::OrAssign | JsAssignOp::AndAssign
+                    ) =>
+                {
+                    let r = emit_scope_read(chain, name)?;
+                    let w = emit_scope_write(chain, name, "__next.clone()")?;
+                    let cond = match op {
+                        JsAssignOp::NullishAssign => {
+                            "matches!(__cur, pingnative_js_runtime::JsValue::Undefined | pingnative_js_runtime::JsValue::Null)"
+                        }
+                        JsAssignOp::OrAssign => "!__cur.to_boolean()",
+                        JsAssignOp::AndAssign => "__cur.to_boolean()",
+                        _ => unreachable!(),
+                    };
+                    Ok(format!(
+                        "{{ let __cur = {r}; if {cond} {{ let __next = {v}; {w} __next }} else {{ __cur }} }}"
+                    ))
+                }
                 JsExpr::Var(name) => match assign_op_sym(*op) {
                     None => {
                         let w = emit_scope_write(chain, name, "__v.clone()")?;
