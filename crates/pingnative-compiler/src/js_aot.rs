@@ -10359,7 +10359,7 @@ impl __PingCallDepthGuard {
     fn enter() -> Option<Self> {
         let d = __PING_CALL_DEPTH.with(|c| {
             let v = c.get();
-            if v >= 96 {
+            if v >= 256 {
                 None
             } else {
                 c.set(v + 1);
@@ -10416,7 +10416,7 @@ fn __ping_js_lookup_cl(cl_idx: usize) -> Option<(usize, std::sync::Arc<std::sync
         .get(cl_idx - 1)
         .and_then(|opt| opt.as_ref().map(|(fid, env)| (*fid, std::sync::Arc::clone(env))))
 }
-fn __ping_js_try_get(env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>, name: &str) -> Option<StateValue> {
+fn __ping_js_try_get_local(env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>, name: &str) -> Option<StateValue> {
     let mut cur = Some(std::sync::Arc::clone(env));
     while let Some(cell) = cur {
         let g = cell.lock().unwrap_or_else(|e| e.into_inner());
@@ -10424,6 +10424,12 @@ fn __ping_js_try_get(env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>, name: 
             return Some(v.clone());
         }
         cur = g.parent.as_ref().map(std::sync::Arc::clone);
+    }
+    None
+}
+fn __ping_js_try_get(env: &std::sync::Arc<std::sync::Mutex<__PingJsEnv>>, name: &str) -> Option<StateValue> {
+    if let Some(v) = __ping_js_try_get_local(env, name) {
+        return Some(v);
     }
     if let Some(gid) = __ping_js_lookup_global_fn(name) {
         return Some(StateValue::Text(format!("__ping_fn__:{gid}")));
@@ -10554,7 +10560,7 @@ fn __ping_js_dispatch_this_fn(packed: usize, this_val: StateValue, args: &[State
             out.push_str(&format!("        {} => Some({:?}),\n", func.id, func.name));
         }
     }
-    out.push_str("        _ => None,\n    }\n}\n#[allow(unused_variables)]\nfn __ping_js_lookup_global_fn(name: &str) -> Option<usize> {\n    match name {\n");
+    out.push_str("        _ => None,\n    }\n}\n#[allow(dead_code)]\nfn __ping_js_fn_matches_id(v: &StateValue, id: usize) -> bool {\n    match v {\n        StateValue::Text(t) => t\n            .strip_prefix(\"__ping_fn__:\")\n            .or_else(|| t.strip_prefix(\"__pn_fn:\"))\n            .and_then(|s| s.split([':', '@']).next())\n            .and_then(|s| s.parse::<usize>().ok())\n            == Some(id),\n        StateValue::Object(m) => {\n            m.get(\"__pn_fn_id\").map(StateValue::as_i64) == Some(id as i64)\n                || m.get(\"__pn_callable\").is_some_and(|c| __ping_js_fn_matches_id(c, id))\n        }\n        _ => false,\n    }\n}\n#[allow(unused_variables)]\nfn __ping_js_lookup_global_fn(name: &str) -> Option<usize> {\n    match name {\n");
     let mut method_ids: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for cdef in bundle.classes.values() {
         for &mid in cdef.methods.values() {
@@ -11022,6 +11028,82 @@ fn __ping_js_call_method(__r: StateValue, prop: &str, __args: &[StateValue]) -> 
     }}
     if pingnative_runtime::web_apis::is_js_date_object(&__r).is_some() {{
         return pingnative_runtime::web_apis::js_date_call(&__r, prop, __args);
+    }}
+    if let StateValue::Object(__cm) = &__r {{
+        if __cm.get("__type").is_some_and(|t| t.display() == "Set") {{
+            let mut __items = __cm.get("__items").map(|v| v.items().to_vec()).unwrap_or_default();
+            let __val0 = __args.first().cloned().unwrap_or(StateValue::Null);
+            match prop {{
+                "has" => return (StateValue::Bool(__items.contains(&__val0)), None),
+                "add" => {{
+                    if !__items.contains(&__val0) {{
+                        __items.push(__val0);
+                    }}
+                    let __updated = __r.with_prop("__items", StateValue::Array(__items));
+                    return (__updated.clone(), Some(__updated));
+                }}
+                "delete" => {{
+                    let __before = __items.len();
+                    __items.retain(|x| x != &__val0);
+                    let __removed = __items.len() < __before;
+                    let __updated = __r.with_prop("__items", StateValue::Array(__items));
+                    return (StateValue::Bool(__removed), Some(__updated));
+                }}
+                "clear" => {{
+                    let __updated = __r.with_prop("__items", StateValue::Array(Vec::new()));
+                    return (StateValue::Null, Some(__updated));
+                }}
+                "keys" | "values" => return (StateValue::Array(__items), None),
+                "entries" => return (StateValue::Array(__items.into_iter().map(|x| StateValue::Array(vec![x.clone(), x])).collect()), None),
+                "forEach" => {{
+                    if let Some(__cb) = __args.first() {{
+                        for __x in &__items {{
+                            let _ = __ping_js_invoke_val(__cb.clone(), StateValue::Null, &[__x.clone(), __x.clone(), __r.clone()]);
+                        }}
+                    }}
+                    return (StateValue::Null, None);
+                }}
+                _ => {{}}
+            }}
+        }}
+        if __cm.get("__type").is_some_and(|t| t.display() == "Map") {{
+            let mut __inner = match __cm.get("__map") {{
+                Some(StateValue::Object(m)) => m.clone(),
+                _ => std::collections::BTreeMap::new(),
+            }};
+            let __key0 = __args.first().map(StateValue::display).unwrap_or_default();
+            match prop {{
+                "has" => return (StateValue::Bool(__inner.contains_key(&__key0)), None),
+                "get" => return (__inner.get(&__key0).cloned().unwrap_or(StateValue::Null), None),
+                "set" => {{
+                    let __val1 = __args.get(1).cloned().unwrap_or(StateValue::Null);
+                    __inner.insert(__key0, __val1);
+                    let __updated = __r.with_prop("__map", StateValue::Object(__inner));
+                    return (__updated.clone(), Some(__updated));
+                }}
+                "delete" => {{
+                    let __removed = __inner.remove(&__key0).is_some();
+                    let __updated = __r.with_prop("__map", StateValue::Object(__inner));
+                    return (StateValue::Bool(__removed), Some(__updated));
+                }}
+                "clear" => {{
+                    let __updated = __r.with_prop("__map", StateValue::Object(std::collections::BTreeMap::new()));
+                    return (StateValue::Null, Some(__updated));
+                }}
+                "keys" => return (StateValue::Array(__inner.keys().cloned().map(StateValue::Text).collect()), None),
+                "values" => return (StateValue::Array(__inner.values().cloned().collect()), None),
+                "entries" => return (StateValue::Array(__inner.into_iter().map(|(k, v)| StateValue::Array(vec![StateValue::Text(k), v])).collect()), None),
+                "forEach" => {{
+                    if let Some(__cb) = __args.first() {{
+                        for (__k, __v) in &__inner {{
+                            let _ = __ping_js_invoke_val(__cb.clone(), StateValue::Null, &[__v.clone(), StateValue::Text(__k.clone()), __r.clone()]);
+                        }}
+                    }}
+                    return (StateValue::Null, None);
+                }}
+                _ => {{}}
+            }}
+        }}
     }}
     let mut __mut_wb: Option<StateValue> = None;
     let __fn_id = __args.first().and_then(|v| match v {{

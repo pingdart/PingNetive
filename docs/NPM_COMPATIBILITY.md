@@ -12,7 +12,13 @@ Most historical Phase 13.3/13.4 package tables below used `IrNativeApp`/`Runtime
 
 ## Latest local verification snapshot
 
-Based on Phase 13.7 Standard React DOM Compatibility (on `phase-13-7` branched from `d7a4183`):
+Based on Phase 13.9 General NPM Compatibility & Beta Stabilization (`win32-x64`, post-edit above `87763db`):
+
+- **Windows Release & UI Matrix (`win32-x64`, post-edit)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `pingnative-compiler` (`39/39` unit + `7/7` `aot_boundary`), `pingnative-css` (`4/4`), `pingnative-renderer` (`22/22`), `pingnative-router` (`2/2`), `pingnative-runtime` (`38/38`), `pingnative-cli` (`22` passed, `1` ignored live Razorpay); `benchmarks/phase13_8/run_phase13_8.mjs` **`3/3`** core parity, **`9/9`** UI packages compiled & mounted, **`9/9` interactive passed** (including `@floating-ui/react@0.27.20` and `react-select@5.10.2`); `dumpbin /dependents target/release/pingnative.exe` + `cargo tree --workspace` confirmed zero WebView/JS engine dependencies.
+- **TypeScript & Web Next.js**: `npm run build --workspaces --if-present` (**11/11** TS packages + `examples/my-app` Next.js `16.5.0` **13/13** routes).
+- **Pending Targets**: Linux, macOS, Android, and iOS re-verification on the latest changes remain pending their respective target hosts/runners. See [docs/PHASE_13_9_REPORT.md](PHASE_13_9_REPORT.md).
+
+Historical Phase 13.7 multi-platform snapshot (on `phase-13-7` branched from `d7a4183`):
 
 - **Windows Release & Production AOT Binary Diff (post-edit)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (**119 passed, 0 failed, 0 ignored**: `cli` 21, `compiler` 34 + `aot_boundary` 4, `css` 3, `renderer` 22, `router` 2, `runtime` 33); release `.exe` (`3,108,352 B`, zero JS/WebView symbols, `WIN_SMOKE_EXIT=0`); `benchmarks/phase13_7/run_phase13_7_diff.mjs` **7/7** standalone compiled-binary parity cases passed, **1/1** expected diagnostic case (`alert` -> `PING-E1301`) passed, and **8/8** pinned UI NPM packages compiled to native binaries (`react-hook-form@7.93.0` interactive form submit verified -> `Watch:ada@ping.dev:Sent:ok:ada@ping.dev`).
 - **Linux WSL2 (`Ubuntu-24.04`, post-edit)**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `dbus-run-session` `cargo test --workspace` (**114 passed, 0 failed, 0 ignored**: `cli` 21, `compiler` 34 + `aot_boundary` 4, `css` 3, `renderer` 18, `router` 2, `runtime` 32); release ELF `2,863,144 B` (`ldd` clean, `FORBIDDEN_HITS=NONE`), `LINUX_WAYLAND_SMOKE_EXIT=0`, **`LINUX_X11_SMOKE_EXIT=0` (`xvfb-run` fixed)**, and `X11_WINDOW_WAIT_EXIT=0`.

@@ -478,7 +478,7 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             _ => format!("__ping_js_get(&__env, {name:?})"),
         },
         JsExpr::FnRef(id) => format!(
-            "{{ if let Some(__rn) = __ping_js_fn_name({id}).and_then(|__n| __ping_js_try_get(&__env, __n)) {{ __rn }} else {{ __ping_js_mk_cl({id}, &__env) }} }}"
+            "{{ if let Some(__rn) = __ping_js_fn_name({id}).and_then(|__n| __ping_js_try_get_local(&__env, __n)) {{ __rn }} else {{ __ping_js_mk_cl({id}, &__env) }} }}"
         ),
         JsExpr::PostfixUpdate { var, inc } => {
             let delta = if *inc { "1" } else { "-1" };
@@ -795,6 +795,24 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                 )
             } else if is_unsupported_dom_aot_api(class_name) {
                 emit_unsupported_aot_error(class_name)
+            } else if matches!(class_name.as_str(), "Map" | "WeakMap") {
+                if let Some(a0) = args.first() {
+                    let a0_r = emit_js_expr_rust(a0);
+                    format!(
+                        "{{ let mut __mm = std::collections::BTreeMap::new(); for __pair in ({a0_r}).items() {{ let __pi = __pair.items(); if !__pi.is_empty() {{ let __k = __pi[0].display(); let __v = __pi.get(1).cloned().unwrap_or(StateValue::Null); __mm.insert(__k, __v); }} }} let mut __obj = std::collections::BTreeMap::new(); __obj.insert(\"__type\".into(), StateValue::Text(\"Map\".into())); __obj.insert(\"__map\".into(), StateValue::Object(__mm)); StateValue::Object(__obj) }}"
+                    )
+                } else {
+                    "{ let mut __obj = std::collections::BTreeMap::new(); __obj.insert(\"__type\".into(), StateValue::Text(\"Map\".into())); __obj.insert(\"__map\".into(), StateValue::Object(std::collections::BTreeMap::new())); StateValue::Object(__obj) }".into()
+                }
+            } else if matches!(class_name.as_str(), "Set" | "WeakSet") {
+                if let Some(a0) = args.first() {
+                    let a0_r = emit_js_expr_rust(a0);
+                    format!(
+                        "{{ let mut __uniq = Vec::new(); for __it in ({a0_r}).items() {{ if !__uniq.contains(__it) {{ __uniq.push(__it.clone()); }} }} let mut __obj = std::collections::BTreeMap::new(); __obj.insert(\"__type\".into(), StateValue::Text(\"Set\".into())); __obj.insert(\"__items\".into(), StateValue::Array(__uniq)); StateValue::Object(__obj) }}"
+                    )
+                } else {
+                    "{ let mut __obj = std::collections::BTreeMap::new(); __obj.insert(\"__type\".into(), StateValue::Text(\"Set\".into())); __obj.insert(\"__items\".into(), StateValue::Array(Vec::new())); StateValue::Object(__obj) }".into()
+                }
             } else if class_name == "Uint8Array" {
                 let n = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Int(0)".into());
                 format!("StateValue::Array(vec![StateValue::Int(0); ({n}).as_i64().clamp(0, 65_536) as usize])")
@@ -857,6 +875,26 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                 if name == "CSSStyleSheet" {
                     return "pingnative_runtime::browser::aot_new_css_stylesheet()".into();
                 }
+                if matches!(name.as_str(), "Map" | "WeakMap") {
+                    return if let Some(a0) = args.first() {
+                        let a0_r = emit_js_expr_rust(a0);
+                        format!(
+                            "{{ let mut __mm = std::collections::BTreeMap::new(); for __pair in ({a0_r}).items() {{ let __pi = __pair.items(); if !__pi.is_empty() {{ let __k = __pi[0].display(); let __v = __pi.get(1).cloned().unwrap_or(StateValue::Null); __mm.insert(__k, __v); }} }} let mut __obj = std::collections::BTreeMap::new(); __obj.insert(\"__type\".into(), StateValue::Text(\"Map\".into())); __obj.insert(\"__map\".into(), StateValue::Object(__mm)); StateValue::Object(__obj) }}"
+                        )
+                    } else {
+                        "{ let mut __obj = std::collections::BTreeMap::new(); __obj.insert(\"__type\".into(), StateValue::Text(\"Map\".into())); __obj.insert(\"__map\".into(), StateValue::Object(std::collections::BTreeMap::new())); StateValue::Object(__obj) }".into()
+                    };
+                }
+                if matches!(name.as_str(), "Set" | "WeakSet") {
+                    return if let Some(a0) = args.first() {
+                        let a0_r = emit_js_expr_rust(a0);
+                        format!(
+                            "{{ let mut __uniq = Vec::new(); for __it in ({a0_r}).items() {{ if !__uniq.contains(__it) {{ __uniq.push(__it.clone()); }} }} let mut __obj = std::collections::BTreeMap::new(); __obj.insert(\"__type\".into(), StateValue::Text(\"Set\".into())); __obj.insert(\"__items\".into(), StateValue::Array(__uniq)); StateValue::Object(__obj) }}"
+                        )
+                    } else {
+                        "{ let mut __obj = std::collections::BTreeMap::new(); __obj.insert(\"__type\".into(), StateValue::Text(\"Set\".into())); __obj.insert(\"__items\".into(), StateValue::Array(Vec::new())); StateValue::Object(__obj) }".into()
+                    };
+                }
                 if matches!(
                     name.as_str(),
                     "Event"
@@ -910,7 +948,7 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             };
             match callee.as_ref() {
                 JsExpr::FnRef(id) => format!(
-                    "{{ let __fr = if let Some(__rn) = __ping_js_fn_name({id}).and_then(|__n| __ping_js_try_get(&__env, __n)) {{ __ping_js_invoke_val(__rn, StateValue::Null, &{args_arr}) }} else {{ __ping_js_fn_{id}(&{args_arr}) }}; {arg0_wb_stmt} __fr }}"
+                    "{{ let __fr = if let Some(__rn) = __ping_js_fn_name({id}).and_then(|__n| __ping_js_try_get_local(&__env, __n)) {{ __ping_js_invoke_val(__rn, StateValue::Null, &{args_arr}) }} else {{ __ping_js_fn_{id}(&{args_arr}) }}; {arg0_wb_stmt} __fr }}"
                 ),
                 JsExpr::Var(name) => {
                     match name.as_str() {

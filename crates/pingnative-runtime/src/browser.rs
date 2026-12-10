@@ -2394,6 +2394,15 @@ pub fn flush_host_microtasks(host: &Arc<Mutex<BrowserHost>>) -> usize {
                         } else {
                             reaction.on_rejected
                         };
+                        if std::env::var("PN_TRACE_VNODE").is_ok() {
+                            eprintln!(
+                                "[PN_TRACE_PROMISE] reaction child={} was_ok={} has_handler={} val={:?}",
+                                child_id,
+                                was_ok,
+                                handler.is_some(),
+                                value
+                            );
+                        }
                         if let Some(cb) = handler {
                             let _ = aot_take_thrown();
                             let ret = invoke_aot_callback_result(disp, &cb, &[value]);
@@ -3610,6 +3619,15 @@ pub fn aot_promise_then(
 ) -> StateValue {
     let f_opt = on_fulfilled.filter(|v| is_promise_callable(v)).cloned();
     let r_opt = on_rejected.filter(|v| is_promise_callable(v)).cloned();
+    if std::env::var("PN_TRACE_VNODE").is_ok() {
+        eprintln!(
+            "[PN_TRACE_PROMISE] then status={} pid={} f={:?} r={:?}",
+            recv.get_prop("__status").display(),
+            recv.get_prop("__promise_id").as_i64(),
+            f_opt,
+            r_opt
+        );
+    }
     with_current_browser(|h| {
         let Some(pid) = ensure_promise_id_in_host(h, recv) else {
             return make_promise_handle_with_snapshot(0, "fulfilled", StateValue::Null);
@@ -3967,6 +3985,9 @@ pub fn aot_browser_method(
         return Some(aot_get_bounding_client_rect(recv));
     }
     let ty = recv.get_prop("__type").display();
+    if method == "then" && ty != "Promise" && std::env::var("PN_TRACE_VNODE").is_ok() {
+        eprintln!("[PN_TRACE_THEN_MISS] ty={ty:?} recv={recv:?}");
+    }
     let el_id_opt = extract_dom_id(recv);
     match (ty.as_str(), method) {
         ("Element", "matches") => {

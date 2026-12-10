@@ -97,8 +97,21 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
             out,
             "        let _js_disp = pingnative_runtime::browser::AotDispatcherScope::enter(__ping_js_dispatch_fn);"
         );
+        let _ = writeln!(
+            out,
+            "        pingnative_runtime::browser::aot_react_push_frame(\"tsx_root\");"
+        );
+        let _ = writeln!(out, "        let __pn_root = {{");
+        emit_node_builder(&mut out, &ir.root, 3, ir, nav_routes, None);
+        let _ = writeln!(out, "        }};");
+        let _ = writeln!(
+            out,
+            "        pingnative_runtime::browser::aot_react_pop_frame();"
+        );
+        let _ = writeln!(out, "        __pn_root");
+    } else {
+        emit_node_builder(&mut out, &ir.root, 2, ir, nav_routes, None);
     }
-    emit_node_builder(&mut out, &ir.root, 2, ir, nav_routes, None);
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out);
 

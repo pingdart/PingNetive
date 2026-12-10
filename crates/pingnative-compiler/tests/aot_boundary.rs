@@ -982,3 +982,169 @@ fn main() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aot_compiled_map_set_recursion_depth_and_fn_shadowing() {
+    let dir = std::env::temp_dir().join(format!(
+        "pingnative_aot_p139_sem_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"aot-p139-sem","private":true}"#,
+    )
+    .unwrap();
+    // Module A exports `compute` that calls its own internal `helper(n)`.
+    // Module B also defines a function named `helper(n)` (cross-module name collision check)
+    // plus tests Map, Set, Array.isArray, and recursion depth 120 (> 96).
+    std::fs::write(
+        dir.join("lib/mod_a.js"),
+        r#"function helper(x) {
+  return x * 10;
+}
+export function computeFromA(x) {
+  return helper(x) + 1;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("lib/mod_b.js"),
+        r#"import { computeFromA } from "./mod_a.js";
+function helper(x) {
+  return x + 5;
+}
+function sumTo(n) {
+  if (n <= 0) return 0;
+  return n + sumTo(n - 1);
+}
+export function runSemanticsCheck() {
+  const m = new Map();
+  m.set("k1", 42);
+  m.set("k2", 99);
+  const mHas = m.has("k1");
+  const mGet = m.get("k1");
+  m.delete("k2");
+  const mHas2 = m.has("k2");
+
+  const s = new Set();
+  s.add("a");
+  s.add("a");
+  s.add("b");
+  const sHas = s.has("a");
+  s.delete("b");
+  const sHasB = s.has("b");
+
+  const rec = sumTo(120);
+  const fromA = computeFromA(3);
+  const fromB = helper(3);
+  const arr = new Array(3);
+  return (
+    "M:" + mHas + ":" + mGet + ":" + mHas2 +
+    "|S:" + sHas + ":" + sHasB + ":" + s.values().length +
+    "|R:" + rec +
+    "|F:" + fromA + ":" + fromB +
+    "|A:" + Array.isArray(arr) + ":" + arr.length
+  );
+}
+"#,
+    )
+    .unwrap();
+    let entry = dir.join("app/sem.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { runSemanticsCheck } from "../lib/mod_b.js";
+export default function SemPage() {
+  return <text>{runSemanticsCheck()}</text>;
+}
+"#,
+    )
+    .unwrap();
+
+    let ir = compile_tsx_file(&entry).expect("compile semantics fixture");
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let generated_dir = dir.join("generated");
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "SemPage".into(),
+            aot_ir: Some(ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &generated_dir,
+        &crates_dir,
+    )
+    .expect("emit_full_app_crate semantics");
+
+    let bin_dir = generated_dir.join("src/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let mut toml = std::fs::read_to_string(generated_dir.join("Cargo.toml")).unwrap();
+    toml.push_str("\n[[bin]]\nname = \"sem_probe\"\npath = \"src/bin/sem_probe.rs\"\n");
+    std::fs::write(generated_dir.join("Cargo.toml"), toml).unwrap();
+    std::fs::write(
+        bin_dir.join("sem_probe.rs"),
+        r#"
+use pingnative_renderer::PingEngine;
+fn collect_texts(node: &pingnative_runtime::RenderNode, out: &mut Vec<String>) {
+    if let Some(t) = &node.text {
+        if !t.is_empty() {
+            out.push(t.clone());
+        }
+    }
+    for ch in &node.children {
+        collect_texts(ch, out);
+    }
+}
+fn main() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let mut engine = PingEngine::new(pingnative_app_aot::PingNativeMobileApp::new(), 800.0, 600.0);
+            let mut texts = Vec::new();
+            collect_texts(engine.host.tree(), &mut texts);
+            println!("{}", texts.join("||"));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let build = std::process::Command::new("cargo")
+        .args(["build", "--offline", "--bin", "sem_probe"])
+        .current_dir(&generated_dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "sem_probe build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let exe_name = if cfg!(target_os = "windows") {
+        "sem_probe.exe"
+    } else {
+        "sem_probe"
+    };
+    let out = std::process::Command::new(generated_dir.join("target/debug").join(exe_name))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(
+        stdout.contains("M:true:42:false|S:true:false:1|R:7260|F:31:8|A:true:3"),
+        "unexpected semantics output: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -429,8 +429,19 @@ export default function P() {
     pkg: "@floating-ui/react",
     api: "computePosition + offset + flip + shift + useFloating",
     nodeCode: `import { computePosition, offset, flip, shift } from "@floating-ui/dom";
-const ref = { getBoundingClientRect: () => ({ x: 50, y: 50, width: 100, height: 40, top: 50, right: 150, bottom: 90, left: 50 }) };
-const flt = { getBoundingClientRect: () => ({ x: 0, y: 0, width: 80, height: 30, top: 0, right: 80, bottom: 30, left: 0 }) };
+class MockEl {}
+const docEl = Object.assign(new MockEl(), { nodeName: "HTML", clientWidth: 1280, clientHeight: 800, scrollWidth: 1280, scrollHeight: 800, scrollLeft: 0, scrollTop: 0, getBoundingClientRect: () => ({ x: 0, y: 0, width: 1280, height: 800, top: 0, right: 1280, bottom: 800, left: 0 }) });
+const doc = { documentElement: docEl, body: docEl };
+docEl.ownerDocument = doc;
+globalThis.Node = MockEl;
+globalThis.Element = MockEl;
+globalThis.HTMLElement = MockEl;
+globalThis.ShadowRoot = MockEl;
+globalThis.window = { HTMLElement: MockEl, Element: MockEl, Node: MockEl, ShadowRoot: MockEl, document: doc, getComputedStyle: (el) => ({ position: "static", transform: "none", display: "block", direction: "ltr", overflow: "visible", overflowX: "visible", overflowY: "visible", width: (el?.offsetWidth || 1280) + "px", height: (el?.offsetHeight || 800) + "px" }), innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0, devicePixelRatio: 1 };
+doc.defaultView = globalThis.window;
+globalThis.getComputedStyle = globalThis.window.getComputedStyle;
+const ref = Object.assign(new MockEl(), { ownerDocument: doc, parentNode: docEl, offsetWidth: 100, offsetHeight: 40, offsetLeft: 50, offsetTop: 50, offsetParent: null, getBoundingClientRect: () => ({ x: 50, y: 50, width: 100, height: 40, top: 50, right: 150, bottom: 90, left: 50 }) });
+const flt = Object.assign(new MockEl(), { ownerDocument: doc, parentNode: docEl, offsetWidth: 80, offsetHeight: 30, offsetLeft: 0, offsetTop: 0, offsetParent: null, getBoundingClientRect: () => ({ x: 0, y: 0, width: 80, height: 30, top: 0, right: 80, bottom: 30, left: 0 }) });
 const pos = await computePosition(ref, flt, { placement: "bottom", middleware: [offset(8), flip(), shift()] });
 console.log(pos.placement + ":" + Math.round(pos.x) + "," + Math.round(pos.y));`,
     tsx: `import { useState, useEffect } from "react";

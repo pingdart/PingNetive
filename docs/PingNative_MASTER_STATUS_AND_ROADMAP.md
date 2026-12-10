@@ -316,8 +316,8 @@ Do not overwrite previous host results with new host results. Label historical n
 
 ## 9. Final release decision for this snapshot
 
-**Current version: `0.1.0-alpha.5`. Do not bump to beta yet.**
+**Current version: `0.1.0-alpha.5` (Phase 13.9 verified on `win32-x64`).**
 
-The original architectural direction, core compiler/runtime, six target implementations, developer CLI, virtualization and independent SDK distribution on five targets are established by the reports. The main outstanding items are Linux execution and independent distribution, latest Apple regression, authenticated CI, text-editing performance and telemetry correctness, physical hardware, security/accessibility verification and production packaging.
+Phase 13.9 on `win32-x64` verified `3/3` core parity, `9/9` UI packages compiled/mounted/interactive (including `@floating-ui/react@0.27.20` and `react-select@5.10.2`), `7/7` `aot_boundary` tests, `39/39` compiler unit tests, `4/4` CSS, `22/22` renderer, `2/2` router, `38/38` runtime, `22` CLI (`1` ignored), `11/11` TS builds, Next.js `13/13` routes, strict Clippy, `cargo fmt`, and `dumpbin /dependents` release binary audit (`0` WebView/JS engine deps). See `docs/PHASE_13_9_REPORT.md`. Cross-platform re-verification on Linux, macOS, Android, and iOS remains pending their respective target hosts/runners before bumping to `0.1.0-beta.1`.
 
 No repository files have been modified by this consolidation. No build, commit, push, publication or CI execution has been performed here. The proposed priorities and beta acceptance criteria should be reviewed by the project owner.
