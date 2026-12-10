@@ -64,6 +64,7 @@ pub struct JsFuncIr {
     pub body: Vec<JsStmt>,
     pub captures: Vec<(String, StateValue)>,
     pub is_async: bool,
+    pub is_arrow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +85,7 @@ pub enum JsStmt {
     VarDecl {
         pattern: JsPattern,
         init: JsExpr,
+        is_var: bool,
     },
     Assign {
         target: JsAssignTarget,
@@ -129,6 +131,10 @@ pub enum JsStmt {
     Throw(JsExpr),
     Return(Option<JsExpr>),
     Block(Vec<JsStmt>),
+    FnDecl {
+        name: String,
+        fn_id: usize,
+    },
     Break,
     Continue,
 }
@@ -179,6 +185,8 @@ pub enum JsBinOp {
     Pow,
     Eq,
     NotEq,
+    StrictEq,
+    StrictNotEq,
     Lt,
     LtEq,
     Gt,
@@ -198,6 +206,7 @@ pub enum JsBinOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsExpr {
+    Undefined,
     Lit(StateValue),
     Regex {
         pattern: String,
@@ -209,6 +218,7 @@ pub enum JsExpr {
     UnaryNeg(Box<JsExpr>),
     UnaryPlus(Box<JsExpr>),
     UnaryTypeof(Box<JsExpr>),
+    UnaryDelete(Box<JsExpr>),
     UnaryAwait(Box<JsExpr>),
     Binary {
         op: JsBinOp,
@@ -261,6 +271,7 @@ pub enum JsExpr {
 pub enum JsArrayItem {
     Val(JsExpr),
     Spread(JsExpr),
+    Hole,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2285,6 +2296,7 @@ fn expr_has_call(expr: &JsExpr) -> bool {
         }),
         JsExpr::Array(items) => items.iter().any(|it| match it {
             JsArrayItem::Val(e) | JsArrayItem::Spread(e) => expr_has_call(e),
+            JsArrayItem::Hole => false,
         }),
         JsExpr::Ternary {
             cond,
@@ -2341,6 +2353,7 @@ fn expr_calls_unresolved_fn(
             JsArrayItem::Val(e) | JsArrayItem::Spread(e) => {
                 expr_calls_unresolved_fn(e, local_fns, env_consts)
             }
+            JsArrayItem::Hole => false,
         }),
         JsExpr::Ternary {
             cond,
@@ -3445,6 +3458,19 @@ fn tokenize_js(src: &str, path: &Path) -> Result<Vec<JsTok>, CompileError> {
                 }
                 i += 1;
             }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let mut exp_i = i + 1;
+                if exp_i < bytes.len() && (bytes[exp_i] == b'+' || bytes[exp_i] == b'-') {
+                    exp_i += 1;
+                }
+                if exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+                    is_float = true;
+                    i = exp_i;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+            }
             let cleaned = src[start..i].replace('_', "");
             let val = cleaned.parse::<f64>().map_err(|_| CompileError {
                 code: "PING-E0002".into(),
@@ -3924,6 +3950,7 @@ impl<'a> JsParser<'a> {
             body: Vec::new(),
             captures: Vec::new(),
             is_async,
+            is_arrow: false,
         });
         let mut inner_fns = local_fns.clone();
         if !name.is_empty() {
@@ -4039,6 +4066,7 @@ impl<'a> JsParser<'a> {
                             body,
                             captures,
                             is_async: is_method_async && mname != "constructor",
+                            is_arrow: false,
                         });
                         if mname == "constructor" {
                             cdef.ctor_fn = Some(id);
@@ -4144,12 +4172,17 @@ impl<'a> JsParser<'a> {
                 stmt_async,
             ) {
                 if !fname.is_empty() {
-                    local_fns.insert(fname, fid);
+                    local_fns.insert(fname.clone(), fid);
+                    return Ok(Some(JsStmt::FnDecl {
+                        name: fname,
+                        fn_id: fid,
+                    }));
                 }
             }
             return Ok(None);
         }
-        if self.eat_kw("const") || self.eat_kw("let") || self.eat_kw("var") {
+        let is_var = self.eat_kw("var");
+        if is_var || self.eat_kw("const") || self.eat_kw("let") {
             let mut decls = Vec::new();
             loop {
                 let pat = self.parse_pattern(bundle, local_fns, env_consts, local_classes)?;
@@ -4157,13 +4190,21 @@ impl<'a> JsParser<'a> {
                 let init = if self.eat_kind(&JsTokKind::Equal) {
                     self.parse_expr(bundle, local_fns, env_consts, local_classes)?
                 } else {
-                    JsExpr::Lit(StateValue::Null)
+                    JsExpr::Undefined
                 };
                 if !self.eat_kind(&JsTokKind::Comma) {
-                    decls.push(JsStmt::VarDecl { pattern: pat, init });
+                    decls.push(JsStmt::VarDecl {
+                        pattern: pat,
+                        init,
+                        is_var,
+                    });
                     break;
                 }
-                decls.push(JsStmt::VarDecl { pattern: pat, init });
+                decls.push(JsStmt::VarDecl {
+                    pattern: pat,
+                    init,
+                    is_var,
+                });
             }
             self.skip_semi();
             return Ok(if decls.len() == 1 {
@@ -4647,8 +4688,10 @@ impl<'a> JsParser<'a> {
             JsTokKind::Pipe => Some((JsBinOp::BitOr, 4, false)),
             JsTokKind::Caret => Some((JsBinOp::BitXor, 5, false)),
             JsTokKind::Amp => Some((JsBinOp::BitAnd, 6, false)),
-            JsTokKind::EqEq | JsTokKind::EqEqEq => Some((JsBinOp::Eq, 7, false)),
-            JsTokKind::NotEq | JsTokKind::NotEqEq => Some((JsBinOp::NotEq, 7, false)),
+            JsTokKind::EqEq => Some((JsBinOp::Eq, 7, false)),
+            JsTokKind::EqEqEq => Some((JsBinOp::StrictEq, 7, false)),
+            JsTokKind::NotEq => Some((JsBinOp::NotEq, 7, false)),
+            JsTokKind::NotEqEq => Some((JsBinOp::StrictNotEq, 7, false)),
             JsTokKind::Lt => Some((JsBinOp::Lt, 8, false)),
             JsTokKind::LtEq => Some((JsBinOp::LtEq, 8, false)),
             JsTokKind::Gt => Some((JsBinOp::Gt, 8, false)),
@@ -4700,6 +4743,22 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
+        if self.eat_kind(&JsTokKind::PlusPlus) {
+            let target = self.parse_postfix(bundle, local_fns, env_consts, local_classes)?;
+            return Ok(JsExpr::Assign {
+                target: Box::new(target),
+                op: JsAssignOp::Add,
+                value: Box::new(JsExpr::Lit(StateValue::Int(1))),
+            });
+        }
+        if self.eat_kind(&JsTokKind::MinusMinus) {
+            let target = self.parse_postfix(bundle, local_fns, env_consts, local_classes)?;
+            return Ok(JsExpr::Assign {
+                target: Box::new(target),
+                op: JsAssignOp::Sub,
+                value: Box::new(JsExpr::Lit(StateValue::Int(1))),
+            });
+        }
         let mut ops: Vec<u8> = Vec::new();
         loop {
             if self.eat_kind(&JsTokKind::Bang) {
@@ -4710,8 +4769,10 @@ impl<'a> JsParser<'a> {
                 ops.push(2);
             } else if self.eat_kw("typeof") {
                 ops.push(3);
-            } else if self.eat_kw("void") || self.eat_kw("delete") {
+            } else if self.eat_kw("void") {
                 ops.push(4);
+            } else if self.eat_kw("delete") {
+                ops.push(7);
             } else if self.eat_kind(&JsTokKind::Tilde) {
                 ops.push(5);
             } else if self.eat_kw("await") {
@@ -4729,6 +4790,7 @@ impl<'a> JsParser<'a> {
                 3 => JsExpr::UnaryTypeof(Box::new(expr)),
                 5 => JsExpr::UnaryBitNot(Box::new(expr)),
                 6 => JsExpr::UnaryAwait(Box::new(expr)),
+                7 => JsExpr::UnaryDelete(Box::new(expr)),
                 _ => JsExpr::Seq(vec![expr, JsExpr::Lit(StateValue::Null)]),
             };
         }
@@ -4876,9 +4938,8 @@ impl<'a> JsParser<'a> {
             }
             JsTokKind::Ident(id) if id == "true" => Ok(JsExpr::Lit(StateValue::Bool(true))),
             JsTokKind::Ident(id) if id == "false" => Ok(JsExpr::Lit(StateValue::Bool(false))),
-            JsTokKind::Ident(id) if id == "null" || id == "undefined" => {
-                Ok(JsExpr::Lit(StateValue::Null))
-            }
+            JsTokKind::Ident(id) if id == "null" => Ok(JsExpr::Lit(StateValue::Null)),
+            JsTokKind::Ident(id) if id == "undefined" => Ok(JsExpr::Undefined),
             JsTokKind::Ident(id) if id == "function" => {
                 let mut opt_name = String::new();
                 if let JsTokKind::Ident(_) = self.peek().kind {
@@ -4901,6 +4962,7 @@ impl<'a> JsParser<'a> {
                     body: Vec::new(),
                     captures: Vec::new(),
                     is_async: is_fn_async,
+                    is_arrow: false,
                 });
                 let mut fn_local = local_fns.clone();
                 if !opt_name.is_empty() {
@@ -5008,6 +5070,7 @@ impl<'a> JsParser<'a> {
                 while self.peek().kind != JsTokKind::RBracket && self.peek().kind != JsTokKind::Eof
                 {
                     if self.eat_kind(&JsTokKind::Comma) {
+                        items.push(JsArrayItem::Hole);
                         continue;
                     }
                     if self.eat_kind(&JsTokKind::DotDotDot) {
@@ -5108,6 +5171,7 @@ impl<'a> JsParser<'a> {
                                 body,
                                 captures,
                                 is_async: is_obj_method_async,
+                                is_arrow: false,
                             });
                             entries.push(JsObjItem::Prop {
                                 key,
@@ -5200,6 +5264,7 @@ impl<'a> JsParser<'a> {
             body,
             captures,
             is_async,
+            is_arrow: true,
         });
         Ok(JsExpr::FnRef(fid))
     }
@@ -5252,7 +5317,7 @@ impl<'a> JsParser<'a> {
 
 fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
     match expr {
-        JsExpr::Lit(_) | JsExpr::Regex { .. } | JsExpr::FnRef(_) => {}
+        JsExpr::Undefined | JsExpr::Lit(_) | JsExpr::Regex { .. } | JsExpr::FnRef(_) => {}
         JsExpr::Var(name) | JsExpr::PostfixUpdate { var: name, .. } => {
             out.insert(name.clone());
         }
@@ -5260,6 +5325,7 @@ fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
         | JsExpr::UnaryNeg(e)
         | JsExpr::UnaryPlus(e)
         | JsExpr::UnaryTypeof(e)
+        | JsExpr::UnaryDelete(e)
         | JsExpr::UnaryAwait(e)
         | JsExpr::UnaryBitNot(e) => collect_expr_vars(e, out),
         JsExpr::Assign { target, value, .. } => {
@@ -5283,6 +5349,7 @@ fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
             for item in items {
                 match item {
                     JsArrayItem::Val(e) | JsArrayItem::Spread(e) => collect_expr_vars(e, out),
+                    JsArrayItem::Hole => {}
                 }
             }
         }
@@ -5378,7 +5445,7 @@ fn collect_pattern_bound_names(pat: &JsPattern, out: &mut HashSet<String>) {
 
 fn collect_stmt_vars(stmt: &JsStmt, out: &mut HashSet<String>) {
     match stmt {
-        JsStmt::VarDecl { pattern, init } => {
+        JsStmt::VarDecl { pattern, init, .. } => {
             collect_pattern_vars(pattern, out);
             collect_expr_vars(init, out);
         }
@@ -5493,7 +5560,7 @@ fn collect_stmt_vars(stmt: &JsStmt, out: &mut HashSet<String>) {
                 collect_expr_vars(e, out);
             }
         }
-        JsStmt::Break | JsStmt::Continue => {}
+        JsStmt::FnDecl { .. } | JsStmt::Break | JsStmt::Continue => {}
     }
 }
 
@@ -6959,7 +7026,7 @@ fn exec_block(
             return Err(StateValue::Text("AOT loop fuel limit reached".into()));
         }
         match stmt {
-            JsStmt::VarDecl { pattern, init } => {
+            JsStmt::VarDecl { pattern, init, .. } => {
                 let v = eval_js_expr_in(init, bundle, frame)?;
                 bind_pattern(pattern, &v, bundle, frame);
                 if let JsPattern::Ident(name) = pattern {
@@ -7223,6 +7290,7 @@ fn exec_block(
                 };
                 return Ok(ControlFlow::Return(val));
             }
+            JsStmt::FnDecl { .. } => {}
             JsStmt::Break => return Ok(ControlFlow::Break),
             JsStmt::Continue => return Ok(ControlFlow::Continue),
         }
@@ -7491,6 +7559,7 @@ fn eval_js_expr_inner(
     frame: &mut EvalFrame,
 ) -> Result<StateValue, StateValue> {
     match expr {
+        JsExpr::Undefined => Ok(StateValue::Null),
         JsExpr::Lit(v) => Ok(v.clone()),
         JsExpr::Regex { pattern, flags } => {
             let mut map = BTreeMap::new();
@@ -7662,6 +7731,10 @@ fn eval_js_expr_inner(
                 Ok(StateValue::Text(js_typeof(&v).into()))
             }
         }
+        JsExpr::UnaryDelete(inner) => {
+            let _ = eval_js_expr_in(inner, bundle, frame)?;
+            Ok(StateValue::Bool(true))
+        }
         JsExpr::UnaryAwait(inner) => {
             let v = eval_js_expr_in(inner, bundle, frame)?;
             if let StateValue::Object(ref m) = v {
@@ -7775,6 +7848,7 @@ fn eval_js_expr_inner(
                     JsArrayItem::Spread(e) => {
                         out.extend_from_slice(eval_js_expr_in(e, bundle, frame)?.items());
                     }
+                    JsArrayItem::Hole => out.push(StateValue::Null),
                 }
             }
             Ok(StateValue::Array(out))
@@ -10162,8 +10236,8 @@ fn apply_js_binop(op: JsBinOp, l: &StateValue, r: &StateValue) -> StateValue {
             }
         }
         JsBinOp::Pow => StateValue::Float(l.as_f64().powf(r.as_f64())),
-        JsBinOp::Eq => StateValue::Bool(l == r),
-        JsBinOp::NotEq => StateValue::Bool(l != r),
+        JsBinOp::Eq | JsBinOp::StrictEq => StateValue::Bool(l == r),
+        JsBinOp::NotEq | JsBinOp::StrictNotEq => StateValue::Bool(l != r),
         JsBinOp::Lt => StateValue::Bool(
             if let (StateValue::Text(ls), StateValue::Text(rs)) = (l, r) {
                 ls < rs
@@ -11316,4 +11390,5 @@ fn __ping_js_call_method(__r: StateValue, prop: &str, __args: &[StateValue]) -> 
     out
 }
 
+include!("js_aot_heap.rs");
 include!("js_aot_emit.rs");

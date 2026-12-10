@@ -1,0 +1,5 @@
+{
+  "E1_unknown_method_throws": "M5.6",
+  "R3_ref_object_alias_write": "M6",
+  "R4_ref_object_member_write": "M6"
+}

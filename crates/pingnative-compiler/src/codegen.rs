@@ -197,7 +197,16 @@ pub fn emit_rust_module_with_nav(ir: &ComponentIr, nav_routes: &HashMap<String, 
 
     if !ir.js_bundle.functions.is_empty() {
         let _ = writeln!(out);
-        out.push_str(&crate::js_aot::emit_rust_js_bundle(&ir.js_bundle));
+        if ir.js_semantics == crate::ir::JsSemanticsMode::Heap {
+            match crate::js_aot::emit_rust_js_bundle_heap(&ir.js_bundle) {
+                Ok(code) => out.push_str(&code),
+                Err(msg) => {
+                    let _ = writeln!(out, "compile_error!({:?});", msg);
+                }
+            }
+        } else {
+            out.push_str(&crate::js_aot::emit_rust_js_bundle(&ir.js_bundle));
+        }
     }
 
     let state_value_import = if out[body_start..].contains("StateValue") {
@@ -394,6 +403,15 @@ pub fn emit_native_crate(
         .join("pingnative-css")
         .to_string_lossy()
         .replace('\\', "/");
+    let heap_dep = if ir.js_semantics == crate::ir::JsSemanticsMode::Heap {
+        let js_runtime_path = workspace_crates_dir
+            .join("pingnative-js-runtime")
+            .to_string_lossy()
+            .replace('\\', "/");
+        format!("pingnative-js-runtime = {{ path = \"{js_runtime_path}\" }}\n")
+    } else {
+        String::new()
+    };
 
     let cargo_toml = format!(
         r#"[package]
@@ -414,7 +432,7 @@ path = "src/main.rs"
 pingnative-css = {{ path = "{css_path}" }}
 pingnative-runtime = {{ path = "{runtime_path}" }}
 pingnative-renderer = {{ path = "{renderer_path}" }}
-"#
+{heap_dep}"#
     );
     fs::write(out_dir.join("Cargo.toml"), cargo_toml)?;
 
@@ -576,6 +594,22 @@ pub fn emit_full_app_crate(
         .join("pingnative-css")
         .to_string_lossy()
         .replace('\\', "/");
+    let needs_heap_runtime = routes.iter().any(|r| {
+        r.aot_ir
+            .as_ref()
+            .is_some_and(|ir| ir.js_semantics == crate::ir::JsSemanticsMode::Heap)
+    }) || navbar_ir
+        .as_ref()
+        .is_some_and(|ir| ir.js_semantics == crate::ir::JsSemanticsMode::Heap);
+    let heap_dep = if needs_heap_runtime {
+        let js_runtime_path = workspace_crates_dir
+            .join("pingnative-js-runtime")
+            .to_string_lossy()
+            .replace('\\', "/");
+        format!("pingnative-js-runtime = {{ path = \"{js_runtime_path}\" }}\n")
+    } else {
+        String::new()
+    };
 
     let cargo_toml = format!(
         r#"[package]
@@ -597,7 +631,7 @@ pingnative-css = {{ path = "{css_path}" }}
 pingnative-router = {{ path = "{router_path}" }}
 pingnative-runtime = {{ path = "{runtime_path}" }}
 pingnative-renderer = {{ path = "{renderer_path}" }}
-"#
+{heap_dep}"#
     );
     fs::write(out_dir.join("Cargo.toml"), cargo_toml)?;
 

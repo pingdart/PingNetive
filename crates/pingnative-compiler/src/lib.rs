@@ -11,10 +11,11 @@ pub mod resolver;
 
 pub use codegen::{emit_full_app_crate, emit_native_crate, emit_rust_module, AppRouteCodegen};
 pub use interpreter::IrNativeApp;
-pub use ir::{ComponentIr, ExprIr, JsxNodeIr, StateHookIr};
+pub use ir::{ComponentIr, ExprIr, JsSemanticsMode, JsxNodeIr, StateHookIr};
 pub use lexer::CompileError;
 pub use parser::{
-    compile_tsx, compile_tsx_file, compile_tsx_file_for_target, compile_tsx_for_target,
+    compile_tsx, compile_tsx_file, compile_tsx_file_for_target,
+    compile_tsx_file_for_target_with_semantics, compile_tsx_for_target, compile_tsx_with_semantics,
     extract_safe_area_from_tsx,
 };
 

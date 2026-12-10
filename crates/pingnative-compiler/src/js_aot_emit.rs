@@ -124,7 +124,7 @@ fn emit_bind_pattern_rust(pat: &JsPattern, val_expr: &str) -> String {
 fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
     let pad = "    ".repeat(indent);
     match stmt {
-        JsStmt::VarDecl { pattern, init } => {
+        JsStmt::VarDecl { pattern, init, .. } => {
             let rhs = emit_js_expr_rust(init);
             emit_bind_pattern_rust(pattern, &rhs)
         }
@@ -393,6 +393,7 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
             ),
             None => format!("{pad}return (StateValue::Null, __ping_js_get(&__env, \"this\"));\n"),
         },
+        JsStmt::FnDecl { .. } => String::new(),
         JsStmt::Break => {
             if in_loop {
                 format!("{pad}break '__pn_loop;\n")
@@ -441,6 +442,7 @@ fn emit_js_args_vec_rust(args: &[JsExpr]) -> String {
 
 fn emit_js_expr_rust(expr: &JsExpr) -> String {
     match expr {
+        JsExpr::Undefined => "StateValue::Null".into(),
         JsExpr::Lit(v) => match v {
             StateValue::Null => "StateValue::Null".into(),
             StateValue::Bool(b) => format!("StateValue::Bool({b})"),
@@ -552,6 +554,7 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             "{{ let __tv = {}; match &__tv {{ StateValue::Text(t) if t.starts_with({FN_TAG_PREFIX:?}) || t.starts_with(\"__pn_fn:\") || t.starts_with(\"__pn_builtin:\") || t.starts_with(\"__pn_ev__:\") || t.starts_with(\"__pn_react_set:\") => StateValue::Text(\"function\".into()), StateValue::Object(m) if m.contains_key(\"__pn_callable\") => StateValue::Text(\"function\".into()), _ => StateValue::Text(pingnative_runtime::web_apis::js_typeof(&__tv).into()) }} }}",
             emit_js_expr_rust(inner)
         ),
+        JsExpr::UnaryDelete(inner) => format!("{{ let _ = {}; StateValue::Bool(true) }}", emit_js_expr_rust(inner)),
         JsExpr::UnaryAwait(inner) => format!(
             "pingnative_runtime::browser::aot_await_promise({})",
             emit_js_expr_rust(inner)
@@ -589,8 +592,8 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                         JsBinOp::Mul => "*",
                         JsBinOp::Div => "/",
                         JsBinOp::Mod => "%",
-                        JsBinOp::Eq => "==",
-                        JsBinOp::NotEq => "!=",
+                        JsBinOp::Eq | JsBinOp::StrictEq => "==",
+                        JsBinOp::NotEq | JsBinOp::StrictNotEq => "!=",
                         JsBinOp::Lt => "<",
                         JsBinOp::LtEq => "<=",
                         JsBinOp::Gt => ">",
@@ -623,6 +626,7 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                         "__a.extend_from_slice(({}).items()); ",
                         emit_js_expr_rust(e)
                     )),
+                    JsArrayItem::Hole => s.push_str("__a.push(StateValue::Null); "),
                 }
             }
             s.push_str("StateValue::Array(__a) }");

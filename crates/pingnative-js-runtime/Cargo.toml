@@ -1,0 +1,13 @@
+[package]
+name = "pingnative-js-runtime"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "JavaScript value, string, number and equality semantics for PingNative native AOT output (no parser, no evaluator, no dependencies)."
+
+[dependencies]
+
+# Used only by `examples/measure.rs` to report the real size of the current `StateValue`.
+# Not part of the library's dependency tree.
+[dev-dependencies]
+pingnative-runtime = { path = "../pingnative-runtime" }

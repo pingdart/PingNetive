@@ -146,6 +146,24 @@ pingnative bench --app examples/my-app --json
 
 ## 5. Latest verification and benchmark baseline
 
+### Independent audit and Phase 13.9A recovery (`darwin-arm64`, `recovery/phase13-9a` @ `4777a9b`, based on `26abb01`; not pushed)
+
+Current defensible status: **Phase 13.8 Advanced Alpha.** Commit `b666254` (reported Phase 13.9 / Windows `9/9` interactive) is not in this checkout and its results are **unverified**.
+
+| Check | Measured result |
+|---|---|
+| `cargo fmt --all -- --check` | Pass (failed on `26abb01`) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Pass, 0 warnings (failed on `26abb01` with 5 warnings) |
+| `cargo test --workspace` | **131 passed, 0 failed, 2 ignored** (CLI 23+1, compiler 39 + `aot_boundary` 5, CSS 4, renderer 19, router 2, runtime 39+1) |
+| Phase 13.7 production binary differential | **7/7** parity, **1/1** diagnostic |
+| Phase 13.8 core parity | **3/3** |
+| Phase 13.8 UI matrix | **9/9** compiled, **9/9** mounted, **7/9** interactive (`react-select` keyboard selection fails; `@floating-ui/react` reference probe invalid in plain Node) |
+| Release macOS `.app` binary audit | `3,374,160 B`; Apple system frameworks only; 0 WebKit/JavaScriptCore/V8/Hermes/QuickJS/compiler-evaluator strings; 0 `.js` files |
+| TypeScript / Web | 11/11 builds, 10/10 tests, Next.js 13/13 routes |
+| Windows, Linux, Android, iOS | Not re-run in this audit |
+
+Open correctness gaps (not implemented): `Map`/`Set` object-identity semantics, `WeakMap`/`WeakSet`, silent `Null` on some unknown-call paths, `Proxy` (rejected with `PING-E1301`). The Rust-test count differed from earlier reports (`128`/`134`); earlier Windows/macOS figures are historical and not reproduced here. Package-specific adapters (`axios`, `zod`, `zustand`, `react-hook-form`, `framer-motion`, etc. in `adapters.rs`) are distinct from direct `node_modules` source AOT and should be reported separately.
+
 ### Latest macOS (`darwin-arm64`) Phase 13.8 report (`eb6d9ba` + Phase 13.8)
 
 | Check | Measured result (`darwin-arm64`) |

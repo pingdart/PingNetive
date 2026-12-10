@@ -376,9 +376,17 @@ pub struct JsxNodeIr {
     pub children: Vec<JsxNodeIr>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JsSemanticsMode {
+    #[default]
+    Legacy,
+    Heap,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentIr {
     pub name: String,
+    pub js_semantics: JsSemanticsMode,
     pub states: Vec<StateHookIr>,
     pub refs: Vec<RefHookIr>,
     pub effects: Vec<EffectIr>,
