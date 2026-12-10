@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::collections::{IteratorData, MapData, SetData, WeakMapData, WeakSetData};
 use crate::error::ErrorKind;
 use crate::handle::ObjectId;
 use crate::property::{PropKey, Property, PropertyMap, PropertySlot};
@@ -316,6 +317,11 @@ pub enum ObjectKind {
     Function(FunctionData),
     Scope(ScopeData),
     Error(ErrorKind),
+    Map(MapData),
+    Set(SetData),
+    WeakMap(WeakMapData),
+    WeakSet(WeakSetData),
+    Iterator(IteratorData),
 }
 
 /// An object stored in the heap.
@@ -380,6 +386,10 @@ impl HeapObject {
     pub(crate) fn estimate(&self) -> usize {
         let kind = match &self.kind {
             ObjectKind::Array(a) => a.bytes(),
+            ObjectKind::Map(m) => m.bytes(),
+            ObjectKind::Set(s) => s.bytes(),
+            ObjectKind::WeakMap(w) => w.bytes(),
+            ObjectKind::WeakSet(w) => w.bytes(),
             ObjectKind::Scope(s) => {
                 let cap = s.slots.capacity();
                 let buf = if cap > 0 {
@@ -424,9 +434,15 @@ impl Trace for HeapObject {
         self.proto.trace(visitor);
         self.props.properties().for_each(|p| p.trace(visitor));
         match &self.kind {
-            ObjectKind::Ordinary | ObjectKind::Error(_) => {}
+            ObjectKind::Ordinary
+            | ObjectKind::Error(_)
+            | ObjectKind::WeakMap(_)
+            | ObjectKind::WeakSet(_) => {}
             ObjectKind::Array(a) => a.trace(visitor),
             ObjectKind::Function(f) => f.env.trace(visitor),
+            ObjectKind::Map(m) => m.trace(visitor),
+            ObjectKind::Set(s) => s.trace(visitor),
+            ObjectKind::Iterator(it) => it.trace(visitor),
             ObjectKind::Scope(s) => {
                 s.parent.trace(visitor);
                 s.slots.iter().flatten().for_each(|v| v.trace(visitor));

@@ -397,7 +397,7 @@ impl PropertyMap {
                         + if cap == 0 { 16 } else { 0 };
                 }
                 if let Some(m) = &self.lookup {
-                    if m.len() * 8 >= m.capacity() * 7 {
+                    if (m.len() + 1) * 8 >= m.capacity() * 7 {
                         let cur = m.capacity().max(1);
                         let next = (cur * 2).max(16);
                         growth += (next - cur) * (std::mem::size_of::<(PropKey, usize)>() + 1) + 32;

@@ -254,6 +254,10 @@ fn root_registration_update_removal_and_stale_root_errors() {
 #[test]
 fn deep_one_million_object_graph_traces_without_recursion_and_reclaims() {
     let mut realm = Realm::with_config(RealmConfig {
+        limits: Limits {
+            max_bytes: 1024 * 1024 * 1024,
+            ..Default::default()
+        },
         gc: GcConfig {
             auto_collect: false,
             ..Default::default()
@@ -499,6 +503,10 @@ fn deterministic_randomized_heap_graphs_preserve_reachable_and_reclaim_unreachab
     };
 
     let mut realm = Realm::with_config(RealmConfig {
+        limits: Limits {
+            max_bytes: 1024 * 1024 * 1024,
+            ..Default::default()
+        },
         gc: GcConfig {
             auto_collect: false,
             ..Default::default()

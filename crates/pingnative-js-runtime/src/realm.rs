@@ -63,6 +63,11 @@ pub struct Intrinsics {
     pub type_error_prototype: ObjectId,
     pub range_error_prototype: ObjectId,
     pub reference_error_prototype: ObjectId,
+    pub map_prototype: ObjectId,
+    pub set_prototype: ObjectId,
+    pub weak_map_prototype: ObjectId,
+    pub weak_set_prototype: ObjectId,
+    pub iterator_prototype: ObjectId,
 }
 
 impl Intrinsics {
@@ -136,6 +141,11 @@ impl Realm {
         let type_error_prototype = alloc(Some(error_prototype), ObjectKind::Ordinary);
         let range_error_prototype = alloc(Some(error_prototype), ObjectKind::Ordinary);
         let reference_error_prototype = alloc(Some(error_prototype), ObjectKind::Ordinary);
+        let map_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
+        let set_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
+        let weak_map_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
+        let weak_set_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
+        let iterator_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
         let intrinsics = Intrinsics {
             object_prototype,
             function_prototype,
@@ -144,6 +154,11 @@ impl Realm {
             type_error_prototype,
             range_error_prototype,
             reference_error_prototype,
+            map_prototype,
+            set_prototype,
+            weak_map_prototype,
+            weak_set_prototype,
+            iterator_prototype,
         };
         let mut realm = Realm {
             id,
@@ -289,6 +304,11 @@ impl Realm {
             self.intrinsics.type_error_prototype,
             self.intrinsics.range_error_prototype,
             self.intrinsics.reference_error_prototype,
+            self.intrinsics.map_prototype,
+            self.intrinsics.set_prototype,
+            self.intrinsics.weak_map_prototype,
+            self.intrinsics.weak_set_prototype,
+            self.intrinsics.iterator_prototype,
         ];
         self.roots.collect_root_objects(&mut root_ids);
         let roots_bytes = self.roots.bytes();

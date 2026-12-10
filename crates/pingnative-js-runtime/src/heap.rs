@@ -18,7 +18,7 @@ use std::time::Instant;
 use crate::error::{HeapError, LimitKind, MemoryLimit};
 use crate::gc::{GcError, GcReport, WeakTracer};
 use crate::handle::{ObjectId, RealmId};
-use crate::object::HeapObject;
+use crate::object::{HeapObject, ObjectKind};
 use crate::trace::Trace;
 
 /// Flat estimated cost of one boxed `HeapObject` plus allocator header overhead.
@@ -345,9 +345,40 @@ impl JsHeap {
         }
         self.drain_mark_worklist()?;
 
-        if let Some(wt) = weak {
-            loop {
-                let mut newly_marked = Vec::new();
+        // Built-in ephemeron fixed-point loop for marked `WeakMap` objects + external `WeakTracer`.
+        let mut weak_maps: Vec<usize> = Vec::new();
+        let mut weak_sets: Vec<usize> = Vec::new();
+        for idx in 0..slot_count {
+            if ((self.gc_marks[idx >> 6] >> (idx & 63)) & 1) != 0 {
+                if let Some(obj) = self.slots[idx].object.as_deref() {
+                    match &obj.kind {
+                        ObjectKind::WeakMap(w) if w.len_for_gc() > 0 => weak_maps.push(idx),
+                        ObjectKind::WeakSet(w) if w.len_for_gc() > 0 => weak_sets.push(idx),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut weak_mut = weak;
+        loop {
+            let mut newly_marked = Vec::new();
+            for &wm_idx in &weak_maps {
+                if let Some(obj) = self.slots[wm_idx].object.as_deref() {
+                    if let ObjectKind::WeakMap(wm) = &obj.kind {
+                        for (k_id, v) in &wm.entries {
+                            if self.is_slot_marked_id(*k_id) {
+                                v.trace(&mut |child| {
+                                    if !self.is_slot_marked_id(child) {
+                                        newly_marked.push(child);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(wt) = weak_mut.as_deref_mut() {
                 let realm = self.realm;
                 let slots = &self.slots;
                 let marks = &self.gc_marks;
@@ -359,22 +390,70 @@ impl JsHeap {
                     matches!(slots.get(idx), Some(s) if s.generation == id.generation() && s.object.is_some())
                         && ((marks[idx >> 6] >> (idx & 63)) & 1) != 0
                 };
-                let changed = wt.trace_ephemerons(&is_marked, &mut |id| {
+                let _ = wt.trace_ephemerons(&is_marked, &mut |id| {
                     newly_marked.push(id);
                 });
-                let mut any_new = false;
-                for id in newly_marked {
-                    if self.mark_object(id)? {
-                        any_new = true;
-                    }
-                }
-                if !self.gc_worklist.is_empty() {
-                    self.drain_mark_worklist()?;
-                }
-                if !changed && !any_new {
-                    break;
+            }
+            let mut any_new = false;
+            for id in newly_marked {
+                if self.mark_object(id)? {
+                    any_new = true;
                 }
             }
+            if !self.gc_worklist.is_empty() {
+                self.drain_mark_worklist()?;
+            }
+            if !any_new {
+                break;
+            }
+        }
+
+        // Prune unreachable weak entries from marked WeakMaps & WeakSets before sweeping slots.
+        for &wm_idx in &weak_maps {
+            let realm = self.realm;
+            let mut dead_keys = Vec::new();
+            if let Some(obj) = self.slots[wm_idx].object.as_deref() {
+                if let ObjectKind::WeakMap(wm) = &obj.kind {
+                    for &k_id in wm.entries.keys() {
+                        if k_id.realm() == realm && !self.is_slot_marked_id(k_id) {
+                            dead_keys.push(k_id);
+                        }
+                    }
+                }
+            }
+            if !dead_keys.is_empty() {
+                if let Some(obj) = self.slots[wm_idx].object.as_deref_mut() {
+                    if let ObjectKind::WeakMap(wm) = &mut obj.kind {
+                        for dk in dead_keys {
+                            wm.remove_entry(dk);
+                        }
+                    }
+                }
+            }
+        }
+        for &ws_idx in &weak_sets {
+            let realm = self.realm;
+            let mut dead_vals = Vec::new();
+            if let Some(obj) = self.slots[ws_idx].object.as_deref() {
+                if let ObjectKind::WeakSet(ws) = &obj.kind {
+                    for &v_id in &ws.entries {
+                        if v_id.realm() == realm && !self.is_slot_marked_id(v_id) {
+                            dead_vals.push(v_id);
+                        }
+                    }
+                }
+            }
+            if !dead_vals.is_empty() {
+                if let Some(obj) = self.slots[ws_idx].object.as_deref_mut() {
+                    if let ObjectKind::WeakSet(ws) = &mut obj.kind {
+                        for dv in dead_vals {
+                            ws.entries.remove(&dv);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(wt) = weak_mut {
             let realm = self.realm;
             let slots = &self.slots;
             let marks = &self.gc_marks;
@@ -394,16 +473,33 @@ impl JsHeap {
         let mut reclaimed_objects = 0usize;
         let mut reclaimed_bytes = 0usize;
         let mut total_obj_bytes = 0usize;
+        let mut dead_iter_targets: Vec<ObjectId> = Vec::new();
         for idx in 0..slot_count {
             let marked = ((self.gc_marks[idx >> 6] >> (idx & 63)) & 1) != 0;
             if self.slots[idx].object.is_some() {
                 if !marked {
+                    if let Some(obj) = self.slots[idx].object.as_deref() {
+                        if let ObjectKind::Iterator(it) = &obj.kind {
+                            if !it.exhausted {
+                                dead_iter_targets.push(it.target);
+                            }
+                        }
+                    }
                     reclaimed_bytes += self.free_slot(idx);
                     reclaimed_objects += 1;
                 } else if let Some(obj) = self.slots[idx].object.as_mut() {
                     let exact = obj.estimate();
                     obj.accounted = exact;
                     total_obj_bytes += exact;
+                }
+            }
+        }
+        for target_id in dead_iter_targets {
+            if let Ok(obj) = self.get_mut(target_id) {
+                match &mut obj.kind {
+                    ObjectKind::Map(m) => m.active_iterators = m.active_iterators.saturating_sub(1),
+                    ObjectKind::Set(s) => s.active_iterators = s.active_iterators.saturating_sub(1),
+                    _ => {}
                 }
             }
         }
@@ -434,6 +530,17 @@ impl JsHeap {
             total_ns,
             exceeded_pause_budget,
         })
+    }
+
+    fn is_slot_marked_id(&self, id: ObjectId) -> bool {
+        if id.realm() != self.realm {
+            return false;
+        }
+        let idx = id.index() as usize;
+        matches!(
+            self.slots.get(idx),
+            Some(s) if s.generation == id.generation() && s.object.is_some()
+        ) && ((self.gc_marks[idx >> 6] >> (idx & 63)) & 1) != 0
     }
 
     fn mark_object(&mut self, id: ObjectId) -> Result<bool, GcError> {

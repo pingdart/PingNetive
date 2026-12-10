@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod collections;
 pub mod equality;
 pub mod error;
 pub mod functions;
@@ -37,6 +38,7 @@ pub mod value;
 mod arrays;
 mod objects;
 
+pub use collections::{IteratorData, IteratorKind, MapData, SetData, WeakMapData, WeakSetData};
 pub use equality::{loose_equals, same_value, same_value_zero, strict_equals, ObjectCoercion};
 pub use error::{
     codes, Abrupt, ErrorKind, HeapError, JsResult, LimitKind, MemoryLimit, Unsupported,

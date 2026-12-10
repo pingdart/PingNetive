@@ -75,6 +75,10 @@ fn bench_scale(n: usize, samples: usize) {
         PEAK_BYTES.store(base_live, Ordering::Relaxed);
 
         let mut realm = Realm::with_config(RealmConfig {
+            limits: Limits {
+                max_bytes: 1024 * 1024 * 1024,
+                ..Default::default()
+            },
             gc: GcConfig {
                 auto_collect: false,
                 ..Default::default()

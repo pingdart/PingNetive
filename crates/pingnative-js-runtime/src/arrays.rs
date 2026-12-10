@@ -80,6 +80,10 @@ impl Realm {
                 self.roots.push_frame_value(JsValue::Object(id));
                 let gc_res = self.collect_garbage();
                 self.roots.pop_frame_mark(mark);
+                if self.heap.total_bytes_in_use() > self.heap.limits().max_bytes {
+                    self.roots.shrink_frame_if_empty();
+                    self.heap.set_roots_bytes(self.roots.bytes());
+                }
                 if let Err(crate::gc::GcError::InvalidHandle(e)) = gc_res {
                     return Err(Abrupt::InvalidHandle(e));
                 }
