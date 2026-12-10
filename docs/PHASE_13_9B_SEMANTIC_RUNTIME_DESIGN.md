@@ -5,6 +5,8 @@
 **Stage:** Phase 13.8 Advanced Alpha. Commit `b666254` (reported Phase 13.9) is unrecovered and unverified.
 **Scope rule:** this phase changes documentation only. No compiler or runtime code was modified.
 
+> **Superseded decisions (M0 review):** D3 (UTF-8 strings) is replaced by a `JsString` with UTF-16 code-unit semantics, and D8 (thread-confined `Rc` realm) is replaced by a `Send` realm with exclusive access and no `Rc`. Milestone numbering follows the approved roadmap. See `PHASE_13_9B_M0_AUDIT.md` sections 0, 1.2 and 3. Sections 3.2, 4.4, 11 and 15 of this document should be read with those amendments.
+
 Every statement is labelled **[Measured]** (observed by running code), **[Code]** (read from source, file cited), or **[Proposed]** (design decision, not yet built).
 
 ---
