@@ -34,5 +34,23 @@
     "category": "basic-ts-functions",
     "description": "Primitives, UTF-16 code units, scientific notation, Math helpers",
     "ts": "const u = undefined;\nreturn [u === null, typeof u, typeof null, NaN === NaN, Object.is(NaN, NaN), \"😀\".length, Math.max(3, 9, 2), Math.floor(4.9)].join(\"|\");"
+  },
+  {
+    "id": "ts_m1_1_primitives_typeof_console",
+    "category": "m1-variables-and-types",
+    "description": "Task M1.1: primitives, undefined let, and typeof console.log output",
+    "ts": "const numberValue = 100;\nconst stringValue = \"PingNative\";\nconst booleanValue = true;\nconst nullValue = null;\nlet undefinedValue;\nconsole.log(numberValue);\nconsole.log(stringValue);\nconsole.log(booleanValue);\nconsole.log(nullValue);\nconsole.log(undefinedValue);\nconsole.log(typeof numberValue);\nconsole.log(typeof stringValue);\nconsole.log(typeof booleanValue);\nconsole.log(typeof nullValue);\nconsole.log(typeof undefinedValue);"
+  },
+  {
+    "id": "ts_m1_2_js_coercion_tricky_expressions",
+    "category": "m2-operators-and-coercion",
+    "description": "JS coercion, float precision, null==undefined, Boolean([])/{}, Infinity, UTF-16",
+    "ts": "return [1 + \"2\", \"5\" - 2, null == undefined, null === undefined, 0.1 + 0.2, NaN === NaN, Boolean([]), Boolean({}), 1 / 0, \"😀\".length].join(\"|\");"
+  },
+  {
+    "id": "ts_calculate_total",
+    "category": "advanced-business-logic",
+    "description": "TypeScript typed calculateTotal with .filter() and .reduce()",
+    "ts": "function calculateTotal(prices: number[]): number {\n  return prices.filter(price => price >= 100).reduce((total, price) => total + price, 0);\n}\nconsole.log(calculateTotal([50, 100, 150, 250]));"
   }
 ]
