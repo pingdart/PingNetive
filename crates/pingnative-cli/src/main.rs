@@ -16,6 +16,7 @@ mod ios_proj;
 mod linux_pkg;
 mod scanner;
 mod term_log;
+mod test_cmd;
 
 use android_dev_server::{start_android_live_server, ANDROID_DEV_PORT};
 use config::{load_app_config, AppConfig};
@@ -105,6 +106,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "doctor" => scanner::run_doctor(),
+        "test" => test_cmd::run_test_command(&args[1..]),
         "info" => {
             println!("PingNative CLI & Engine v0.1.0-alpha.5");
             println!(

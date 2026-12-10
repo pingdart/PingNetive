@@ -4181,6 +4181,55 @@ impl<'a> JsParser<'a> {
             }
             return Ok(None);
         }
+        if self.eat_kw("interface") {
+            while self.peek().kind != JsTokKind::Eof && self.peek().kind != JsTokKind::LBrace {
+                self.bump();
+            }
+            if self.eat_kind(&JsTokKind::LBrace) {
+                let mut depth = 1usize;
+                while depth > 0 && self.peek().kind != JsTokKind::Eof {
+                    match self.bump().kind {
+                        JsTokKind::LBrace => depth += 1,
+                        JsTokKind::RBrace => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if self.eat_kw("type")
+            && matches!(self.peek().kind, JsTokKind::Ident(_))
+            && matches!(self.peek_n(1).kind, JsTokKind::Equal | JsTokKind::Lt)
+        {
+            let mut brace_depth = 0usize;
+            while self.peek().kind != JsTokKind::Eof {
+                match self.peek().kind {
+                    JsTokKind::LBrace => {
+                        brace_depth += 1;
+                        self.bump();
+                    }
+                    JsTokKind::RBrace => {
+                        if brace_depth == 0 {
+                            break;
+                        }
+                        brace_depth -= 1;
+                        self.bump();
+                        if brace_depth == 0 {
+                            self.skip_semi();
+                            break;
+                        }
+                    }
+                    JsTokKind::Semicolon if brace_depth == 0 => {
+                        self.bump();
+                        break;
+                    }
+                    _ => {
+                        self.bump();
+                    }
+                }
+            }
+            return Ok(None);
+        }
         let is_var = self.eat_kw("var");
         if is_var || self.eat_kw("const") || self.eat_kw("let") {
             let mut decls = Vec::new();

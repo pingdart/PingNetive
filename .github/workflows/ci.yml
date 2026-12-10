@@ -88,6 +88,7 @@ jobs:
           pnpm --filter @pingnative/compiler test
           pnpm --filter my-app exec tsc --noEmit
           pnpm --filter my-app build
+          cargo run -p pingnative-cli -- test --suite differential --platform linux --native-only --report json > linux-differential.json
 
   macos-and-ios-simulator:
     runs-on: macos-latest
@@ -105,6 +106,7 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+          cargo run -p pingnative-cli -- test --suite differential --platform macos --native-only --report json > macos-differential.json
 
       - name: Build universal macOS .app + .dmg and run smoke + FPS telemetry
         run: |
@@ -165,6 +167,7 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
+          cargo run -p pingnative-cli -- test --suite differential --platform macos --native-only --report json > macos-differential.json
           cargo run -p pingnative-cli -- check --app examples/my-app
           cargo run -p pingnative-cli -- migrate --app examples/my-app --dry-run
           cargo run -p pingnative-cli -- build windows --app examples/my-app --release
@@ -202,6 +205,7 @@ jobs:
           pnpm --filter @pingnative/core test
           pnpm --filter @pingnative/compiler test
           pnpm --filter my-app exec tsc --noEmit
+          cargo run -p pingnative-cli -- test --suite differential --platform windows --native-only --report json > windows-differential.json
 
   android-multi-abi:
     runs-on: ubuntu-latest

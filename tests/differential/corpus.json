@@ -1,0 +1,38 @@
+[
+  {
+    "id": "ts_business_process_records",
+    "category": "advanced-business-logic",
+    "description": "TypeScript interface, .filter().map().sort(), .reduce(), and JSON.stringify acceptance test",
+    "ts": "interface Record { id: number; name: string; amount: number; status: string; }\nfunction processRecords(records: Record[]) {\n  const filtered = records\n    .filter(item => item.status === \"active\" && item.amount >= 1000)\n    .map(item => ({ id: item.id, name: item.name, amount: item.amount }))\n    .sort((a, b) => b.amount - a.amount);\n  const total = filtered.reduce((sum, item) => sum + item.amount, 0);\n  return { records: filtered, count: filtered.length, total };\n}\nconst records: Record[] = [\n  { id: 1, name: \"A\", amount: 1500, status: \"active\" },\n  { id: 2, name: \"B\", amount: 500, status: \"active\" },\n  { id: 3, name: \"C\", amount: 2500, status: \"active\" },\n  { id: 4, name: \"D\", amount: 3000, status: \"inactive\" }\n];\nreturn JSON.stringify(processRecords(records));"
+  },
+  {
+    "id": "ts_json_parse_transform",
+    "category": "http-json-processing",
+    "description": "JSON.parse nested payload, field extraction, grouping, and aggregate calculation",
+    "ts": "const payload = '{\"orders\":[{\"id\":1,\"tier\":\"pro\",\"amt\":120},{\"id\":2,\"tier\":\"free\",\"amt\":0},{\"id\":3,\"tier\":\"pro\",\"amt\":80}]}';\nconst parsed = JSON.parse(payload);\nconst proOrders = parsed.orders.filter(o => o.tier === \"pro\");\nconst sum = proOrders.reduce((acc, o) => acc + o.amt, 0);\nreturn JSON.stringify({ count: proOrders.length, sum });"
+  },
+  {
+    "id": "ts_array_hof_pipeline",
+    "category": "arrays-and-objects",
+    "description": "find, findIndex, some, every, reverse, slice, concat",
+    "ts": "const nums = [1, 2, 3, 4, 5];\nconst firstEven = nums.find(n => n % 2 === 0);\nconst idxFour = nums.findIndex(n => n === 4);\nconst hasGt4 = nums.some(n => n > 4);\nconst allPos = nums.every(n => n > 0);\nconst rev = [10, 20, 30].reverse().join(\"-\");\nreturn [firstEven, idxFour, hasGt4, allPos, rev].join(\"|\");"
+  },
+  {
+    "id": "ts_closures_per_iteration_let",
+    "category": "closures-and-functions",
+    "description": "Per-iteration let bindings vs var bindings in loops",
+    "ts": "const a = [];\nfor (let i = 0; i < 4; i = i + 1) { a.push(() => i * 2); }\nconst b = [];\nfor (var j = 0; j < 3; j = j + 1) { b.push(() => j); }\nreturn a.map(fn => fn()).join(\",\") + \"|\" + b.map(fn => fn()).join(\",\");"
+  },
+  {
+    "id": "ts_collections_map_set_groupby",
+    "category": "arrays-and-objects",
+    "description": "Map and Set aggregation with object identity and SameValueZero",
+    "ts": "const grp = new Map();\nconst items = [{ k: \"a\", v: 10 }, { k: \"b\", v: 20 }, { k: \"a\", v: 5 }];\nfor (const it of items) {\n  const cur = grp.has(it.k) ? grp.get(it.k) : 0;\n  grp.set(it.k, cur + it.v);\n}\nreturn JSON.stringify({ a: grp.get(\"a\"), b: grp.get(\"b\"), uniq: new Set([NaN, NaN, 0, -0]).size });"
+  },
+  {
+    "id": "ts_primitives_utf16_math",
+    "category": "basic-ts-functions",
+    "description": "Primitives, UTF-16 code units, scientific notation, Math helpers",
+    "ts": "const u = undefined;\nreturn [u === null, typeof u, typeof null, NaN === NaN, Object.is(NaN, NaN), \"😀\".length, Math.max(3, 9, 2), Math.floor(4.9)].join(\"|\");"
+  }
+]

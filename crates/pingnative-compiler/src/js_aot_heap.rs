@@ -1199,6 +1199,158 @@ fn __ping_heap_method_call(
                         JsValue::Number(-1.0)
                     });
                 }
+                "values" => return Ok(JsValue::Object(realm.array_values(*id)?)),
+                "forEach" | "map" | "filter" | "find" | "findIndex" | "some" | "every" => {
+                    let cb = args.first().ok_or_else(|| realm.throw_type_error("Callback is not a function"))?;
+                    if !realm.is_callable(cb)? {
+                        return Err(realm.throw_type_error("Callback is not a function"));
+                    }
+                    let this_arg = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                    let len = realm.array_length(*id)?;
+                    let mut mapped = Vec::new();
+                    for i in 0..len {
+                        let Some(v) = realm.array_element(*id, i)? else {
+                            continue;
+                        };
+                        let res = realm.call(cb, this_arg.clone(), &[v.clone(), JsValue::Number(i as f64), JsValue::Object(*id)])?;
+                        match method {
+                            "forEach" => {}
+                            "map" => mapped.push(res),
+                            "filter" => {
+                                if res.to_boolean() {
+                                    mapped.push(v);
+                                }
+                            }
+                            "find" => {
+                                if res.to_boolean() {
+                                    return Ok(v);
+                                }
+                            }
+                            "findIndex" => {
+                                if res.to_boolean() {
+                                    return Ok(JsValue::Number(i as f64));
+                                }
+                            }
+                            "some" => {
+                                if res.to_boolean() {
+                                    return Ok(JsValue::Bool(true));
+                                }
+                            }
+                            "every" => {
+                                if !res.to_boolean() {
+                                    return Ok(JsValue::Bool(false));
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    return match method {
+                        "forEach" => Ok(JsValue::Undefined),
+                        "map" | "filter" => Ok(JsValue::Object(realm.new_array_from(mapped)?)),
+                        "find" => Ok(JsValue::Undefined),
+                        "findIndex" => Ok(JsValue::Number(-1.0)),
+                        "some" => Ok(JsValue::Bool(false)),
+                        "every" => Ok(JsValue::Bool(true)),
+                        _ => unreachable!(),
+                    };
+                }
+                "reduce" => {
+                    let cb = args.first().ok_or_else(|| realm.throw_type_error("Callback is not a function"))?;
+                    if !realm.is_callable(cb)? {
+                        return Err(realm.throw_type_error("Callback is not a function"));
+                    }
+                    let len = realm.array_length(*id)?;
+                    let mut start_idx = 0u32;
+                    let mut acc = if args.len() >= 2 {
+                        args[1].clone()
+                    } else {
+                        let mut found = None;
+                        while start_idx < len {
+                            if let Some(v) = realm.array_element(*id, start_idx)? {
+                                found = Some(v);
+                                start_idx += 1;
+                                break;
+                            }
+                            start_idx += 1;
+                        }
+                        found.ok_or_else(|| realm.throw_type_error("Reduce of empty array with no initial value"))?
+                    };
+                    for i in start_idx..len {
+                        let Some(v) = realm.array_element(*id, i)? else {
+                            continue;
+                        };
+                        acc = realm.call(cb, JsValue::Undefined, &[acc, v, JsValue::Number(i as f64), JsValue::Object(*id)])?;
+                    }
+                    return Ok(acc);
+                }
+                "sort" => {
+                    let cmp = args.first().filter(|v| !matches!(v, JsValue::Undefined));
+                    if let Some(c) = cmp {
+                        if !realm.is_callable(c)? {
+                            return Err(realm.throw_type_error("The comparison function must be either a function or undefined"));
+                        }
+                    }
+                    let len = realm.array_length(*id)?;
+                    let mut present = Vec::new();
+                    let mut undefs = 0u32;
+                    for i in 0..len {
+                        if let Some(v) = realm.array_element(*id, i)? {
+                            if matches!(v, JsValue::Undefined) {
+                                undefs += 1;
+                            } else {
+                                present.push(v);
+                            }
+                        }
+                    }
+                    // Insertion sort so comparator errors propagate cleanly via Result
+                    for i in 1..present.len() {
+                        let mut j = i;
+                        while j > 0 {
+                            let ord_neg = if let Some(c) = cmp {
+                                let d = realm.call(c, JsValue::Undefined, &[present[j - 1].clone(), present[j].clone()])?;
+                                let n = __ping_heap_to_number(&d)?;
+                                n > 0.0
+                            } else {
+                                let sa = __ping_heap_to_string(&present[j - 1])?;
+                                let sb = __ping_heap_to_string(&present[j])?;
+                                sa.code_units().cmp(sb.code_units()) == std::cmp::Ordering::Greater
+                            };
+                            if ord_neg {
+                                present.swap(j - 1, j);
+                                j -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let mut write_idx = 0u32;
+                    for v in present {
+                        realm.set(*id, PropKey::Index(write_idx), v)?;
+                        write_idx += 1;
+                    }
+                    for _ in 0..undefs {
+                        realm.set(*id, PropKey::Index(write_idx), JsValue::Undefined)?;
+                        write_idx += 1;
+                    }
+                    for i in write_idx..len {
+                        realm.array_delete(*id, i)?;
+                    }
+                    return Ok(JsValue::Object(*id));
+                }
+                "reverse" => {
+                    let len = realm.array_length(*id)?;
+                    let mut vals = Vec::with_capacity(len as usize);
+                    for i in 0..len {
+                        vals.push(realm.array_element(*id, i)?);
+                    }
+                    for i in 0..len {
+                        match vals[(len - 1 - i) as usize].clone() {
+                            Some(v) => { realm.set(*id, PropKey::Index(i), v)?; }
+                            None => { realm.array_delete(*id, i)?; }
+                        }
+                    }
+                    return Ok(JsValue::Object(*id));
+                }
                 _ => {}
             }
         }
@@ -1339,6 +1491,285 @@ fn __ping_heap_string_method(
         ))),
         other => Err(realm.throw_type_error(&format!("Method `.{other}()` is not a function"))),
     }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_json_esc(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[allow(dead_code)]
+fn __ping_heap_json_stringify_inner(
+    realm: &mut pingnative_js_runtime::Realm,
+    val: &pingnative_js_runtime::JsValue,
+    seen: &mut std::collections::HashSet<pingnative_js_runtime::ObjectId>,
+    out: &mut String,
+) -> pingnative_js_runtime::JsResult<bool> {
+    use pingnative_js_runtime::{number, property::PropKey, JsValue};
+    match val {
+        JsValue::Undefined | JsValue::Symbol(_) => Ok(false),
+        JsValue::Null => {
+            out.push_str("null");
+            Ok(true)
+        }
+        JsValue::Bool(b) => {
+            out.push_str(if *b { "true" } else { "false" });
+            Ok(true)
+        }
+        JsValue::Number(n) => {
+            if n.is_finite() {
+                out.push_str(&number::number_to_string(*n));
+            } else {
+                out.push_str("null");
+            }
+            Ok(true)
+        }
+        JsValue::String(s) => {
+            __ping_heap_json_esc(&s.to_string_lossy(), out);
+            Ok(true)
+        }
+        JsValue::Object(id) => {
+            if realm.is_callable(val)? {
+                return Ok(false);
+            }
+            if !seen.insert(*id) {
+                return Err(realm.throw_type_error("Converting circular structure to JSON"));
+            }
+            if realm.is_array(*id).unwrap_or(false) {
+                let len = realm.array_length(*id)?;
+                out.push('[');
+                for i in 0..len {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let elem = realm.get(*id, &PropKey::Index(i))?;
+                    if !__ping_heap_json_stringify_inner(realm, &elem, seen, out)? {
+                        out.push_str("null");
+                    }
+                }
+                out.push(']');
+            } else {
+                let keys = realm.enumerable_own_keys(*id)?;
+                out.push('{');
+                let mut first = true;
+                for k in keys {
+                    let k_str = match &k {
+                        PropKey::Index(i) => i.to_string(),
+                        PropKey::String(s) => s.to_string_lossy(),
+                        PropKey::Symbol(_) => continue,
+                    };
+                    let v = realm.get(*id, &k)?;
+                    let mut tmp = String::new();
+                    if __ping_heap_json_stringify_inner(realm, &v, seen, &mut tmp)? {
+                        if !first {
+                            out.push(',');
+                        }
+                        first = false;
+                        __ping_heap_json_esc(&k_str, out);
+                        out.push(':');
+                        out.push_str(&tmp);
+                    }
+                }
+                out.push('}');
+            }
+            seen.remove(id);
+            Ok(true)
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_json_stringify(
+    realm: &mut pingnative_js_runtime::Realm,
+    val: &pingnative_js_runtime::JsValue,
+) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::JsValue> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::new();
+    if __ping_heap_json_stringify_inner(realm, val, &mut seen, &mut out)? {
+        Ok(pingnative_js_runtime::JsValue::string(&out))
+    } else {
+        Ok(pingnative_js_runtime::JsValue::Undefined)
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_json_parse_val(
+    realm: &mut pingnative_js_runtime::Realm,
+    bytes: &[u8],
+    pos: &mut usize,
+) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::JsValue> {
+    use pingnative_js_runtime::{property::PropKey, JsValue};
+    let skip_ws = |b: &[u8], p: &mut usize| {
+        while *p < b.len() && matches!(b[*p], b' ' | b'\t' | b'\n' | b'\r') {
+            *p += 1;
+        }
+    };
+    let parse_str = |b: &[u8], p: &mut usize, realm: &mut pingnative_js_runtime::Realm| -> pingnative_js_runtime::JsResult<String> {
+        if *p >= b.len() || b[*p] != b'"' {
+            return Err(realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Unexpected token in JSON"));
+        }
+        *p += 1;
+        let mut s = String::new();
+        while *p < b.len() {
+            let c = b[*p];
+            if c == b'"' {
+                *p += 1;
+                return Ok(s);
+            }
+            if c == b'\\' {
+                *p += 1;
+                if *p >= b.len() {
+                    return Err(realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Unterminated escape in JSON"));
+                }
+                match b[*p] {
+                    b'"' => { s.push('"'); *p += 1; }
+                    b'\\' => { s.push('\\'); *p += 1; }
+                    b'/' => { s.push('/'); *p += 1; }
+                    b'b' => { s.push('\x08'); *p += 1; }
+                    b'f' => { s.push('\x0c'); *p += 1; }
+                    b'n' => { s.push('\n'); *p += 1; }
+                    b'r' => { s.push('\r'); *p += 1; }
+                    b't' => { s.push('\t'); *p += 1; }
+                    b'u' if *p + 4 < b.len() => {
+                        let hex = std::str::from_utf8(&b[*p + 1..*p + 5]).unwrap_or("");
+                        let cp = u32::from_str_radix(hex, 16).map_err(|_| realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Invalid \\u escape in JSON"))?;
+                        if let Some(ch) = char::from_u32(cp) {
+                            s.push(ch);
+                        }
+                        *p += 5;
+                    }
+                    _ => return Err(realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Invalid escape in JSON")),
+                }
+            } else {
+                let rest = std::str::from_utf8(&b[*p..]).map_err(|_| realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Invalid UTF-8 in JSON"))?;
+                let ch = rest.chars().next().unwrap();
+                s.push(ch);
+                *p += ch.len_utf8();
+            }
+        }
+        Err(realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Unterminated string in JSON"))
+    };
+    skip_ws(bytes, pos);
+    if *pos >= bytes.len() {
+        return Err(realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Unexpected end of JSON input"));
+    }
+    match bytes[*pos] {
+        b'n' if bytes[*pos..].starts_with(b"null") => { *pos += 4; Ok(JsValue::Null) }
+        b't' if bytes[*pos..].starts_with(b"true") => { *pos += 4; Ok(JsValue::Bool(true)) }
+        b'f' if bytes[*pos..].starts_with(b"false") => { *pos += 5; Ok(JsValue::Bool(false)) }
+        b'"' => Ok(JsValue::string(&parse_str(bytes, pos, realm)?)),
+        b'[' => {
+            *pos += 1;
+            let arr = realm.new_array()?;
+            skip_ws(bytes, pos);
+            let mut idx = 0u32;
+            if *pos < bytes.len() && bytes[*pos] == b']' {
+                *pos += 1;
+                return Ok(JsValue::Object(arr));
+            }
+            loop {
+                let v = __ping_heap_json_parse_val(realm, bytes, pos)?;
+                realm.set(arr, PropKey::Index(idx), v)?;
+                idx += 1;
+                skip_ws(bytes, pos);
+                if *pos < bytes.len() && bytes[*pos] == b',' {
+                    *pos += 1;
+                    continue;
+                }
+                if *pos < bytes.len() && bytes[*pos] == b']' {
+                    *pos += 1;
+                    return Ok(JsValue::Object(arr));
+                }
+                return Err(realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Expected ',' or ']' in JSON array"));
+            }
+        }
+        b'{' => {
+            *pos += 1;
+            let obj = realm.new_object()?;
+            skip_ws(bytes, pos);
+            if *pos < bytes.len() && bytes[*pos] == b'}' {
+                *pos += 1;
+                return Ok(JsValue::Object(obj));
+            }
+            loop {
+                skip_ws(bytes, pos);
+                let key = parse_str(bytes, pos, realm)?;
+                skip_ws(bytes, pos);
+                if *pos >= bytes.len() || bytes[*pos] != b':' {
+                    return Err(realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Expected ':' in JSON object"));
+                }
+                *pos += 1;
+                let v = __ping_heap_json_parse_val(realm, bytes, pos)?;
+                realm.create_data_property(obj, PropKey::named(&key), v)?;
+                skip_ws(bytes, pos);
+                if *pos < bytes.len() && bytes[*pos] == b',' {
+                    *pos += 1;
+                    continue;
+                }
+                if *pos < bytes.len() && bytes[*pos] == b'}' {
+                    *pos += 1;
+                    return Ok(JsValue::Object(obj));
+                }
+                return Err(realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Expected ',' or '}' in JSON object"));
+            }
+        }
+        b'-' | b'0'..=b'9' => {
+            let start = *pos;
+            while *pos < bytes.len() && matches!(bytes[*pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                *pos += 1;
+            }
+            let txt = std::str::from_utf8(&bytes[start..*pos]).unwrap_or("");
+            let n = txt.parse::<f64>().map_err(|_| realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Invalid number in JSON"))?;
+            Ok(JsValue::Number(n))
+        }
+        _ => Err(realm.throw_error(pingnative_js_runtime::ErrorKind::Error, "Unexpected token in JSON")),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_json_parse(
+    realm: &mut pingnative_js_runtime::Realm,
+    arg: &pingnative_js_runtime::JsValue,
+) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::JsValue> {
+    let s = __ping_heap_to_string(arg)?.to_string_lossy();
+    let mut pos = 0;
+    __ping_heap_json_parse_val(realm, s.as_bytes(), &mut pos)
+}
+
+#[allow(dead_code)]
+fn __ping_heap_console_log(
+    realm: &mut pingnative_js_runtime::Realm,
+    args: &[pingnative_js_runtime::JsValue],
+) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::JsValue> {
+    let mut parts = Vec::with_capacity(args.len());
+    for a in args {
+        match a {
+            pingnative_js_runtime::JsValue::String(s) => parts.push(s.to_string_lossy()),
+            pingnative_js_runtime::JsValue::Object(_) => {
+                match __ping_heap_json_stringify(realm, a)? {
+                    pingnative_js_runtime::JsValue::String(js) => parts.push(js.to_string_lossy()),
+                    _ => parts.push("[object Object]".to_string()),
+                }
+            }
+            other => parts.push(__ping_heap_to_string(other)?.to_string_lossy()),
+        }
+    }
+    println!("{}", parts.join(" "));
+    Ok(pingnative_js_runtime::JsValue::Undefined)
 }
 
 #[allow(dead_code)]
@@ -2393,6 +2824,68 @@ fn emit_heap_call(
                 Ok(format!(
                     "{{ let __a = {a}; pingnative_js_runtime::JsValue::Bool(matches!(__a, pingnative_js_runtime::JsValue::Number(n) if n.is_finite())) }}"
                 ))
+            }
+            JsExpr::Var(obj) if obj == "JSON" && prop == "stringify" && chain.resolve_var(obj).is_none() => {
+                let a = arg_codes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                Ok(format!(
+                    "{{ let __a = {a}; __ping_heap_json_stringify(__realm, &__a)? }}"
+                ))
+            }
+            JsExpr::Var(obj) if obj == "JSON" && prop == "parse" && chain.resolve_var(obj).is_none() => {
+                let a = arg_codes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                Ok(format!(
+                    "{{ let __a = {a}; __ping_heap_json_parse(__realm, &__a)? }}"
+                ))
+            }
+            JsExpr::Var(obj) if obj == "console" && (prop == "log" || prop == "warn" || prop == "error") && chain.resolve_var(obj).is_none() => {
+                let mut s = String::from("{ ");
+                let mut names = Vec::with_capacity(arg_codes.len());
+                for (idx, ac) in arg_codes.iter().enumerate() {
+                    s.push_str(&format!("let __a{idx} = {ac}; "));
+                    names.push(format!("__a{idx}"));
+                }
+                s.push_str(&format!("__ping_heap_console_log(__realm, &[{}])? }}", names.join(", ")));
+                Ok(s)
+            }
+            JsExpr::Var(obj) if obj == "Math" && chain.resolve_var(obj).is_none() => {
+                let a = arg_codes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                let b = arg_codes
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                match prop.as_str() {
+                    "abs" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.abs()) }}")),
+                    "floor" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.floor()) }}")),
+                    "ceil" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.ceil()) }}")),
+                    "round" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number((__ping_heap_to_number(&__a)? + 0.5).floor()) }}")),
+                    "trunc" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.trunc()) }}")),
+                    "sqrt" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.sqrt()) }}")),
+                    "pow" => Ok(format!("{{ let __a = {a}; let __b = {b}; pingnative_js_runtime::JsValue::Number(pingnative_js_runtime::number::exponentiate(__ping_heap_to_number(&__a)?, __ping_heap_to_number(&__b)?)) }}")),
+                    "max" | "min" => {
+                        let is_max = prop == "max";
+                        let mut s = String::from("{ let mut __best = ");
+                        s.push_str(if is_max { "f64::NEG_INFINITY" } else { "f64::INFINITY" });
+                        s.push_str("; ");
+                        for ac in &arg_codes {
+                            s.push_str(&format!(
+                                "let __x = __ping_heap_to_number(&({ac}))?; if __x.is_nan() || __best.is_nan() {{ __best = f64::NAN; }} else if {} {{ __best = __x; }} ",
+                                if is_max { "__x > __best" } else { "__x < __best" }
+                            ));
+                        }
+                        s.push_str("pingnative_js_runtime::JsValue::Number(__best) }");
+                        Ok(s)
+                    }
+                    other => Err(format!("PING-E1310: Math.{other}() is not yet supported in heap mode")),
+                }
             }
             _ => {
                 let recv = emit_heap_expr(target, chain)?;
