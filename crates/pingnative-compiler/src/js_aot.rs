@@ -212,6 +212,7 @@ pub enum JsExpr {
     UnaryNeg(Box<JsExpr>),
     UnaryPlus(Box<JsExpr>),
     UnaryTypeof(Box<JsExpr>),
+    UnaryDelete(Box<JsExpr>),
     UnaryAwait(Box<JsExpr>),
     Binary {
         op: JsBinOp,
@@ -264,6 +265,7 @@ pub enum JsExpr {
 pub enum JsArrayItem {
     Val(JsExpr),
     Spread(JsExpr),
+    Hole,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2288,6 +2290,7 @@ fn expr_has_call(expr: &JsExpr) -> bool {
         }),
         JsExpr::Array(items) => items.iter().any(|it| match it {
             JsArrayItem::Val(e) | JsArrayItem::Spread(e) => expr_has_call(e),
+            JsArrayItem::Hole => false,
         }),
         JsExpr::Ternary {
             cond,
@@ -2344,6 +2347,7 @@ fn expr_calls_unresolved_fn(
             JsArrayItem::Val(e) | JsArrayItem::Spread(e) => {
                 expr_calls_unresolved_fn(e, local_fns, env_consts)
             }
+            JsArrayItem::Hole => false,
         }),
         JsExpr::Ternary {
             cond,
@@ -4728,8 +4732,10 @@ impl<'a> JsParser<'a> {
                 ops.push(2);
             } else if self.eat_kw("typeof") {
                 ops.push(3);
-            } else if self.eat_kw("void") || self.eat_kw("delete") {
+            } else if self.eat_kw("void") {
                 ops.push(4);
+            } else if self.eat_kw("delete") {
+                ops.push(7);
             } else if self.eat_kind(&JsTokKind::Tilde) {
                 ops.push(5);
             } else if self.eat_kw("await") {
@@ -4747,6 +4753,7 @@ impl<'a> JsParser<'a> {
                 3 => JsExpr::UnaryTypeof(Box::new(expr)),
                 5 => JsExpr::UnaryBitNot(Box::new(expr)),
                 6 => JsExpr::UnaryAwait(Box::new(expr)),
+                7 => JsExpr::UnaryDelete(Box::new(expr)),
                 _ => JsExpr::Seq(vec![expr, JsExpr::Lit(StateValue::Null)]),
             };
         }
@@ -5025,6 +5032,7 @@ impl<'a> JsParser<'a> {
                 while self.peek().kind != JsTokKind::RBracket && self.peek().kind != JsTokKind::Eof
                 {
                     if self.eat_kind(&JsTokKind::Comma) {
+                        items.push(JsArrayItem::Hole);
                         continue;
                     }
                     if self.eat_kind(&JsTokKind::DotDotDot) {
@@ -5277,6 +5285,7 @@ fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
         | JsExpr::UnaryNeg(e)
         | JsExpr::UnaryPlus(e)
         | JsExpr::UnaryTypeof(e)
+        | JsExpr::UnaryDelete(e)
         | JsExpr::UnaryAwait(e)
         | JsExpr::UnaryBitNot(e) => collect_expr_vars(e, out),
         JsExpr::Assign { target, value, .. } => {
@@ -5300,6 +5309,7 @@ fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
             for item in items {
                 match item {
                     JsArrayItem::Val(e) | JsArrayItem::Spread(e) => collect_expr_vars(e, out),
+                    JsArrayItem::Hole => {}
                 }
             }
         }
@@ -7636,6 +7646,10 @@ fn eval_js_expr_inner(
                 Ok(StateValue::Text(js_typeof(&v).into()))
             }
         }
+        JsExpr::UnaryDelete(inner) => {
+            let _ = eval_js_expr_in(inner, bundle, frame)?;
+            Ok(StateValue::Bool(true))
+        }
         JsExpr::UnaryAwait(inner) => {
             let v = eval_js_expr_in(inner, bundle, frame)?;
             if let StateValue::Object(ref m) = v {
@@ -7749,6 +7763,7 @@ fn eval_js_expr_inner(
                     JsArrayItem::Spread(e) => {
                         out.extend_from_slice(eval_js_expr_in(e, bundle, frame)?.items());
                     }
+                    JsArrayItem::Hole => out.push(StateValue::Null),
                 }
             }
             Ok(StateValue::Array(out))

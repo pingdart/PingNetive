@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-10T11:56:41.010Z",
+  "generatedAt": "2026-12-10T12:17:00.774Z",
   "platform": "darwin-arm64",
   "nodeVersion": "v26.13.1",
   "paritySummary": {
@@ -22,7 +22,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 4072.48,
+        "compileAndRunMs": 4129.33,
         "jsFns": 0,
         "probe": {
           "ok": true,
@@ -64,7 +64,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2047.86,
+        "compileAndRunMs": 1885.2,
         "jsFns": 0,
         "probe": {
           "ok": true,
@@ -106,7 +106,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2481.94,
+        "compileAndRunMs": 2311.24,
         "jsFns": 2,
         "probe": {
           "ok": true,
@@ -148,7 +148,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2344.28,
+        "compileAndRunMs": 2443.33,
         "jsFns": 4,
         "probe": {
           "ok": true,
@@ -190,7 +190,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2273.21,
+        "compileAndRunMs": 2129.48,
         "jsFns": 6,
         "probe": {
           "ok": true,
@@ -232,7 +232,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2238.79,
+        "compileAndRunMs": 2474.55,
         "jsFns": 5,
         "probe": {
           "ok": true,
@@ -275,7 +275,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 1967.49,
+        "compileAndRunMs": 1997.42,
         "jsFns": 0,
         "probe": {
           "ok": true,
@@ -330,14 +330,14 @@
       "worker": {
         "ok": false,
         "stage": "rustc",
-        "compileMs": 734.03,
+        "compileMs": 744.57,
         "jsFns": 1,
         "errorCode": "error: PING-E1301: `alert` is not yet implemented for native AOT lowering",
         "compilerExitCode": 101,
-        "generatedSourcePath": "/var/folders/s0/6_f8syss1477zvxrqpp6hxth0000gn/T/pn_aot_136_54634_1796903733645308000/src/lib.rs",
-        "stderrPath": "/var/folders/s0/6_f8syss1477zvxrqpp6hxth0000gn/T/pn_aot_136_54634_1796903733645308000/rustc.stderr",
-        "stdoutPath": "/var/folders/s0/6_f8syss1477zvxrqpp6hxth0000gn/T/pn_aot_136_54634_1796903733645308000/rustc.stdout",
-        "stderr": "     Locking 4 packages to highest compatible versions\n   Compiling pingnative-app-aot v0.1.0 (/private/var/folders/s0/6_f8syss1477zvxrqpp6hxth0000gn/T/pn_aot_136_54634_1796903733645308000)\nerror: PING-E1301: `alert` is not yet implemented for native AOT lowering\n   --> src/lib.rs:937:25\n    |\n937 | ... { compile_error!(\"PING-E1301: `alert` is not yet implemented for native AOT lowering\"); S...\n    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror: could not compile `pingnative-app-aot` (lib) due to 1 previous error\n",
+        "generatedSourcePath": "/var/folders/s0/6_f8syss1477zvxrqpp6hxth0000gn/T/pn_aot_136_67574_1796904956209836000/src/lib.rs",
+        "stderrPath": "/var/folders/s0/6_f8syss1477zvxrqpp6hxth0000gn/T/pn_aot_136_67574_1796904956209836000/rustc.stderr",
+        "stdoutPath": "/var/folders/s0/6_f8syss1477zvxrqpp6hxth0000gn/T/pn_aot_136_67574_1796904956209836000/rustc.stdout",
+        "stderr": "     Locking 4 packages to highest compatible versions\n   Compiling pingnative-app-aot v0.1.0 (/private/var/folders/s0/6_f8syss1477zvxrqpp6hxth0000gn/T/pn_aot_136_67574_1796904956209836000)\nerror: PING-E1301: `alert` is not yet implemented for native AOT lowering\n   --> src/lib.rs:937:25\n    |\n937 | ... { compile_error!(\"PING-E1301: `alert` is not yet implemented for native AOT lowering\"); S...\n    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror: could not compile `pingnative-app-aot` (lib) due to 1 previous error\n",
         "stdout": ""
       },
       "passed": true

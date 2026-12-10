@@ -27,14 +27,13 @@ const WORKER = path.join(
   process.platform === "win32" ? "aot-worker-136.exe" : "aot-worker-136",
 );
 const UI_ROOT = path.join(ROOT, "benchmarks/phase13_6/ui_matrix");
-const XFAIL_PATH = path.join(DIR, "xfail.json");
-
 const args = process.argv.slice(2);
 const writeXfail = args.includes("--write-xfail");
 const onlyArg = args.find((a) => a.startsWith("--only="));
 const only = onlyArg ? new Set(onlyArg.slice("--only=".length).split(",")) : null;
 const jsSemanticsArg = args.find((a) => a.startsWith("--js-semantics="));
 const jsSemantics = jsSemanticsArg ? jsSemanticsArg.slice("--js-semantics=".length) : null;
+const XFAIL_PATH = path.join(DIR, jsSemantics === "heap" ? "xfail_heap.json" : "xfail.json");
 
 if (!fs.existsSync(WORKER)) {
   console.error(`Missing AOT worker: ${WORKER}\nBuild: cargo build --release --manifest-path benchmarks/phase13_6/aot_worker/Cargo.toml`);

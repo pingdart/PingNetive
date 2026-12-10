@@ -1,0 +1,12 @@
+{
+  "I7a_closure_factory": "M5.3",
+  "I7b_closure_mutates_object": "M5.3",
+  "I7c_function_identity": "M5.3",
+  "C1_map_object_keys": "M5.4",
+  "C2_set_object_values": "M5.4",
+  "C3_map_key_types": "M5.4",
+  "C4_set_same_value_zero": "M5.4",
+  "E1_unknown_method_throws": "M5.6",
+  "R3_ref_object_alias_write": "M6",
+  "R4_ref_object_member_write": "M6"
+}

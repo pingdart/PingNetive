@@ -1,10 +1,10 @@
-// M5.1: Primitive AOT code generation targeting `pingnative_js_runtime`.
-// This module is included from `js_aot.rs` so `JsAotBundle`, `JsCompiledFn`,
+// M5.1 + M5.2: Primitive, Object, and Array AOT code generation targeting `pingnative_js_runtime`.
+// This module is included from `js_aot.rs` so `JsAotBundle`, `JsFuncIr`,
 // `JsStmt`, `JsExpr`, `JsBinOp`, `JsPattern`, etc. are directly in scope.
 
 pub fn emit_rust_js_bundle_heap(bundle: &JsAotBundle) -> Result<String, String> {
     let mut out = String::from(
-        r#"// --- PingNative Heap Semantics Runtime Bridge (M5.1) ---
+        r#"// --- PingNative Heap Semantics Runtime Bridge (M5.1 + M5.2) ---
 struct __PingNoObjCoercion;
 impl pingnative_js_runtime::equality::ObjectCoercion for __PingNoObjCoercion {
     type Error = String;
@@ -13,8 +13,18 @@ impl pingnative_js_runtime::equality::ObjectCoercion for __PingNoObjCoercion {
         _object: pingnative_js_runtime::ObjectId,
         _hint: pingnative_js_runtime::value::PrimitiveHint,
     ) -> Result<pingnative_js_runtime::JsValue, Self::Error> {
-        Err("PING-E1310: Object-to-primitive coercion in `==` requires M5.2 object heap integration".to_string())
+        Err("PING-E1310: Object-to-primitive coercion in `==` requires M5.3+ valueOf/toString".to_string())
     }
+}
+
+#[allow(dead_code)]
+fn __ping_new_heap_realm() -> pingnative_js_runtime::Realm {
+    let mut realm = pingnative_js_runtime::Realm::new();
+    // M5.2: Keep automatic GC suppressed until M5.5 full root tracking is complete.
+    let mut cfg = realm.gc_config();
+    cfg.auto_collect = false;
+    realm.set_gc_config(cfg);
+    realm
 }
 
 #[allow(dead_code)]
@@ -53,16 +63,17 @@ fn __ping_heap_to_state(v: pingnative_js_runtime::JsValue) -> Result<StateValue,
             Err("PING-E1310: Symbol value cannot cross StateValue boundary".to_string())
         }
         pingnative_js_runtime::JsValue::Object(_) => {
-            Err("PING-E1310: Object handle cannot cross StateValue boundary in M5.1".to_string())
+            Err("PING-E1310: Object handle cannot cross StateValue boundary".to_string())
         }
     }
 }
 
 #[allow(dead_code)]
-fn __ping_heap_typeof(v: &pingnative_js_runtime::JsValue) -> Result<&'static str, String> {
-    v.type_of_primitive().ok_or_else(|| {
-        "PING-E1310: typeof on Object handle requires M5.2 object heap integration".to_string()
-    })
+fn __ping_heap_typeof(
+    realm: &pingnative_js_runtime::Realm,
+    v: &pingnative_js_runtime::JsValue,
+) -> Result<&'static str, String> {
+    realm.type_of(v).map_err(|e| format!("PING-E1310: {e:?}"))
 }
 
 #[allow(dead_code)]
@@ -75,6 +86,211 @@ fn __ping_heap_to_string(
     v: &pingnative_js_runtime::JsValue,
 ) -> Result<pingnative_js_runtime::JsString, String> {
     v.to_string_primitive().map_err(|e| format!("PING-E1310: {e:?}"))
+}
+
+#[allow(dead_code)]
+fn __ping_heap_to_prop_key(
+    v: &pingnative_js_runtime::JsValue,
+) -> Result<pingnative_js_runtime::property::PropKey, String> {
+    use pingnative_js_runtime::property::PropKey;
+    use pingnative_js_runtime::JsValue;
+    match v {
+        JsValue::Number(n) => Ok(PropKey::from_number(*n)),
+        JsValue::String(s) => Ok(PropKey::from_js_string(s)),
+        JsValue::Symbol(sym) => Ok(PropKey::Symbol(*sym)),
+        JsValue::Undefined | JsValue::Null | JsValue::Bool(_) => {
+            Ok(PropKey::from_js_string(&__ping_heap_to_string(v)?))
+        }
+        JsValue::Object(_) => Err("PING-E1310: Object as property key requires ToPrimitive (M5.3+)".to_string()),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_prop_key_to_js(k: &pingnative_js_runtime::property::PropKey) -> pingnative_js_runtime::JsValue {
+    use pingnative_js_runtime::property::PropKey;
+    use pingnative_js_runtime::JsValue;
+    match k {
+        PropKey::Index(i) => JsValue::string(&i.to_string()),
+        PropKey::String(s) => JsValue::String(s.clone()),
+        PropKey::Symbol(sym) => JsValue::Symbol(*sym),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_get_prop(
+    realm: &mut pingnative_js_runtime::Realm,
+    target: &pingnative_js_runtime::JsValue,
+    prop: &str,
+) -> Result<pingnative_js_runtime::JsValue, String> {
+    use pingnative_js_runtime::property::PropKey;
+    use pingnative_js_runtime::JsValue;
+    match target {
+        JsValue::Object(id) => realm
+            .get(*id, &PropKey::named(prop))
+            .map_err(|e| format!("PING-E1310: {e:?}")),
+        JsValue::String(s) if prop == "length" => Ok(JsValue::Number(s.len() as f64)),
+        JsValue::Null | JsValue::Undefined => {
+            Err(format!("PING-E1310: TypeError: Cannot read properties of null/undefined (reading '{prop}')"))
+        }
+        _ => Ok(JsValue::Undefined),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_get_index(
+    realm: &mut pingnative_js_runtime::Realm,
+    target: &pingnative_js_runtime::JsValue,
+    index: &pingnative_js_runtime::JsValue,
+) -> Result<pingnative_js_runtime::JsValue, String> {
+    use pingnative_js_runtime::JsValue;
+    match target {
+        JsValue::Object(id) => {
+            let pk = __ping_heap_to_prop_key(index)?;
+            realm.get(*id, &pk).map_err(|e| format!("PING-E1310: {e:?}"))
+        }
+        JsValue::String(s) => {
+            let idx = __ping_heap_to_number(index)?;
+            if idx.is_finite() && idx.fract() == 0.0 && idx >= 0.0 {
+                let ui = idx as usize;
+                if let Some(u) = s.code_unit_at(ui) {
+                    return Ok(JsValue::String(pingnative_js_runtime::JsString::from_code_units(&[u])));
+                }
+            }
+            Ok(JsValue::Undefined)
+        }
+        JsValue::Null | JsValue::Undefined => {
+            Err("PING-E1310: TypeError: Cannot read properties of null/undefined".to_string())
+        }
+        _ => Ok(JsValue::Undefined),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_set_prop(
+    realm: &mut pingnative_js_runtime::Realm,
+    target: &pingnative_js_runtime::JsValue,
+    prop: &str,
+    val: pingnative_js_runtime::JsValue,
+) -> Result<pingnative_js_runtime::JsValue, String> {
+    use pingnative_js_runtime::property::PropKey;
+    use pingnative_js_runtime::JsValue;
+    match target {
+        JsValue::Object(id) => {
+            realm
+                .set(*id, PropKey::named(prop), val.clone())
+                .map_err(|e| format!("PING-E1310: {e:?}"))?;
+            Ok(val)
+        }
+        _ => Err(format!("PING-E1310: TypeError: Cannot set property '{prop}' of non-object")),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_set_index(
+    realm: &mut pingnative_js_runtime::Realm,
+    target: &pingnative_js_runtime::JsValue,
+    index: &pingnative_js_runtime::JsValue,
+    val: pingnative_js_runtime::JsValue,
+) -> Result<pingnative_js_runtime::JsValue, String> {
+    use pingnative_js_runtime::JsValue;
+    match target {
+        JsValue::Object(id) => {
+            let pk = __ping_heap_to_prop_key(index)?;
+            realm
+                .set(*id, pk, val.clone())
+                .map_err(|e| format!("PING-E1310: {e:?}"))?;
+            Ok(val)
+        }
+        _ => Err("PING-E1310: TypeError: Cannot set index of non-object".to_string()),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_delete_prop(
+    realm: &mut pingnative_js_runtime::Realm,
+    target: &pingnative_js_runtime::JsValue,
+    pk: &pingnative_js_runtime::property::PropKey,
+) -> Result<pingnative_js_runtime::JsValue, String> {
+    use pingnative_js_runtime::property::PropKey;
+    use pingnative_js_runtime::JsValue;
+    match target {
+        JsValue::Object(id) => {
+            let deleted = if realm.is_array(*id).unwrap_or(false) {
+                if let PropKey::Index(idx) = pk {
+                    realm.array_delete(*id, *idx).map_err(|e| format!("PING-E1310: {e:?}"))?
+                } else {
+                    realm.delete(*id, pk).map_err(|e| format!("PING-E1310: {e:?}"))?
+                }
+            } else {
+                realm.delete(*id, pk).map_err(|e| format!("PING-E1310: {e:?}"))?
+            };
+            Ok(JsValue::Bool(deleted))
+        }
+        _ => Ok(JsValue::Bool(true)),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_spread_obj(
+    realm: &mut pingnative_js_runtime::Realm,
+    dst: pingnative_js_runtime::ObjectId,
+    src: &pingnative_js_runtime::JsValue,
+) -> Result<(), String> {
+    use pingnative_js_runtime::JsValue;
+    match src {
+        JsValue::Undefined | JsValue::Null => Ok(()),
+        JsValue::Object(src_id) => {
+            let keys = realm
+                .enumerable_own_keys(*src_id)
+                .map_err(|e| format!("PING-E1310: {e:?}"))?;
+            for k in keys {
+                let v = realm.get(*src_id, &k).map_err(|e| format!("PING-E1310: {e:?}"))?;
+                realm
+                    .create_data_property(dst, k, v)
+                    .map_err(|e| format!("PING-E1310: {e:?}"))?;
+            }
+            Ok(())
+        }
+        _ => Err("PING-E1310: object spread on non-object requires M5.3+".to_string()),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_spread_arr(
+    realm: &mut pingnative_js_runtime::Realm,
+    dst: pingnative_js_runtime::ObjectId,
+    idx: &mut u32,
+    src: &pingnative_js_runtime::JsValue,
+) -> Result<(), String> {
+    use pingnative_js_runtime::property::PropKey;
+    use pingnative_js_runtime::JsValue;
+    match src {
+        JsValue::Object(src_id) if realm.is_array(*src_id).unwrap_or(false) => {
+            let len = realm.array_length(*src_id).map_err(|e| format!("PING-E1310: {e:?}"))?;
+            for i in 0..len {
+                let v = realm
+                    .get(*src_id, &PropKey::Index(i))
+                    .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                realm
+                    .set(dst, PropKey::Index(*idx), v)
+                    .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                *idx += 1;
+            }
+            Ok(())
+        }
+        JsValue::String(s) => {
+            for cp in s.code_points() {
+                if let Some(sub) = pingnative_js_runtime::JsString::from_code_point(cp) {
+                    realm
+                        .set(dst, PropKey::Index(*idx), JsValue::String(sub))
+                        .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                    *idx += 1;
+                }
+            }
+            Ok(())
+        }
+        _ => Err("PING-E1310: array spread requires array or string in M5.2".to_string()),
+    }
 }
 
 #[allow(dead_code)]
@@ -120,6 +336,7 @@ fn __ping_heap_cmp_lt(
 
 #[allow(dead_code)]
 fn __ping_heap_binop(
+    realm: &pingnative_js_runtime::Realm,
     op: &str,
     l: &pingnative_js_runtime::JsValue,
     r: &pingnative_js_runtime::JsValue,
@@ -130,6 +347,17 @@ fn __ping_heap_binop(
         "!==" => Ok(JsValue::Bool(!equality::strict_equals(l, r))),
         "==" => Ok(JsValue::Bool(equality::loose_equals(&mut __PingNoObjCoercion, l, r)?)),
         "!=" => Ok(JsValue::Bool(!equality::loose_equals(&mut __PingNoObjCoercion, l, r)?)),
+        "in" => match r {
+            JsValue::Object(id) => {
+                let pk = __ping_heap_to_prop_key(l)?;
+                Ok(JsValue::Bool(
+                    realm
+                        .has_property(*id, &pk)
+                        .map_err(|e| format!("PING-E1310: {e:?}"))?,
+                ))
+            }
+            _ => Err("PING-E1310: TypeError: Cannot use 'in' operator on non-object".to_string()),
+        },
         "+" => __ping_heap_add(l, r),
         "-" => Ok(JsValue::Number(__ping_heap_to_number(l)? - __ping_heap_to_number(r)?)),
         "*" => Ok(JsValue::Number(__ping_heap_to_number(l)? * __ping_heap_to_number(r)?)),
@@ -185,32 +413,214 @@ fn __ping_heap_binop(
                 number::to_uint32(__ping_heap_to_number(l)?).wrapping_shr(shift) as f64,
             ))
         }
-        other => Err(format!("PING-E1310: unsupported binary operator `{other}` in heap M5.1")),
+        other => Err(format!("PING-E1310: unsupported binary operator `{other}` in heap M5.2")),
     }
 }
 
 #[allow(dead_code)]
-fn __ping_heap_join_array(
-    items: &[pingnative_js_runtime::JsValue],
+fn __ping_heap_join_array_id(
+    realm: &mut pingnative_js_runtime::Realm,
+    id: pingnative_js_runtime::ObjectId,
     sep: &pingnative_js_runtime::JsValue,
 ) -> Result<pingnative_js_runtime::JsValue, String> {
+    use pingnative_js_runtime::property::PropKey;
+    use pingnative_js_runtime::JsValue;
     let sep_str = match sep {
-        pingnative_js_runtime::JsValue::Undefined => pingnative_js_runtime::JsString::new(","),
+        JsValue::Undefined => pingnative_js_runtime::JsString::new(","),
         other => __ping_heap_to_string(other)?,
     };
+    let len = realm
+        .get(id, &PropKey::named("length"))
+        .map_err(|e| format!("PING-E1310: {e:?}"))?;
+    let len_n = __ping_heap_to_number(&len)?;
+    let len_u = if len_n.is_finite() && len_n > 0.0 {
+        len_n as u32
+    } else {
+        0
+    };
     let mut acc = pingnative_js_runtime::JsString::empty();
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
+    for i in 0..len_u {
+        if i > 0 {
             acc = acc.concat(&sep_str);
         }
+        let item = realm
+            .get(id, &PropKey::Index(i))
+            .map_err(|e| format!("PING-E1310: {e:?}"))?;
         match item {
-            pingnative_js_runtime::JsValue::Undefined | pingnative_js_runtime::JsValue::Null => {}
+            JsValue::Undefined | JsValue::Null => {}
             other => {
-                acc = acc.concat(&__ping_heap_to_string(other)?);
+                acc = acc.concat(&__ping_heap_to_string(&other)?);
             }
         }
     }
-    Ok(pingnative_js_runtime::JsValue::String(acc))
+    Ok(JsValue::String(acc))
+}
+
+#[allow(dead_code)]
+fn __ping_heap_method_call(
+    realm: &mut pingnative_js_runtime::Realm,
+    recv: &pingnative_js_runtime::JsValue,
+    method: &str,
+    args: &[pingnative_js_runtime::JsValue],
+) -> Result<pingnative_js_runtime::JsValue, String> {
+    use pingnative_js_runtime::property::PropKey;
+    use pingnative_js_runtime::{equality, JsValue};
+    if let JsValue::Object(id) = recv {
+        if method == "hasOwnProperty" {
+            let pk = match args.first() {
+                Some(v) => __ping_heap_to_prop_key(v)?,
+                None => PropKey::named("undefined"),
+            };
+            return Ok(JsValue::Bool(
+                realm
+                    .has_own_property(*id, &pk)
+                    .map_err(|e| format!("PING-E1310: {e:?}"))?,
+            ));
+        }
+        if realm.is_array(*id).unwrap_or(false) {
+            match method {
+                "push" => {
+                    let n = realm
+                        .array_push(*id, args)
+                        .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                    return Ok(JsValue::Number(n));
+                }
+                "pop" => {
+                    return realm
+                        .array_pop(*id)
+                        .map_err(|e| format!("PING-E1310: {e:?}"));
+                }
+                "shift" => {
+                    return realm
+                        .array_shift(*id)
+                        .map_err(|e| format!("PING-E1310: {e:?}"));
+                }
+                "unshift" => {
+                    let n = realm
+                        .array_unshift(*id, args)
+                        .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                    return Ok(JsValue::Number(n));
+                }
+                "join" => {
+                    let sep = args.first().unwrap_or(&JsValue::Undefined);
+                    return __ping_heap_join_array_id(realm, *id, sep);
+                }
+                "slice" => {
+                    let len = realm.array_length(*id).map_err(|e| format!("PING-E1310: {e:?}"))? as i64;
+                    let norm = |idx: f64, l: i64| -> i64 {
+                        if idx.is_nan() {
+                            0
+                        } else if idx < 0.0 {
+                            (l + (idx.trunc() as i64)).max(0)
+                        } else {
+                            (idx.trunc() as i64).min(l)
+                        }
+                    };
+                    let start = match args.first() {
+                        Some(v) if !matches!(v, JsValue::Undefined) => norm(__ping_heap_to_number(v)?, len),
+                        _ => 0,
+                    };
+                    let end = match args.get(1) {
+                        Some(v) if !matches!(v, JsValue::Undefined) => norm(__ping_heap_to_number(v)?, len),
+                        _ => len,
+                    };
+                    let out_id = realm.new_array().map_err(|e| format!("PING-E1310: {e:?}"))?;
+                    let count = (end - start).max(0) as u32;
+                    for offset in 0..count {
+                        let src_i = (start as u32) + offset;
+                        if let Some(v) = realm
+                            .array_element(*id, src_i)
+                            .map_err(|e| format!("PING-E1310: {e:?}"))?
+                        {
+                            realm
+                                .set(out_id, PropKey::Index(offset), v)
+                                .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                        }
+                    }
+                    realm
+                        .array_set_length_u32(out_id, count)
+                        .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                    return Ok(JsValue::Object(out_id));
+                }
+                "concat" => {
+                    let out_id = realm.new_array().map_err(|e| format!("PING-E1310: {e:?}"))?;
+                    let mut out_idx: u32 = 0;
+                    let push_arr = |realm: &mut pingnative_js_runtime::Realm,
+                                    src: pingnative_js_runtime::ObjectId,
+                                    out_idx: &mut u32|
+                     -> Result<(), String> {
+                        let l = realm.array_length(src).map_err(|e| format!("PING-E1310: {e:?}"))?;
+                        for i in 0..l {
+                            if let Some(v) = realm
+                                .array_element(src, i)
+                                .map_err(|e| format!("PING-E1310: {e:?}"))?
+                            {
+                                realm
+                                    .set(out_id, PropKey::Index(*out_idx), v)
+                                    .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                            }
+                            *out_idx += 1;
+                        }
+                        Ok(())
+                    };
+                    push_arr(realm, *id, &mut out_idx)?;
+                    for a in args {
+                        match a {
+                            JsValue::Object(oid) if realm.is_array(*oid).unwrap_or(false) => {
+                                push_arr(realm, *oid, &mut out_idx)?;
+                            }
+                            other => {
+                                realm
+                                    .set(out_id, PropKey::Index(out_idx), other.clone())
+                                    .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                                out_idx += 1;
+                            }
+                        }
+                    }
+                    realm
+                        .array_set_length_u32(out_id, out_idx)
+                        .map_err(|e| format!("PING-E1310: {e:?}"))?;
+                    return Ok(JsValue::Object(out_id));
+                }
+                "indexOf" | "includes" => {
+                    let len = realm.array_length(*id).map_err(|e| format!("PING-E1310: {e:?}"))? as i64;
+                    let target = args.first().unwrap_or(&JsValue::Undefined);
+                    let from_n = match args.get(1) {
+                        Some(v) if !matches!(v, JsValue::Undefined) => __ping_heap_to_number(v)?.trunc() as i64,
+                        _ => 0,
+                    };
+                    let start = if from_n < 0 { (len + from_n).max(0) } else { from_n } as u32;
+                    for i in start..(len as u32) {
+                        if let Some(v) = realm
+                            .array_element(*id, i)
+                            .map_err(|e| format!("PING-E1310: {e:?}"))?
+                        {
+                            let matched = if method == "includes" {
+                                equality::same_value_zero(&v, target)
+                            } else {
+                                equality::strict_equals(&v, target)
+                            };
+                            if matched {
+                                return Ok(if method == "includes" {
+                                    JsValue::Bool(true)
+                                } else {
+                                    JsValue::Number(i as f64)
+                                });
+                            }
+                        }
+                    }
+                    return Ok(if method == "includes" {
+                        JsValue::Bool(false)
+                    } else {
+                        JsValue::Number(-1.0)
+                    });
+                }
+                _ => {}
+            }
+        }
+        return Err(format!("PING-E1310: unsupported object/array method `.{method}()` in heap M5.2"));
+    }
+    __ping_heap_string_method(recv, method, args)
 }
 
 #[allow(dead_code)]
@@ -340,7 +750,7 @@ fn __ping_heap_string_method(
         "toUpperCase" => Ok(JsValue::String(pingnative_js_runtime::JsString::new(
             &s.to_string_lossy().to_uppercase(),
         ))),
-        other => Err(format!("PING-E1310: unsupported string method `.{other}()` in heap M5.1")),
+        other => Err(format!("PING-E1310: unsupported string method `.{other}()` in heap M5.2")),
     }
 }
 
@@ -364,11 +774,11 @@ fn __ping_js_invoke_val(_callee: StateValue, _this_val: StateValue, _args: &[Sta
     }
 
     out.push_str(
-        "#[allow(dead_code, unused_variables)]\nfn __ping_js_dispatch_this_fn(packed: usize, this_val: StateValue, args: &[StateValue]) -> (StateValue, StateValue) {\n    let id = packed & 0xF_FFFF;\n    let h_args: Vec<pingnative_js_runtime::JsValue> = args.iter().map(__ping_heap_from_state).collect();\n    let res = match id {\n",
+        "#[allow(dead_code, unused_variables)]\nfn __ping_js_dispatch_this_fn(packed: usize, this_val: StateValue, args: &[StateValue]) -> (StateValue, StateValue) {\n    let id = packed & 0xF_FFFF;\n    let mut __realm = __ping_new_heap_realm();\n    let h_args: Vec<pingnative_js_runtime::JsValue> = args.iter().map(__ping_heap_from_state).collect();\n    let res = match id {\n",
     );
     for func in &bundle.functions {
         out.push_str(&format!(
-            "        {id} => __ping_js_heap_fn_{id}(&h_args),\n",
+            "        {id} => __ping_js_heap_fn_{id}(&mut __realm, &h_args),\n",
             id = func.id
         ));
     }
@@ -384,7 +794,7 @@ fn __ping_js_invoke_val(_callee: StateValue, _this_val: StateValue, _args: &[Sta
 
 fn emit_heap_single_fn(func: &JsFuncIr) -> Result<String, String> {
     let mut s = format!(
-        "#[allow(unused_variables, unused_mut, unused_assignments, unreachable_code)]\nfn __ping_js_heap_fn_{}(args: &[pingnative_js_runtime::JsValue]) -> Result<pingnative_js_runtime::JsValue, String> {{\n    let mut __vars: std::collections::BTreeMap<String, pingnative_js_runtime::JsValue> = std::collections::BTreeMap::new();\n",
+        "#[allow(unused_variables, unused_mut, unused_assignments, unreachable_code)]\nfn __ping_js_heap_fn_{}(__realm: &mut pingnative_js_runtime::Realm, args: &[pingnative_js_runtime::JsValue]) -> Result<pingnative_js_runtime::JsValue, String> {{\n    let mut __vars: std::collections::BTreeMap<String, pingnative_js_runtime::JsValue> = std::collections::BTreeMap::new();\n",
         func.id
     );
     for (k, v) in &func.captures {
@@ -399,7 +809,7 @@ fn emit_heap_single_fn(func: &JsFuncIr) -> Result<String, String> {
             JsPattern::Ident(n) => n.clone(),
             _ => {
                 return Err(
-                    "PING-E1310: destructuring parameters are not supported in heap M5.1"
+                    "PING-E1310: destructuring parameters require M5.3+ integration"
                         .to_string(),
                 )
             }
@@ -417,7 +827,7 @@ fn emit_heap_single_fn(func: &JsFuncIr) -> Result<String, String> {
     }
     s.push_str("    Ok(pingnative_js_runtime::JsValue::Undefined)\n}\n");
     s.push_str(&format!(
-        "#[allow(dead_code, unused_variables)]\nfn __ping_js_fn_{}(args: &[StateValue]) -> StateValue {{\n    let h_args: Vec<pingnative_js_runtime::JsValue> = args.iter().map(__ping_heap_from_state).collect();\n    match __ping_js_heap_fn_{}(&h_args) {{\n        Ok(v) => __ping_heap_to_state(v).unwrap_or_else(|e| panic!(\"{{e}}\")),\n        Err(e) => panic!(\"{{e}}\"),\n    }}\n}}\n",
+        "#[allow(dead_code, unused_variables)]\nfn __ping_js_fn_{}(args: &[StateValue]) -> StateValue {{\n    let mut __realm = __ping_new_heap_realm();\n    let h_args: Vec<pingnative_js_runtime::JsValue> = args.iter().map(__ping_heap_from_state).collect();\n    match __ping_js_heap_fn_{}(&mut __realm, &h_args) {{\n        Ok(v) => __ping_heap_to_state(v).unwrap_or_else(|e| panic!(\"{{e}}\")),\n        Err(e) => panic!(\"{{e}}\"),\n    }}\n}}\n",
         func.id, func.id
     ));
     Ok(s)
@@ -444,9 +854,23 @@ fn emit_heap_state_lit(v: &StateValue) -> Result<String, String> {
         }
         StateValue::Text(t) => Ok(format!("pingnative_js_runtime::JsValue::string({t:?})")),
         StateValue::Array(_) | StateValue::Object(_) => Err(
-            "PING-E1310: Array/Object literal captures require M5.2 object heap integration"
+            "PING-E1310: Array/Object literal captures require M5.3 closure integration"
                 .to_string(),
         ),
+    }
+}
+
+fn assign_op_sym(op: JsAssignOp) -> Option<&'static str> {
+    match op {
+        JsAssignOp::Set => None,
+        JsAssignOp::Add => Some("+"),
+        JsAssignOp::Sub => Some("-"),
+        JsAssignOp::Mul => Some("*"),
+        JsAssignOp::Div => Some("/"),
+        JsAssignOp::Mod => Some("%"),
+        JsAssignOp::BitOr => Some("|"),
+        JsAssignOp::BitAnd => Some("&"),
+        JsAssignOp::BitXor => Some("^"),
     }
 }
 
@@ -458,7 +882,7 @@ fn emit_heap_stmt(stmt: &JsStmt, indent: usize) -> Result<String, String> {
                 JsPattern::Ident(n) => n,
                 _ => {
                     return Err(
-                        "PING-E1310: destructuring declarations require M5.2+ integration"
+                        "PING-E1310: destructuring declarations require M5.3+ integration"
                             .to_string(),
                     )
                 }
@@ -469,35 +893,81 @@ fn emit_heap_stmt(stmt: &JsStmt, indent: usize) -> Result<String, String> {
             ))
         }
         JsStmt::Assign { target, op, value } => {
-            let name = match target {
-                JsAssignTarget::Var(n) => n,
-                _ => {
-                    return Err(
-                        "PING-E1310: property/index assignment requires M5.2 object heap integration"
-                            .to_string(),
-                    )
-                }
-            };
             let val_code = emit_heap_expr(value)?;
-            match op {
-                JsAssignOp::Set => Ok(format!(
-                    "{pad}{{ let __v = {val_code}; __vars.insert({name:?}.to_string(), __v); }}\n"
-                )),
-                other => {
-                    let sym = match other {
-                        JsAssignOp::Add => "+",
-                        JsAssignOp::Sub => "-",
-                        JsAssignOp::Mul => "*",
-                        JsAssignOp::Div => "/",
-                        JsAssignOp::Mod => "%",
-                        JsAssignOp::BitOr => "|",
-                        JsAssignOp::BitAnd => "&",
-                        JsAssignOp::BitXor => "^",
-                        JsAssignOp::Set => unreachable!(),
-                    };
-                    Ok(format!(
-                        "{pad}{{ let __cur = __vars.get({name:?}).cloned().unwrap_or(pingnative_js_runtime::JsValue::Undefined); let __rhs = {val_code}; let __next = __ping_heap_binop({sym:?}, &__cur, &__rhs)?; __vars.insert({name:?}.to_string(), __next); }}\n"
-                    ))
+            match target {
+                JsAssignTarget::Var(name) => match assign_op_sym(*op) {
+                    None => Ok(format!(
+                        "{pad}{{ let __v = {val_code}; __vars.insert({name:?}.to_string(), __v); }}\n"
+                    )),
+                    Some(sym) => Ok(format!(
+                        "{pad}{{ let __cur = __vars.get({name:?}).cloned().unwrap_or(pingnative_js_runtime::JsValue::Undefined); let __rhs = {val_code}; let __next = __ping_heap_binop(__realm, {sym:?}, &__cur, &__rhs)?; __vars.insert({name:?}.to_string(), __next); }}\n"
+                    )),
+                },
+                JsAssignTarget::Prop { object, prop } => {
+                    let obj_expr = format!("__vars.get({object:?}).cloned().unwrap_or(pingnative_js_runtime::JsValue::Undefined)");
+                    match assign_op_sym(*op) {
+                        None => Ok(format!(
+                            "{pad}{{ let __t = {obj_expr}; let __v = {val_code}; __ping_heap_set_prop(__realm, &__t, {prop:?}, __v)?; }}\n"
+                        )),
+                        Some(sym) => Ok(format!(
+                            "{pad}{{ let __t = {obj_expr}; let __cur = __ping_heap_get_prop(__realm, &__t, {prop:?})?; let __rhs = {val_code}; let __next = __ping_heap_binop(__realm, {sym:?}, &__cur, &__rhs)?; __ping_heap_set_prop(__realm, &__t, {prop:?}, __next)?; }}\n"
+                        )),
+                    }
+                }
+                JsAssignTarget::Index { object, index } => {
+                    let obj_expr = format!("__vars.get({object:?}).cloned().unwrap_or(pingnative_js_runtime::JsValue::Undefined)");
+                    let idx_code = emit_heap_expr(index)?;
+                    match assign_op_sym(*op) {
+                        None => Ok(format!(
+                            "{pad}{{ let __t = {obj_expr}; let __i = {idx_code}; let __v = {val_code}; __ping_heap_set_index(__realm, &__t, &__i, __v)?; }}\n"
+                        )),
+                        Some(sym) => Ok(format!(
+                            "{pad}{{ let __t = {obj_expr}; let __i = {idx_code}; let __cur = __ping_heap_get_index(__realm, &__t, &__i)?; let __rhs = {val_code}; let __next = __ping_heap_binop(__realm, {sym:?}, &__cur, &__rhs)?; __ping_heap_set_index(__realm, &__t, &__i, __next)?; }}\n"
+                        )),
+                    }
+                }
+                JsAssignTarget::Chain { root, segments } => {
+                    if segments.is_empty() {
+                        return Err("PING-E1310: empty assignment chain".to_string());
+                    }
+                    let mut s = format!(
+                        "{pad}{{ let mut __t = __vars.get({root:?}).cloned().unwrap_or(pingnative_js_runtime::JsValue::Undefined);\n"
+                    );
+                    for seg in &segments[..segments.len() - 1] {
+                        match seg {
+                            JsPathSeg::Prop(p) => s.push_str(&format!(
+                                "{pad}    __t = __ping_heap_get_prop(__realm, &__t, {p:?})?;\n"
+                            )),
+                            JsPathSeg::Index(idx) => {
+                                let ic = emit_heap_expr(idx)?;
+                                s.push_str(&format!(
+                                    "{pad}    {{ let __i = {ic}; __t = __ping_heap_get_index(__realm, &__t, &__i)?; }}\n"
+                                ));
+                            }
+                        }
+                    }
+                    match segments.last().unwrap() {
+                        JsPathSeg::Prop(p) => match assign_op_sym(*op) {
+                            None => s.push_str(&format!(
+                                "{pad}    let __v = {val_code}; __ping_heap_set_prop(__realm, &__t, {p:?}, __v)?; }}\n"
+                            )),
+                            Some(sym) => s.push_str(&format!(
+                                "{pad}    let __cur = __ping_heap_get_prop(__realm, &__t, {p:?})?; let __rhs = {val_code}; let __next = __ping_heap_binop(__realm, {sym:?}, &__cur, &__rhs)?; __ping_heap_set_prop(__realm, &__t, {p:?}, __next)?; }}\n"
+                            )),
+                        },
+                        JsPathSeg::Index(idx) => {
+                            let ic = emit_heap_expr(idx)?;
+                            match assign_op_sym(*op) {
+                                None => s.push_str(&format!(
+                                    "{pad}    let __i = {ic}; let __v = {val_code}; __ping_heap_set_index(__realm, &__t, &__i, __v)?; }}\n"
+                                )),
+                                Some(sym) => s.push_str(&format!(
+                                    "{pad}    let __i = {ic}; let __cur = __ping_heap_get_index(__realm, &__t, &__i)?; let __rhs = {val_code}; let __next = __ping_heap_binop(__realm, {sym:?}, &__cur, &__rhs)?; __ping_heap_set_index(__realm, &__t, &__i, __next)?; }}\n"
+                                )),
+                            }
+                        }
+                    }
+                    Ok(s)
                 }
             }
         }
@@ -581,7 +1051,7 @@ fn emit_heap_stmt(stmt: &JsStmt, indent: usize) -> Result<String, String> {
         | JsStmt::Switch { .. }
         | JsStmt::TryCatch { .. }
         | JsStmt::Throw(_) => Err(
-            "PING-E1310: statement form requires M5.2+/M5.6 integration in heap mode".to_string(),
+            "PING-E1310: statement form requires M5.3+/M5.6 integration in heap mode".to_string(),
         ),
     }
 }
@@ -619,9 +1089,28 @@ fn emit_heap_expr(expr: &JsExpr) -> Result<String, String> {
         JsExpr::UnaryTypeof(e) => {
             let inner = emit_heap_expr(e)?;
             Ok(format!(
-                "pingnative_js_runtime::JsValue::string(__ping_heap_typeof(&({inner}))?)"
+                "{{ let __v = {inner}; pingnative_js_runtime::JsValue::string(__ping_heap_typeof(__realm, &__v)?) }}"
             ))
         }
+        JsExpr::UnaryDelete(e) => match e.as_ref() {
+            JsExpr::Prop { target, prop } => {
+                let t = emit_heap_expr(target)?;
+                Ok(format!(
+                    "{{ let __t = {t}; __ping_heap_delete_prop(__realm, &__t, &pingnative_js_runtime::property::PropKey::named({prop:?}))? }}"
+                ))
+            }
+            JsExpr::Index { target, index } => {
+                let t = emit_heap_expr(target)?;
+                let i = emit_heap_expr(index)?;
+                Ok(format!(
+                    "{{ let __t = {t}; let __i = {i}; let __pk = __ping_heap_to_prop_key(&__i)?; __ping_heap_delete_prop(__realm, &__t, &__pk)? }}"
+                ))
+            }
+            _ => {
+                let inner = emit_heap_expr(e)?;
+                Ok(format!("{{ let _ = {inner}; pingnative_js_runtime::JsValue::Bool(true) }}"))
+            }
+        },
         JsExpr::UnaryBitNot(e) => {
             let inner = emit_heap_expr(e)?;
             Ok(format!(
@@ -672,9 +1161,10 @@ fn emit_heap_expr(expr: &JsExpr) -> Result<String, String> {
                     JsBinOp::Shl => "<<",
                     JsBinOp::Shr => ">>",
                     JsBinOp::Ushr => ">>>",
-                    JsBinOp::InstanceOf | JsBinOp::In => {
+                    JsBinOp::In => "in",
+                    JsBinOp::InstanceOf => {
                         return Err(
-                            "PING-E1310: `instanceof`/`in` requires M5.2 object heap integration"
+                            "PING-E1310: `instanceof` requires M5.3 constructor/prototype integration"
                                 .to_string(),
                         )
                     }
@@ -682,7 +1172,7 @@ fn emit_heap_expr(expr: &JsExpr) -> Result<String, String> {
                 };
                 let l = emit_heap_expr(left)?;
                 let r = emit_heap_expr(right)?;
-                Ok(format!("__ping_heap_binop({sym:?}, &({l}), &({r}))?"))
+                Ok(format!("{{ let __l = {l}; let __r = {r}; __ping_heap_binop(__realm, {sym:?}, &__l, &__r)? }}"))
             }
         },
         JsExpr::Ternary {
@@ -713,11 +1203,66 @@ fn emit_heap_expr(expr: &JsExpr) -> Result<String, String> {
             s.push_str("pingnative_js_runtime::JsValue::String(__t) }");
             Ok(s)
         }
-        JsExpr::Prop { target, prop } if prop == "length" => {
+        JsExpr::Object(entries) => {
+            let mut s = String::from("{ let __obj = __realm.new_object().map_err(|e| format!(\"PING-E1310: {e:?}\"))?; ");
+            for entry in entries {
+                match entry {
+                    JsObjItem::Prop { key, val } => {
+                        let vc = emit_heap_expr(val)?;
+                        s.push_str(&format!(
+                            "let __v = {vc}; __realm.set(__obj, pingnative_js_runtime::property::PropKey::named({key:?}), __v).map_err(|e| format!(\"PING-E1310: {{e:?}}\"))?; "
+                        ));
+                    }
+                    JsObjItem::Computed { key, val } => {
+                        let kc = emit_heap_expr(key)?;
+                        let vc = emit_heap_expr(val)?;
+                        s.push_str(&format!(
+                            "let __k = {kc}; let __pk = __ping_heap_to_prop_key(&__k)?; let __v = {vc}; __realm.set(__obj, __pk, __v).map_err(|e| format!(\"PING-E1310: {{e:?}}\"))?; "
+                        ));
+                    }
+                    JsObjItem::Spread(expr) => {
+                        let sc = emit_heap_expr(expr)?;
+                        s.push_str(&format!(
+                            "let __src = {sc}; __ping_heap_spread_obj(__realm, __obj, &__src)?; "
+                        ));
+                    }
+                }
+            }
+            s.push_str("pingnative_js_runtime::JsValue::Object(__obj) }");
+            Ok(s)
+        }
+        JsExpr::Array(items) => {
+            let mut s = String::from("{ let __arr = __realm.new_array().map_err(|e| format!(\"PING-E1310: {e:?}\"))?; let mut __idx: u32 = 0; ");
+            for item in items {
+                match item {
+                    JsArrayItem::Val(e) => {
+                        let vc = emit_heap_expr(e)?;
+                        s.push_str(&format!(
+                            "let __v = {vc}; __realm.set(__arr, pingnative_js_runtime::property::PropKey::Index(__idx), __v).map_err(|e| format!(\"PING-E1310: {{e:?}}\"))?; __idx += 1; "
+                        ));
+                    }
+                    JsArrayItem::Hole => {
+                        s.push_str("__idx += 1; ");
+                    }
+                    JsArrayItem::Spread(e) => {
+                        let sc = emit_heap_expr(e)?;
+                        s.push_str(&format!(
+                            "let __src = {sc}; __ping_heap_spread_arr(__realm, __arr, &mut __idx, &__src)?; "
+                        ));
+                    }
+                }
+            }
+            s.push_str("__realm.array_set_length_u32(__arr, __idx).map_err(|e| format!(\"PING-E1310: {e:?}\"))?; pingnative_js_runtime::JsValue::Object(__arr) }");
+            Ok(s)
+        }
+        JsExpr::Prop { target, prop } => {
             let t = emit_heap_expr(target)?;
-            Ok(format!(
-                "pingnative_js_runtime::JsValue::Number(__ping_heap_to_string(&({t}))?.len() as f64)"
-            ))
+            Ok(format!("{{ let __t = {t}; __ping_heap_get_prop(__realm, &__t, {prop:?})? }}"))
+        }
+        JsExpr::Index { target, index } => {
+            let t = emit_heap_expr(target)?;
+            let i = emit_heap_expr(index)?;
+            Ok(format!("{{ let __t = {t}; let __i = {i}; __ping_heap_get_index(__realm, &__t, &__i)? }}"))
         }
         JsExpr::Call { callee, args } => emit_heap_call(callee, args),
         JsExpr::PostfixUpdate { var, inc } => {
@@ -727,36 +1272,40 @@ fn emit_heap_expr(expr: &JsExpr) -> Result<String, String> {
             ))
         }
         JsExpr::Assign { target, op, value } => {
-            let name = match target.as_ref() {
-                JsExpr::Var(n) => n,
-                _ => {
-                    return Err(
-                        "PING-E1310: non-variable assignment requires M5.2 object heap integration"
-                            .to_string(),
-                    )
-                }
-            };
             let v = emit_heap_expr(value)?;
-            match op {
-                JsAssignOp::Set => Ok(format!(
-                    "{{ let __v = {v}; __vars.insert({name:?}.to_string(), __v.clone()); __v }}"
-                )),
-                other => {
-                    let sym = match other {
-                        JsAssignOp::Add => "+",
-                        JsAssignOp::Sub => "-",
-                        JsAssignOp::Mul => "*",
-                        JsAssignOp::Div => "/",
-                        JsAssignOp::Mod => "%",
-                        JsAssignOp::BitOr => "|",
-                        JsAssignOp::BitAnd => "&",
-                        JsAssignOp::BitXor => "^",
-                        JsAssignOp::Set => unreachable!(),
-                    };
-                    Ok(format!(
-                        "{{ let __cur = __vars.get({name:?}).cloned().unwrap_or(pingnative_js_runtime::JsValue::Undefined); let __rhs = {v}; let __next = __ping_heap_binop({sym:?}, &__cur, &__rhs)?; __vars.insert({name:?}.to_string(), __next.clone()); __next }}"
-                    ))
+            match target.as_ref() {
+                JsExpr::Var(name) => match assign_op_sym(*op) {
+                    None => Ok(format!(
+                        "{{ let __v = {v}; __vars.insert({name:?}.to_string(), __v.clone()); __v }}"
+                    )),
+                    Some(sym) => Ok(format!(
+                        "{{ let __cur = __vars.get({name:?}).cloned().unwrap_or(pingnative_js_runtime::JsValue::Undefined); let __rhs = {v}; let __next = __ping_heap_binop(__realm, {sym:?}, &__cur, &__rhs)?; __vars.insert({name:?}.to_string(), __next.clone()); __next }}"
+                    )),
+                },
+                JsExpr::Prop { target: obj, prop } => {
+                    let oc = emit_heap_expr(obj)?;
+                    match assign_op_sym(*op) {
+                        None => Ok(format!(
+                            "{{ let __t = {oc}; let __v = {v}; __ping_heap_set_prop(__realm, &__t, {prop:?}, __v)? }}"
+                        )),
+                        Some(sym) => Ok(format!(
+                            "{{ let __t = {oc}; let __cur = __ping_heap_get_prop(__realm, &__t, {prop:?})?; let __rhs = {v}; let __next = __ping_heap_binop(__realm, {sym:?}, &__cur, &__rhs)?; __ping_heap_set_prop(__realm, &__t, {prop:?}, __next)? }}"
+                        )),
+                    }
                 }
+                JsExpr::Index { target: obj, index } => {
+                    let oc = emit_heap_expr(obj)?;
+                    let ic = emit_heap_expr(index)?;
+                    match assign_op_sym(*op) {
+                        None => Ok(format!(
+                            "{{ let __t = {oc}; let __i = {ic}; let __v = {v}; __ping_heap_set_index(__realm, &__t, &__i, __v)? }}"
+                        )),
+                        Some(sym) => Ok(format!(
+                            "{{ let __t = {oc}; let __i = {ic}; let __cur = __ping_heap_get_index(__realm, &__t, &__i)?; let __rhs = {v}; let __next = __ping_heap_binop(__realm, {sym:?}, &__cur, &__rhs)?; __ping_heap_set_index(__realm, &__t, &__i, __next)? }}"
+                        )),
+                    }
+                }
+                _ => Err("PING-E1310: invalid assignment target in heap M5.2".to_string()),
             }
         }
         JsExpr::Seq(items) => {
@@ -779,14 +1328,10 @@ fn emit_heap_expr(expr: &JsExpr) -> Result<String, String> {
         JsExpr::Regex { .. }
         | JsExpr::FnRef(_)
         | JsExpr::UnaryAwait(_)
-        | JsExpr::Array(_)
-        | JsExpr::Object(_)
-        | JsExpr::Prop { .. }
-        | JsExpr::Index { .. }
         | JsExpr::New { .. }
         | JsExpr::NewExpr { .. }
         | JsExpr::Spread(_) => Err(format!(
-            "PING-E1310: expression `{expr:?}` requires M5.2+ heap integration"
+            "PING-E1310: expression `{expr:?}` requires M5.3+ heap integration"
         )),
     }
 }
@@ -794,10 +1339,16 @@ fn emit_heap_expr(expr: &JsExpr) -> Result<String, String> {
 fn emit_heap_call(callee: &JsExpr, args: &[JsExpr]) -> Result<String, String> {
     let arg_codes: Vec<String> = args.iter().map(emit_heap_expr).collect::<Result<_, _>>()?;
     match callee {
-        JsExpr::FnRef(id) => Ok(format!(
-            "__ping_js_heap_fn_{id}(&[{}])?",
-            arg_codes.join(", ")
-        )),
+        JsExpr::FnRef(id) => {
+            let mut s = String::from("{ ");
+            let mut names = Vec::with_capacity(arg_codes.len());
+            for (idx, ac) in arg_codes.iter().enumerate() {
+                s.push_str(&format!("let __a{idx} = {ac}; "));
+                names.push(format!("__a{idx}"));
+            }
+            s.push_str(&format!("__ping_js_heap_fn_{id}(__realm, &[{}])? }}", names.join(", ")));
+            Ok(s)
+        }
         JsExpr::Var(name) => match name.as_str() {
             "String" => {
                 let a = arg_codes
@@ -853,6 +1404,36 @@ fn emit_heap_call(callee: &JsExpr, args: &[JsExpr]) -> Result<String, String> {
                     "pingnative_js_runtime::JsValue::Bool(pingnative_js_runtime::equality::same_value(&({a}), &({b})))"
                 ))
             }
+            JsExpr::Var(obj) if obj == "Object" && (prop == "keys" || prop == "values" || prop == "entries") => {
+                let a = arg_codes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                let mode = prop.as_str();
+                Ok(format!(
+                    "{{ let __o = {a}; match __o {{ pingnative_js_runtime::JsValue::Object(__id) => {{ let __ks = __realm.enumerable_own_keys(__id).map_err(|e| format!(\"PING-E1310: {{e:?}}\"))?; let mut __vals = Vec::with_capacity(__ks.len()); for __k in __ks {{ match {mode:?} {{ \"keys\" => __vals.push(__ping_heap_prop_key_to_js(&__k)), \"values\" => __vals.push(__realm.get(__id, &__k).map_err(|e| format!(\"PING-E1310: {{e:?}}\"))?), _ => {{ let __v = __realm.get(__id, &__k).map_err(|e| format!(\"PING-E1310: {{e:?}}\"))?; let __pair = __realm.new_array_from(vec![__ping_heap_prop_key_to_js(&__k), __v]).map_err(|e| format!(\"PING-E1310: {{e:?}}\"))?; __vals.push(pingnative_js_runtime::JsValue::Object(__pair)); }} }} }} let __arr = __realm.new_array_from(__vals).map_err(|e| format!(\"PING-E1310: {{e:?}}\"))?; pingnative_js_runtime::JsValue::Object(__arr) }}, _ => return Err(\"PING-E1310: Object.keys/values/entries on non-object requires M5.3+\".to_string()) }} }}"
+                ))
+            }
+            JsExpr::Var(obj) if obj == "Object" && prop == "assign" => {
+                if arg_codes.is_empty() {
+                    return Err("PING-E1310: Object.assign() requires a target object".to_string());
+                }
+                let mut s = format!("{{ let __dst_v = {}; let __dst = match __dst_v {{ pingnative_js_runtime::JsValue::Object(__id) => __id, _ => return Err(\"PING-E1310: Object.assign target must be object\".to_string()) }}; ", arg_codes[0]);
+                for src_c in &arg_codes[1..] {
+                    s.push_str(&format!("let __src = {src_c}; __ping_heap_spread_obj(__realm, __dst, &__src)?; "));
+                }
+                s.push_str("pingnative_js_runtime::JsValue::Object(__dst) }");
+                Ok(s)
+            }
+            JsExpr::Var(obj) if obj == "Array" && prop == "isArray" => {
+                let a = arg_codes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                Ok(format!(
+                    "pingnative_js_runtime::JsValue::Bool(matches!({a}, pingnative_js_runtime::JsValue::Object(__id) if __realm.is_array(__id).unwrap_or(false)))"
+                ))
+            }
             JsExpr::Var(obj) if obj == "Number" && prop == "isNaN" => {
                 let a = arg_codes
                     .first()
@@ -871,34 +1452,19 @@ fn emit_heap_call(callee: &JsExpr, args: &[JsExpr]) -> Result<String, String> {
                     "pingnative_js_runtime::JsValue::Bool(matches!({a}, pingnative_js_runtime::JsValue::Number(n) if n.is_finite()))"
                 ))
             }
-            JsExpr::Array(items) if prop == "join" => {
-                let mut item_codes = Vec::with_capacity(items.len());
-                for item in items {
-                    match item {
-                        JsArrayItem::Val(v) => item_codes.push(emit_heap_expr(v)?),
-                        JsArrayItem::Spread(_) => {
-                            return Err(
-                                "PING-E1310: spread in array join requires M5.2 object heap"
-                                    .to_string(),
-                            )
-                        }
-                    }
-                }
-                let sep = arg_codes
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
-                Ok(format!(
-                    "__ping_heap_join_array(&[{}], &({sep}))?",
-                    item_codes.join(", ")
-                ))
-            }
             _ => {
                 let recv = emit_heap_expr(target)?;
-                Ok(format!(
-                    "__ping_heap_string_method(&({recv}), {prop:?}, &[{}])?",
-                    arg_codes.join(", ")
-                ))
+                let mut s = format!("{{ let __recv = {recv}; ");
+                let mut names = Vec::with_capacity(arg_codes.len());
+                for (idx, ac) in arg_codes.iter().enumerate() {
+                    s.push_str(&format!("let __a{idx} = {ac}; "));
+                    names.push(format!("__a{idx}"));
+                }
+                s.push_str(&format!(
+                    "__ping_heap_method_call(__realm, &__recv, {prop:?}, &[{}])? }}",
+                    names.join(", ")
+                ));
+                Ok(s)
             }
         },
         _ => Err("PING-E1310: dynamic callee requires M5.3 function integration".to_string()),

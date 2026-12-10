@@ -891,21 +891,177 @@ fn main() {
         "false|undefined|object|true|false|true|false|2|55357|128512|1e+21|0|1e-7|16|NaN|12"
     );
 
-    // Verify unsupported M5.2+ construct fails explicitly with PING-E1310 (no silent fallback)
+    // Verify unsupported M5.3+ construct fails explicitly with PING-E1310 (no silent fallback)
     let unsupported_tsx = r#"
 import { useState } from "react";
-function probe() { const o = { a: 1 }; return String(o.a); }
+function probe() { const m = new Map(); return String(m.size); }
 export default function U() { const [s] = useState(() => probe()); return <text>{s}</text>; }
 "#;
     let unsupported_ir =
         compile_tsx_with_semantics(unsupported_tsx, JsSemanticsMode::Heap).expect("IR parses");
     let unsupported_err =
         pingnative_compiler::js_aot::emit_rust_js_bundle_heap(&unsupported_ir.js_bundle)
-            .expect_err("M5.2+ object literal must fail explicitly in M5.1 heap mode");
+            .expect_err("M5.3+ Map constructor must fail explicitly in M5.2 heap mode");
     assert!(
         unsupported_err.contains("PING-E1310"),
         "got: {unsupported_err}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m5_2_heap_objects_and_arrays_compile_execute_and_match_node() {
+    use pingnative_compiler::{
+        compile_tsx_with_semantics, emit_full_app_crate, AppRouteCodegen, JsSemanticsMode,
+    };
+
+    let body = r#"
+  const obj1 = { b: 1, a: 2, 10: "x", 2: "y" };
+  const obj2 = { b: 1, a: 2, 10: "x", 2: "y" };
+  const alias = obj1;
+  alias.a = 99;
+  delete alias.b;
+  alias.b = 7;
+
+  const dynKey = "comp";
+  const spreadObj = { ...obj1, [dynKey]: 42 };
+  const assigned = Object.assign({ z: 0 }, { z: 5, q: 6 });
+
+  const circ = { name: "root" };
+  circ.self = circ;
+
+  const arr = [10, 20];
+  const arrAlias = arr;
+  arrAlias.push(30);
+  const popped = arrAlias.pop();
+  arrAlias.unshift(5);
+  const shifted = arrAlias.shift();
+
+  const sparse = [1, , 3];
+  const withUndef = [1, undefined, 3];
+  const spreadArr = [...sparse, 4];
+
+  return [
+    obj1.a,
+    obj1 === alias,
+    obj1 === obj2,
+    Object.is(obj1, alias),
+    Object.is(obj1, obj2),
+    Object.keys(obj1).join(","),
+    Object.values(assigned).join(","),
+    spreadObj.comp,
+    circ.self.self.name,
+    circ.self === circ,
+    arr.length,
+    arr.join("-"),
+    popped,
+    shifted,
+    sparse.length,
+    1 in sparse,
+    1 in withUndef,
+    spreadArr.length,
+    spreadArr[1] === undefined,
+    obj1.hasOwnProperty("a"),
+    "missing" in obj1,
+    Array.isArray(arr),
+    Array.isArray(obj1),
+  ].join("|");
+"#;
+
+    let tsx = format!(
+        "import {{ useState }} from \"react\";\nfunction probe() {{\n{body}\n}}\nexport default function M52Probe() {{\n  const [out] = useState(() => probe());\n  return <text>{{out}}</text>;\n}}\n"
+    );
+
+    let node_check = std::process::Command::new("node")
+        .args(["-e", &format!("console.log((function(){{\n{body}\n}})())")])
+        .output()
+        .expect("run node differential comparison");
+    assert!(node_check.status.success());
+    let node_expected = String::from_utf8_lossy(&node_check.stdout)
+        .trim()
+        .to_string();
+
+    let heap_ir =
+        compile_tsx_with_semantics(&tsx, JsSemanticsMode::Heap).expect("compile M5.2 heap TSX");
+
+    let dir = std::env::temp_dir().join(format!(
+        "pn_m52_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let crates_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .unwrap();
+
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "Home".into(),
+            aot_ir: Some(heap_ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &dir,
+        &crates_dir,
+    )
+    .expect("emit M5.2 heap crate");
+
+    let toml = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    assert!(toml.contains("pingnative-js-runtime"));
+    assert!(!toml.contains("pingnative-compiler"));
+
+    std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!("{toml}\n[[bin]]\nname = \"m52_probe\"\npath = \"src/bin/m52_probe.rs\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/bin/m52_probe.rs"),
+        r#"use pingnative_renderer::PingEngine;
+use pingnative_runtime::{NativeApp, RenderNode};
+fn collect_texts(n: &RenderNode, out: &mut Vec<String>) {
+    if let Some(t) = &n.text { if !t.is_empty() { out.push(t.clone()); } }
+    for c in &n.children { collect_texts(c, out); }
+}
+fn main() {
+    let mut engine = PingEngine::new(pingnative_app_aot::PingNativeMobileApp::new(), 800.0, 600.0);
+    let _ = engine.step_frame(16.67, 16);
+    let mut texts = Vec::new();
+    collect_texts(engine.host.tree(), &mut texts);
+    println!("{}", texts.join("\n"));
+}
+"#,
+    )
+    .unwrap();
+
+    let build = std::process::Command::new("cargo")
+        .args(["build", "--offline", "--bin", "m52_probe"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "m52_probe build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let exe_name = if cfg!(target_os = "windows") {
+        "m52_probe.exe"
+    } else {
+        "m52_probe"
+    };
+    let out = std::process::Command::new(dir.join("target/debug").join(exe_name))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let native_actual = stdout.lines().last().unwrap_or("");
+    assert_eq!(native_actual, node_expected);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
