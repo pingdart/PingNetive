@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/pingnative-css",
+  "crates/pingnative-js-runtime",
   "crates/pingnative-runtime",
   "crates/pingnative-renderer",
   "crates/pingnative-router",

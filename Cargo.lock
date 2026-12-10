@@ -25,6 +25,13 @@ name = "pingnative-css"
 version = "0.1.0"
 
 [[package]]
+name = "pingnative-js-runtime"
+version = "0.1.0"
+dependencies = [
+ "pingnative-runtime",
+]
+
+[[package]]
 name = "pingnative-renderer"
 version = "0.1.0"
 dependencies = [
