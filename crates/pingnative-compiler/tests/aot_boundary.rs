@@ -891,17 +891,17 @@ fn main() {
         "false|undefined|object|true|false|true|false|2|55357|128512|1e+21|0|1e-7|16|NaN|12"
     );
 
-    // Verify unsupported M5.3+ construct fails explicitly with PING-E1310 (no silent fallback)
+    // Verify unsupported M5.6+ construct fails explicitly with PING-E1310 (no silent fallback)
     let unsupported_tsx = r#"
 import { useState } from "react";
-function probe() { const m = new Map(); return String(m.size); }
+function probe() { try { ({}).foo(); return "ok"; } catch (e) { return "err"; } }
 export default function U() { const [s] = useState(() => probe()); return <text>{s}</text>; }
 "#;
     let unsupported_ir =
         compile_tsx_with_semantics(unsupported_tsx, JsSemanticsMode::Heap).expect("IR parses");
     let unsupported_err =
         pingnative_compiler::js_aot::emit_rust_js_bundle_heap(&unsupported_ir.js_bundle)
-            .expect_err("M5.3+ Map constructor must fail explicitly in M5.2 heap mode");
+            .expect_err("M5.6 try/catch must fail explicitly in M5.4 heap mode");
     assert!(
         unsupported_err.contains("PING-E1310"),
         "got: {unsupported_err}"
@@ -1065,7 +1065,6 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn m5_3_heap_functions_closures_and_eval_order_match_node() {
     use pingnative_compiler::{
@@ -1271,6 +1270,197 @@ fn main() {
         "m53_probe.exe"
     } else {
         "m53_probe"
+    };
+    let out = std::process::Command::new(dir.join("target/debug").join(exe_name))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let native_actual = stdout.lines().last().unwrap_or("");
+    assert_eq!(native_actual, node_expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m5_4_heap_collections_iterators_and_scoping_match_node() {
+    use pingnative_compiler::{
+        compile_tsx_with_semantics, emit_full_app_crate, AppRouteCodegen, JsSemanticsMode,
+    };
+
+    let body = r#"
+  const k1 = { id: 1 };
+  const k2 = { id: 1 };
+  const k1Alias = k1;
+  const fnKey = () => 1;
+  const arrKey = [1, 2];
+
+  const m = new Map([[k1, "first"], ["1", "str"], [1, "num"]]);
+  m.set(k2, "second").set(fnKey, "fn").set(arrKey, "arr").set(NaN, "nan").set(-0, "zero");
+  m.delete("1");
+  m.set("1", "reinserted");
+
+  const mapOrder = [];
+  for (const [mk, mv] of m.entries()) {
+    if (typeof mk === "string" || typeof mk === "number") {
+      mapOrder.push(String(mk) + ":" + mv);
+    }
+  }
+
+  let feSum = 0;
+  const ctx = { mult: 10 };
+  const s = new Set([1, 2, 1, NaN, NaN, +0, -0]);
+  s.add(k1).add(k2);
+  s.forEach(function (val) {
+    if (typeof val === "number" && !Number.isNaN(val)) {
+      feSum += val * this.mult;
+    }
+    if (val === 2) {
+      s.add(5);
+    }
+  }, ctx);
+
+  const it = s.values();
+  const itFirst = it.next().value;
+  while (!it.next().done) {}
+  const itExhausted = it.next();
+
+  const spreadSet = [...new Set(["a", "b", "a"])];
+
+  const wm = new WeakMap([[k1, 42]]);
+  const ws = new WeakSet([k1]);
+  wm.set(k2, 99);
+  const wmSame = wm.get(k1Alias);
+  const wsHasK1 = ws.has(k1Alias);
+  ws.delete(k1);
+  const wsAfterDel = ws.has(k1);
+
+  // M5.4-008: per-iteration let vs var, function hoisting
+  const letFns = [];
+  for (let i = 0; i < 3; i = i + 1) {
+    letFns.push(() => i);
+  }
+  const varFns = [];
+  for (var j = 0; j < 3; j = j + 1) {
+    varFns.push(() => j);
+  }
+  const hoistedVal = hoistedFn(4);
+  function hoistedFn(x) {
+    return x * 3;
+  }
+
+  return [
+    m.size,
+    m.get(k1Alias),
+    m.get(k2),
+    m.get(fnKey),
+    m.get(arrKey),
+    m.get(NaN),
+    m.get(0),
+    mapOrder.join(","),
+    s.size,
+    s.has(k1Alias),
+    s.has(5),
+    feSum,
+    itFirst,
+    itExhausted.done,
+    itExhausted.value === undefined,
+    spreadSet.join(","),
+    wmSame,
+    wm.get(k2),
+    wsHasK1,
+    wsAfterDel,
+    letFns[0]() + "," + letFns[1]() + "," + letFns[2](),
+    varFns[0]() + "," + varFns[1]() + "," + varFns[2](),
+    hoistedVal,
+  ].join("|");
+"#;
+
+    let tsx = format!(
+        "import {{ useState }} from \"react\";\nfunction probe() {{\n{body}\n}}\nexport default function M54Probe() {{\n  const [out] = useState(() => probe());\n  return <text>{{out}}</text>;\n}}\n"
+    );
+
+    let node_check = std::process::Command::new("node")
+        .args(["-e", &format!("console.log((function(){{\n{body}\n}})())")])
+        .output()
+        .expect("run node differential comparison");
+    assert!(node_check.status.success());
+    let node_expected = String::from_utf8_lossy(&node_check.stdout)
+        .trim()
+        .to_string();
+
+    let heap_ir =
+        compile_tsx_with_semantics(&tsx, JsSemanticsMode::Heap).expect("compile M5.4 heap TSX");
+
+    let dir = std::env::temp_dir().join(format!(
+        "pn_m54_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let crates_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .unwrap();
+
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "Home".into(),
+            aot_ir: Some(heap_ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &dir,
+        &crates_dir,
+    )
+    .expect("emit M5.4 heap crate");
+
+    let toml = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    assert!(toml.contains("pingnative-js-runtime"));
+    assert!(!toml.contains("pingnative-compiler"));
+
+    std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!("{toml}\n[[bin]]\nname = \"m54_probe\"\npath = \"src/bin/m54_probe.rs\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/bin/m54_probe.rs"),
+        r#"use pingnative_renderer::PingEngine;
+use pingnative_runtime::{NativeApp, RenderNode};
+fn collect_texts(n: &RenderNode, out: &mut Vec<String>) {
+    if let Some(t) = &n.text { if !t.is_empty() { out.push(t.clone()); } }
+    for c in &n.children { collect_texts(c, out); }
+}
+fn main() {
+    let mut engine = PingEngine::new(pingnative_app_aot::PingNativeMobileApp::new(), 800.0, 600.0);
+    let _ = engine.step_frame(16.67, 16);
+    let mut texts = Vec::new();
+    collect_texts(engine.host.tree(), &mut texts);
+    println!("{}", texts.join("\n"));
+}
+"#,
+    )
+    .unwrap();
+
+    let build = std::process::Command::new("cargo")
+        .args(["build", "--offline", "--bin", "m54_probe"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "m54_probe build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let exe_name = if cfg!(target_os = "windows") {
+        "m54_probe.exe"
+    } else {
+        "m54_probe"
     };
     let out = std::process::Command::new(dir.join("target/debug").join(exe_name))
         .output()

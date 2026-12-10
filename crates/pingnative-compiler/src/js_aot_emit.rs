@@ -124,7 +124,7 @@ fn emit_bind_pattern_rust(pat: &JsPattern, val_expr: &str) -> String {
 fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
     let pad = "    ".repeat(indent);
     match stmt {
-        JsStmt::VarDecl { pattern, init } => {
+        JsStmt::VarDecl { pattern, init, .. } => {
             let rhs = emit_js_expr_rust(init);
             emit_bind_pattern_rust(pattern, &rhs)
         }

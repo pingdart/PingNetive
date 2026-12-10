@@ -85,6 +85,7 @@ pub enum JsStmt {
     VarDecl {
         pattern: JsPattern,
         init: JsExpr,
+        is_var: bool,
     },
     Assign {
         target: JsAssignTarget,
@@ -4180,7 +4181,8 @@ impl<'a> JsParser<'a> {
             }
             return Ok(None);
         }
-        if self.eat_kw("const") || self.eat_kw("let") || self.eat_kw("var") {
+        let is_var = self.eat_kw("var");
+        if is_var || self.eat_kw("const") || self.eat_kw("let") {
             let mut decls = Vec::new();
             loop {
                 let pat = self.parse_pattern(bundle, local_fns, env_consts, local_classes)?;
@@ -4188,13 +4190,21 @@ impl<'a> JsParser<'a> {
                 let init = if self.eat_kind(&JsTokKind::Equal) {
                     self.parse_expr(bundle, local_fns, env_consts, local_classes)?
                 } else {
-                    JsExpr::Lit(StateValue::Null)
+                    JsExpr::Undefined
                 };
                 if !self.eat_kind(&JsTokKind::Comma) {
-                    decls.push(JsStmt::VarDecl { pattern: pat, init });
+                    decls.push(JsStmt::VarDecl {
+                        pattern: pat,
+                        init,
+                        is_var,
+                    });
                     break;
                 }
-                decls.push(JsStmt::VarDecl { pattern: pat, init });
+                decls.push(JsStmt::VarDecl {
+                    pattern: pat,
+                    init,
+                    is_var,
+                });
             }
             self.skip_semi();
             return Ok(if decls.len() == 1 {
@@ -5435,7 +5445,7 @@ fn collect_pattern_bound_names(pat: &JsPattern, out: &mut HashSet<String>) {
 
 fn collect_stmt_vars(stmt: &JsStmt, out: &mut HashSet<String>) {
     match stmt {
-        JsStmt::VarDecl { pattern, init } => {
+        JsStmt::VarDecl { pattern, init, .. } => {
             collect_pattern_vars(pattern, out);
             collect_expr_vars(init, out);
         }
@@ -7002,7 +7012,7 @@ fn exec_block(
             return Err(StateValue::Text("AOT loop fuel limit reached".into()));
         }
         match stmt {
-            JsStmt::VarDecl { pattern, init } => {
+            JsStmt::VarDecl { pattern, init, .. } => {
                 let v = eval_js_expr_in(init, bundle, frame)?;
                 bind_pattern(pattern, &v, bundle, frame);
                 if let JsPattern::Ident(name) = pattern {

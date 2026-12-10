@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-10T12:44:12.022Z",
-  "commit": "76d3ff0dbbd845b97f745aee7d9d1375c45fb5c4",
+  "generatedAt": "2026-12-10T13:55:53.026Z",
+  "commit": "22534d1f804fbf21bbf84183950cd4ed8f195ac0",
   "dirty": true,
   "platform": "darwin-arm64",
   "node": "v26.13.1",
@@ -8,12 +8,12 @@
   "jsSemantics": "heap",
   "summary": {
     "total": 29,
-    "PASS": 22,
-    "XFAIL": 7,
+    "PASS": 26,
+    "XFAIL": 3,
     "XPASS": 0,
     "REGRESSION": 0,
     "silentWrongOrMissingOutput": 1,
-    "explicitDiagnostics": 6
+    "explicitDiagnostics": 2
   },
   "results": [
     {
@@ -28,7 +28,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2176,
+      "wallMs": 2506,
       "detail": null
     },
     {
@@ -43,7 +43,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2121,
+      "wallMs": 1048775,
       "detail": null
     },
     {
@@ -58,7 +58,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2095,
+      "wallMs": 1846,
       "detail": null
     },
     {
@@ -73,7 +73,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2106,
+      "wallMs": 1036946,
       "detail": null
     },
     {
@@ -88,7 +88,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2174,
+      "wallMs": 1879,
       "detail": null
     },
     {
@@ -103,7 +103,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2147,
+      "wallMs": 1833,
       "detail": null
     },
     {
@@ -118,7 +118,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2147,
+      "wallMs": 760532,
       "detail": null
     },
     {
@@ -133,7 +133,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2260,
+      "wallMs": 1781,
       "detail": null
     },
     {
@@ -148,7 +148,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2148,
+      "wallMs": 3124,
       "detail": null
     },
     {
@@ -163,7 +163,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2248,
+      "wallMs": 3065,
       "detail": null
     },
     {
@@ -178,7 +178,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2255,
+      "wallMs": 2452,
       "detail": null
     },
     {
@@ -193,7 +193,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2245,
+      "wallMs": 3019,
       "detail": null
     },
     {
@@ -208,7 +208,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2148,
+      "wallMs": 2757,
       "detail": null
     },
     {
@@ -219,11 +219,11 @@
       "kind": "probe",
       "expectedSource": "node-live",
       "expected": "2",
-      "actual": "diag:RUSTC_ERROR",
-      "outcome": "DIAGNOSTIC",
+      "actual": "2",
+      "outcome": "VALUE",
       "silent": false,
-      "status": "XFAIL",
-      "wallMs": 722,
+      "status": "PASS",
+      "wallMs": 2914,
       "detail": null
     },
     {
@@ -234,11 +234,11 @@
       "kind": "probe",
       "expectedSource": "node-live",
       "expected": "2",
-      "actual": "diag:RUSTC_ERROR",
-      "outcome": "DIAGNOSTIC",
+      "actual": "2",
+      "outcome": "VALUE",
       "silent": false,
-      "status": "XFAIL",
-      "wallMs": 807,
+      "status": "PASS",
+      "wallMs": 2705,
       "detail": null
     },
     {
@@ -249,11 +249,11 @@
       "kind": "probe",
       "expectedSource": "node-live",
       "expected": "3/nan",
-      "actual": "diag:RUSTC_ERROR",
-      "outcome": "DIAGNOSTIC",
+      "actual": "3/nan",
+      "outcome": "VALUE",
       "silent": false,
-      "status": "XFAIL",
-      "wallMs": 716,
+      "status": "PASS",
+      "wallMs": 2747,
       "detail": null
     },
     {
@@ -264,11 +264,11 @@
       "kind": "probe",
       "expectedSource": "node-live",
       "expected": "2",
-      "actual": "diag:RUSTC_ERROR",
-      "outcome": "DIAGNOSTIC",
+      "actual": "2",
+      "outcome": "VALUE",
       "silent": false,
-      "status": "XFAIL",
-      "wallMs": 707,
+      "status": "PASS",
+      "wallMs": 2798,
       "detail": null
     },
     {
@@ -283,7 +283,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2502,
+      "wallMs": 2753,
       "detail": null
     },
     {
@@ -298,7 +298,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2110,
+      "wallMs": 2755,
       "detail": null
     },
     {
@@ -313,7 +313,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2128,
+      "wallMs": 2689,
       "detail": null
     },
     {
@@ -328,7 +328,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2147,
+      "wallMs": 2852,
       "detail": null
     },
     {
@@ -343,7 +343,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2201,
+      "wallMs": 2762,
       "detail": null
     },
     {
@@ -358,7 +358,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2103,
+      "wallMs": 2766,
       "detail": null
     },
     {
@@ -373,7 +373,7 @@
       "outcome": "DIAGNOSTIC",
       "silent": false,
       "status": "XFAIL",
-      "wallMs": 702,
+      "wallMs": 33643,
       "detail": null
     },
     {
@@ -388,7 +388,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2191,
+      "wallMs": 3478,
       "detail": null
     },
     {
@@ -403,7 +403,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2008,
+      "wallMs": 2123,
       "detail": null
     },
     {
@@ -418,7 +418,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2090,
+      "wallMs": 2086,
       "detail": null
     },
     {
@@ -433,7 +433,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2006,
+      "wallMs": 2119,
       "detail": null
     },
     {
@@ -448,7 +448,7 @@
       "outcome": "DIAGNOSTIC",
       "silent": false,
       "status": "XFAIL",
-      "wallMs": 9,
+      "wallMs": 8,
       "detail": "Unsupported statement `r` inside event handler"
     }
   ]

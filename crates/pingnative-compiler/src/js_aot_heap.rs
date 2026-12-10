@@ -58,11 +58,55 @@ impl HeapScopeChain {
 fn collect_scope_decls_shallow(stmts: &[JsStmt], frame: &mut HeapScopeFrame) {
     for st in stmts {
         match st {
-            JsStmt::VarDecl { pattern, .. } => collect_pattern_names(pattern, frame),
+            JsStmt::VarDecl {
+                pattern,
+                is_var: false,
+                ..
+            } => collect_pattern_names(pattern, frame),
             JsStmt::FnDecl { name, fn_id } => {
                 let slot = frame.alloc_slot(name);
                 frame.fn_decls.push((name.clone(), *fn_id));
                 frame.hoisted_fn_ids.insert(*fn_id, slot);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_var_decls_recursive(stmts: &[JsStmt], frame: &mut HeapScopeFrame, out_vars: &mut Vec<String>) {
+    for st in stmts {
+        match st {
+            JsStmt::VarDecl {
+                pattern,
+                is_var: true,
+                ..
+            } => {
+                let before = frame.slots.len();
+                collect_pattern_names(pattern, frame);
+                if frame.slots.len() > before {
+                    for (k, &idx) in &frame.slots {
+                        if idx >= before && !out_vars.contains(k) {
+                            out_vars.push(k.clone());
+                        }
+                    }
+                }
+            }
+            JsStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_var_decls_recursive(then_body, frame, out_vars);
+                collect_var_decls_recursive(else_body, frame, out_vars);
+            }
+            JsStmt::While { body, .. } | JsStmt::Block(body) | JsStmt::ForOf { body, .. } | JsStmt::ForIn { body, .. } => {
+                collect_var_decls_recursive(body, frame, out_vars);
+            }
+            JsStmt::For { init, body, .. } => {
+                if let Some(i) = init {
+                    collect_var_decls_recursive(std::slice::from_ref(i.as_ref()), frame, out_vars);
+                }
+                collect_var_decls_recursive(body, frame, out_vars);
             }
             _ => {}
         }
@@ -146,6 +190,8 @@ fn make_fn_scope_frame(func: &JsFuncIr) -> HeapScopeFrame {
         frame.alloc_slot(rest);
     }
     collect_scope_decls_shallow(&func.body, &mut frame);
+    let mut dummy_vars = Vec::new();
+    collect_var_decls_recursive(&func.body, &mut frame, &mut dummy_vars);
     frame
 }
 
@@ -236,9 +282,18 @@ fn scan_stmts_for_children(
             JsStmt::Block(body) => {
                 scan_block_for_children(body, chain, parents, queue);
             }
-            JsStmt::ForOf { iterable, body, .. } => {
+            JsStmt::ForOf {
+                binding,
+                iterable,
+                body,
+            } => {
                 scan_expr_for_children(iterable, chain, parents, queue);
-                scan_block_for_children(body, chain, parents, queue);
+                let mut iter_frame = HeapScopeFrame::new();
+                collect_pattern_names(binding, &mut iter_frame);
+                collect_scope_decls_shallow(body, &mut iter_frame);
+                let mut iter_chain = chain.clone();
+                iter_chain.frames.push(iter_frame);
+                scan_stmts_for_children(body, &iter_chain, parents, queue);
             }
             JsStmt::ForIn { obj, body, .. } => {
                 scan_expr_for_children(obj, chain, parents, queue);
@@ -516,7 +571,20 @@ fn __ping_heap_get_prop(
     use pingnative_js_runtime::property::PropKey;
     use pingnative_js_runtime::JsValue;
     match target {
-        JsValue::Object(id) => realm.get(*id, &PropKey::named(prop)),
+        JsValue::Object(id) => {
+            if prop == "size" {
+                match realm.heap().get(*id)?.kind() {
+                    pingnative_js_runtime::object::ObjectKind::Map(_) => {
+                        return Ok(JsValue::Number(realm.map_size(*id)? as f64));
+                    }
+                    pingnative_js_runtime::object::ObjectKind::Set(_) => {
+                        return Ok(JsValue::Number(realm.set_size(*id)? as f64));
+                    }
+                    _ => {}
+                }
+            }
+            realm.get(*id, &PropKey::named(prop))
+        }
         JsValue::String(s) if prop == "length" => Ok(JsValue::Number(s.len() as f64)),
         JsValue::Null | JsValue::Undefined => Err(realm.throw_type_error(&format!(
             "Cannot read properties of null/undefined (reading '{prop}')"
@@ -639,6 +707,35 @@ fn __ping_heap_spread_obj(
 }
 
 #[allow(dead_code)]
+fn __ping_heap_open_iter(
+    realm: &mut pingnative_js_runtime::Realm,
+    iterable: &pingnative_js_runtime::JsValue,
+) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::ObjectId> {
+    use pingnative_js_runtime::object::ObjectKind;
+    use pingnative_js_runtime::JsValue;
+    match iterable {
+        JsValue::Object(id) => match realm.heap().get(*id)?.kind() {
+            ObjectKind::Map(_) => realm.map_entries(*id),
+            ObjectKind::Set(_) => realm.set_values(*id),
+            ObjectKind::Iterator(_) => Ok(*id),
+            ObjectKind::Array(_) => realm.array_values(*id),
+            _ => Err(realm.throw_type_error("Object is not iterable")),
+        },
+        JsValue::String(s) => {
+            let mut chars = Vec::new();
+            for cp in s.code_points() {
+                if let Some(sub) = pingnative_js_runtime::JsString::from_code_point(cp) {
+                    chars.push(JsValue::String(sub));
+                }
+            }
+            let arr = realm.new_array_from(chars)?;
+            realm.array_values(arr)
+        }
+        _ => Err(realm.throw_type_error("Value is not iterable")),
+    }
+}
+
+#[allow(dead_code)]
 fn __ping_heap_spread_arr(
     realm: &mut pingnative_js_runtime::Realm,
     dst: pingnative_js_runtime::ObjectId,
@@ -646,28 +743,16 @@ fn __ping_heap_spread_arr(
     src: &pingnative_js_runtime::JsValue,
 ) -> pingnative_js_runtime::JsResult<()> {
     use pingnative_js_runtime::property::PropKey;
-    use pingnative_js_runtime::JsValue;
-    match src {
-        JsValue::Object(src_id) if realm.is_array(*src_id).unwrap_or(false) => {
-            let len = realm.array_length(*src_id)?;
-            for i in 0..len {
-                let v = realm.get(*src_id, &PropKey::Index(i))?;
-                realm.set(dst, PropKey::Index(*idx), v)?;
-                *idx += 1;
-            }
-            Ok(())
+    let iter = __ping_heap_open_iter(realm, src)?;
+    loop {
+        let (v, done) = realm.iterator_next(iter)?;
+        if done {
+            break;
         }
-        JsValue::String(s) => {
-            for cp in s.code_points() {
-                if let Some(sub) = pingnative_js_runtime::JsString::from_code_point(cp) {
-                    realm.set(dst, PropKey::Index(*idx), JsValue::String(sub))?;
-                    *idx += 1;
-                }
-            }
-            Ok(())
-        }
-        _ => Err(__ping_err("PING-E1310: array spread requires array or string")),
+        realm.set(dst, PropKey::Index(*idx), v)?;
+        *idx += 1;
     }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -894,6 +979,124 @@ fn __ping_heap_method_call(
                 None => PropKey::named("undefined"),
             };
             return Ok(JsValue::Bool(realm.has_own_property(*id, &pk)?));
+        }
+        match realm.heap().get(*id)?.kind() {
+            pingnative_js_runtime::object::ObjectKind::Map(_) => match method {
+                "set" => {
+                    let k = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    let v = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                    let out = realm.map_set(*id, k, v)?;
+                    return Ok(JsValue::Object(out));
+                }
+                "get" => {
+                    let k = args.first().unwrap_or(&JsValue::Undefined);
+                    return realm.map_get(*id, k);
+                }
+                "has" => {
+                    let k = args.first().unwrap_or(&JsValue::Undefined);
+                    return Ok(JsValue::Bool(realm.map_has(*id, k)?));
+                }
+                "delete" => {
+                    let k = args.first().unwrap_or(&JsValue::Undefined);
+                    return Ok(JsValue::Bool(realm.map_delete(*id, k)?));
+                }
+                "clear" => {
+                    realm.map_clear(*id)?;
+                    return Ok(JsValue::Undefined);
+                }
+                "keys" => return Ok(JsValue::Object(realm.map_keys(*id)?)),
+                "values" => return Ok(JsValue::Object(realm.map_values(*id)?)),
+                "entries" => return Ok(JsValue::Object(realm.map_entries(*id)?)),
+                "forEach" => {
+                    let cb = args.first().unwrap_or(&JsValue::Undefined);
+                    let this_arg = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                    realm.map_for_each(*id, cb, this_arg)?;
+                    return Ok(JsValue::Undefined);
+                }
+                _ => {}
+            },
+            pingnative_js_runtime::object::ObjectKind::Set(_) => match method {
+                "add" => {
+                    let v = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    let out = realm.set_add(*id, v)?;
+                    return Ok(JsValue::Object(out));
+                }
+                "has" => {
+                    let v = args.first().unwrap_or(&JsValue::Undefined);
+                    return Ok(JsValue::Bool(realm.set_has(*id, v)?));
+                }
+                "delete" => {
+                    let v = args.first().unwrap_or(&JsValue::Undefined);
+                    return Ok(JsValue::Bool(realm.set_delete(*id, v)?));
+                }
+                "clear" => {
+                    realm.set_clear(*id)?;
+                    return Ok(JsValue::Undefined);
+                }
+                "keys" => return Ok(JsValue::Object(realm.set_keys(*id)?)),
+                "values" => return Ok(JsValue::Object(realm.set_values(*id)?)),
+                "entries" => return Ok(JsValue::Object(realm.set_entries(*id)?)),
+                "forEach" => {
+                    let cb = args.first().unwrap_or(&JsValue::Undefined);
+                    let this_arg = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                    realm.set_for_each(*id, cb, this_arg)?;
+                    return Ok(JsValue::Undefined);
+                }
+                "union"
+                | "intersection"
+                | "difference"
+                | "symmetricDifference"
+                | "isSubsetOf"
+                | "isSupersetOf"
+                | "isDisjointFrom" => {
+                    return Err(realm.set_unsupported_method(method));
+                }
+                _ => {}
+            },
+            pingnative_js_runtime::object::ObjectKind::WeakMap(_) => match method {
+                "set" => {
+                    let k = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    let v = args.get(1).cloned().unwrap_or(JsValue::Undefined);
+                    let out = realm.weak_map_set(*id, k, v)?;
+                    return Ok(JsValue::Object(out));
+                }
+                "get" => {
+                    let k = args.first().unwrap_or(&JsValue::Undefined);
+                    return realm.weak_map_get(*id, k);
+                }
+                "has" => {
+                    let k = args.first().unwrap_or(&JsValue::Undefined);
+                    return Ok(JsValue::Bool(realm.weak_map_has(*id, k)?));
+                }
+                "delete" => {
+                    let k = args.first().unwrap_or(&JsValue::Undefined);
+                    return Ok(JsValue::Bool(realm.weak_map_delete(*id, k)?));
+                }
+                _ => {}
+            },
+            pingnative_js_runtime::object::ObjectKind::WeakSet(_) => match method {
+                "add" => {
+                    let v = args.first().cloned().unwrap_or(JsValue::Undefined);
+                    let out = realm.weak_set_add(*id, v)?;
+                    return Ok(JsValue::Object(out));
+                }
+                "has" => {
+                    let v = args.first().unwrap_or(&JsValue::Undefined);
+                    return Ok(JsValue::Bool(realm.weak_set_has(*id, v)?));
+                }
+                "delete" => {
+                    let v = args.first().unwrap_or(&JsValue::Undefined);
+                    return Ok(JsValue::Bool(realm.weak_set_delete(*id, v)?));
+                }
+                _ => {}
+            },
+            pingnative_js_runtime::object::ObjectKind::Iterator(_) => {
+                if method == "next" {
+                    let res_id = realm.iterator_next_result(*id)?;
+                    return Ok(JsValue::Object(res_id));
+                }
+            }
+            _ => {}
         }
         if realm.is_array(*id).unwrap_or(false) {
             match method {
@@ -1282,6 +1485,16 @@ fn emit_heap_single_fn(func: &JsFuncIr, parent_chain: &HeapScopeChain) -> Result
             "    {{ let __fv = __ping_heap_new_fn_obj(__realm, {fid}, Some(__scope))?; __realm.scope_initialize(__scope, {slot}, __fv)?; }}\n"
         ));
     }
+    let mut hoisted_vars = Vec::new();
+    let mut dummy_f = HeapScopeFrame::new();
+    collect_var_decls_recursive(&func.body, &mut dummy_f, &mut hoisted_vars);
+    for vname in &hoisted_vars {
+        if let Some(&slot) = fn_frame.slots.get(vname) {
+            s.push_str(&format!(
+                "    __realm.scope_initialize(__scope, {slot}, pingnative_js_runtime::JsValue::Undefined)?;\n"
+            ));
+        }
+    }
     for stmt in &func.body {
         s.push_str(&emit_heap_stmt(stmt, &chain, 1)?);
     }
@@ -1392,33 +1605,103 @@ fn emit_heap_block(stmts: &[JsStmt], chain: &HeapScopeChain, indent: usize) -> R
     }
 }
 
+fn emit_heap_bind_pattern(
+    pat: &JsPattern,
+    val_var: &str,
+    chain: &HeapScopeChain,
+    is_decl: bool,
+    pad: &str,
+) -> Result<String, String> {
+    match pat {
+        JsPattern::Ident(name) => {
+            let (depth, slot) = chain.resolve_var(name).ok_or_else(|| {
+                format!("PING-E1310: internal scope error for binding `{name}`")
+            })?;
+            if depth == 0 && is_decl {
+                Ok(format!(
+                    "{pad}__realm.scope_initialize(__scope, {slot}, {val_var}.clone())?;\n"
+                ))
+            } else {
+                Ok(format!(
+                    "{pad}__realm.scope_set(__scope, {depth}, {slot}, {val_var}.clone())?;\n"
+                ))
+            }
+        }
+        JsPattern::Array(elems, rest) => {
+            let mut s = String::new();
+            for (idx, (sub_opt, def_opt)) in elems.iter().enumerate() {
+                if let Some(sub) = sub_opt {
+                    let item_var = format!("__arr_item_{idx}");
+                    s.push_str(&format!(
+                        "{pad}let mut {item_var} = __ping_heap_get_index(__realm, &{val_var}, &pingnative_js_runtime::JsValue::Number({idx} as f64))?;\n"
+                    ));
+                    if let Some(def) = def_opt {
+                        let dc = emit_heap_expr(def, chain)?;
+                        s.push_str(&format!(
+                            "{pad}if matches!({item_var}, pingnative_js_runtime::JsValue::Undefined) {{ {item_var} = {dc}; }}\n"
+                        ));
+                    }
+                    s.push_str(&emit_heap_bind_pattern(sub, &item_var, chain, is_decl, pad)?);
+                }
+            }
+            if let Some(rest_name) = rest {
+                let start = elems.len();
+                let r_var = "__arr_rest";
+                s.push_str(&format!(
+                    "{pad}let {r_var} = __ping_heap_method_call(__realm, &{val_var}, \"slice\", &[pingnative_js_runtime::JsValue::Number({start} as f64)])?;\n"
+                ));
+                s.push_str(&emit_heap_bind_pattern(
+                    &JsPattern::Ident(rest_name.clone()),
+                    r_var,
+                    chain,
+                    is_decl,
+                    pad,
+                )?);
+            }
+            Ok(s)
+        }
+        JsPattern::Object(fields, rest) => {
+            let mut s = String::new();
+            for (idx, (key, sub, def_opt)) in fields.iter().enumerate() {
+                let field_var = format!("__obj_field_{idx}");
+                s.push_str(&format!(
+                    "{pad}let mut {field_var} = __ping_heap_get_prop(__realm, &{val_var}, {key:?})?;\n"
+                ));
+                if let Some(def) = def_opt {
+                    let dc = emit_heap_expr(def, chain)?;
+                    s.push_str(&format!(
+                        "{pad}if matches!({field_var}, pingnative_js_runtime::JsValue::Undefined) {{ {field_var} = {dc}; }}\n"
+                    ));
+                }
+                s.push_str(&emit_heap_bind_pattern(sub, &field_var, chain, is_decl, pad)?);
+            }
+            if let Some(rest_name) = rest {
+                let excluded: Vec<String> = fields.iter().map(|(k, _, _)| format!("{k:?}")).collect();
+                s.push_str(&format!(
+                    "{pad}let __obj_rest = match &{val_var} {{ pingnative_js_runtime::JsValue::Object(__oid) => {{ let __dst = __realm.new_object()?; let __ks = __realm.enumerable_own_keys(*__oid)?; let __ex: &[&str] = &[{}]; for __k in __ks {{ let __ks_str = match &__k {{ pingnative_js_runtime::property::PropKey::Index(i) => i.to_string(), pingnative_js_runtime::property::PropKey::String(st) => st.to_string_lossy(), pingnative_js_runtime::property::PropKey::Symbol(_) => continue }}; if !__ex.contains(&__ks_str.as_str()) {{ let __kv = __realm.get(*__oid, &__k)?; __realm.create_data_property(__dst, __k, __kv)?; }} }} pingnative_js_runtime::JsValue::Object(__dst) }}, _ => return Err(__ping_err(\"PING-E1310: cannot rest-destructure non-object\")) }};\n",
+                    excluded.join(", ")
+                ));
+                s.push_str(&emit_heap_bind_pattern(
+                    &JsPattern::Ident(rest_name.clone()),
+                    "__obj_rest",
+                    chain,
+                    is_decl,
+                    pad,
+                )?);
+            }
+            Ok(s)
+        }
+    }
+}
+
 fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Result<String, String> {
     let pad = "    ".repeat(indent);
     match stmt {
         JsStmt::FnDecl { .. } => Ok(String::new()),
-        JsStmt::VarDecl { pattern, init } => {
-            let name = match pattern {
-                JsPattern::Ident(n) => n,
-                _ => {
-                    return Err(
-                        "PING-E1310: destructuring declarations require M5.4+ integration"
-                            .to_string(),
-                    )
-                }
-            };
-            let (depth, slot) = chain.resolve_var(name).ok_or_else(|| {
-                format!("PING-E1310: internal scope error for variable `{name}`")
-            })?;
+        JsStmt::VarDecl { pattern, init, is_var } => {
             let init_code = emit_heap_expr(init, chain)?;
-            if depth == 0 {
-                Ok(format!(
-                    "{pad}{{ let __v = {init_code}; __realm.scope_initialize(__scope, {slot}, __v)?; }}\n"
-                ))
-            } else {
-                Ok(format!(
-                    "{pad}{{ let __v = {init_code}; __realm.scope_set(__scope, {depth}, {slot}, __v)?; }}\n"
-                ))
-            }
+            let bind_code = emit_heap_bind_pattern(pattern, "__v", chain, !*is_var, &format!("{pad}    "))?;
+            Ok(format!("{pad}{{\n{pad}    let __v = {init_code};\n{bind_code}{pad}}}\n"))
         }
         JsStmt::Assign { target, op, value } => {
             let val_code = emit_heap_expr(value, chain)?;
@@ -1548,13 +1831,14 @@ fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Resul
             if let Some(i) = init {
                 collect_scope_decls_shallow(std::slice::from_ref(i.as_ref()), &mut loop_frame);
             }
+            let has_let_init = !loop_frame.slots.is_empty();
+            let num_loop_slots = loop_frame.slots.len();
             let mut s = format!("{pad}{{\n");
-            let loop_chain = if loop_frame.slots.is_empty() {
+            let loop_chain = if !has_let_init {
                 chain.clone()
             } else {
                 s.push_str(&format!(
-                    "{pad}    let __scope = __realm.new_scope(Some(__scope), {})?;\n",
-                    loop_frame.slots.len()
+                    "{pad}    let __loop_parent_scope = __scope;\n{pad}    let __scope = __realm.new_scope(Some(__loop_parent_scope), {num_loop_slots})?;\n"
                 ));
                 let mut c = chain.clone();
                 c.frames.push(loop_frame);
@@ -1568,9 +1852,66 @@ fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Resul
                 None => "true".to_string(),
             };
             s.push_str(&format!("{pad}    loop {{\n{pad}        if !({c_code}) {{ break; }}\n"));
-            s.push_str(&emit_heap_block(body, &loop_chain, indent + 2)?);
+            if has_let_init {
+                s.push_str(&format!(
+                    "{pad}        {{\n{pad}            let __outer_loop_scope = __scope;\n{pad}            let __scope = __realm.new_scope(Some(__loop_parent_scope), {num_loop_slots})?;\n"
+                ));
+                // Wait: parent of __iter_scope should be the outer scope above __outer_loop_scope,
+                // OR since __loop_chain resolves depth=0 to __iter_scope, we copy slots directly!
+                // Even simpler: copy slot 0..num_loop_slots from __outer_loop_scope into __iter_scope
+                // with parent = parent of __outer_loop_scope (Wait: __outer_loop_scope has parent = caller __scope!
+                // Let's keep __scope's parent as __outer_loop_scope so depth=1+ still reaches caller!).
+                for slot_idx in 0..num_loop_slots {
+                    s.push_str(&format!(
+                        "{pad}            {{ let __lv = __realm.scope_get(__outer_loop_scope, 0, {slot_idx})?; __realm.scope_initialize(__scope, {slot_idx}, __lv)?; }}\n"
+                    ));
+                }
+                s.push_str(&emit_heap_block(body, &loop_chain, indent + 3)?);
+                for slot_idx in 0..num_loop_slots {
+                    s.push_str(&format!(
+                        "{pad}            {{ let __lv = __realm.scope_get(__scope, 0, {slot_idx})?; __realm.scope_set(__outer_loop_scope, 0, {slot_idx}, __lv)?; }}\n"
+                    ));
+                }
+                s.push_str(&format!("{pad}        }}\n"));
+            } else {
+                s.push_str(&emit_heap_block(body, &loop_chain, indent + 2)?);
+            }
             if let Some(st) = step {
                 s.push_str(&emit_heap_stmt(st, &loop_chain, indent + 2)?);
+            }
+            s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
+            Ok(s)
+        }
+        JsStmt::ForOf {
+            binding,
+            iterable,
+            body,
+        } => {
+            let iter_code = emit_heap_expr(iterable, chain)?;
+            let mut iter_frame = HeapScopeFrame::new();
+            collect_pattern_names(binding, &mut iter_frame);
+            collect_scope_decls_shallow(body, &mut iter_frame);
+            let mut iter_chain = chain.clone();
+            iter_chain.frames.push(iter_frame.clone());
+            let mut s = format!(
+                "{pad}{{\n{pad}    let __iterable_v = {iter_code};\n{pad}    let __iter_id = __ping_heap_open_iter(__realm, &__iterable_v)?;\n{pad}    loop {{\n{pad}        let (__iter_item, __iter_done) = __realm.iterator_next(__iter_id)?;\n{pad}        if __iter_done {{ break; }}\n{pad}        let __scope = __realm.new_scope(Some(__scope), {})?;\n",
+                iter_frame.slots.len()
+            );
+            for (fname, fid) in &iter_frame.fn_decls {
+                let slot = iter_frame.slots[fname];
+                s.push_str(&format!(
+                    "{pad}        {{ let __fv = __ping_heap_new_fn_obj(__realm, {fid}, Some(__scope))?; __realm.scope_initialize(__scope, {slot}, __fv)?; }}\n"
+                ));
+            }
+            s.push_str(&emit_heap_bind_pattern(
+                binding,
+                "__iter_item",
+                &iter_chain,
+                true,
+                &format!("{pad}        "),
+            )?);
+            for st in body {
+                s.push_str(&emit_heap_stmt(st, &iter_chain, indent + 2)?);
             }
             s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
             Ok(s)
@@ -1578,12 +1919,11 @@ fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Resul
         JsStmt::Block(body) => emit_heap_block(body, chain, indent),
         JsStmt::Break => Ok(format!("{pad}break;\n")),
         JsStmt::Continue => Ok(format!("{pad}continue;\n")),
-        JsStmt::ForOf { .. }
-        | JsStmt::ForIn { .. }
+        JsStmt::ForIn { .. }
         | JsStmt::Switch { .. }
         | JsStmt::TryCatch { .. }
         | JsStmt::Throw(_) => Err(
-            "PING-E1310: statement form requires M5.4+/M5.6 integration in heap mode".to_string(),
+            "PING-E1310: statement form requires M5.6 integration in heap mode".to_string(),
         ),
     }
 }
@@ -1876,12 +2216,58 @@ fn emit_heap_expr(expr: &JsExpr, chain: &HeapScopeChain) -> Result<String, Strin
                 Ok(s)
             }
         }
+        JsExpr::New { class_name, args } => {
+            let arg0 = match args.first() {
+                Some(a) => emit_heap_expr(a, chain)?,
+                None => "pingnative_js_runtime::JsValue::Undefined".to_string(),
+            };
+            match class_name.as_str() {
+                "Map" => {
+                    if args.is_empty() {
+                        Ok("pingnative_js_runtime::JsValue::Object(__realm.new_map()?)".to_string())
+                    } else {
+                        Ok(format!(
+                            "{{ let __a0 = {arg0}; pingnative_js_runtime::JsValue::Object(__realm.new_map_from_iterable(&__a0)?) }}"
+                        ))
+                    }
+                }
+                "Set" => {
+                    if args.is_empty() {
+                        Ok("pingnative_js_runtime::JsValue::Object(__realm.new_set()?)".to_string())
+                    } else {
+                        Ok(format!(
+                            "{{ let __a0 = {arg0}; pingnative_js_runtime::JsValue::Object(__realm.new_set_from_iterable(&__a0)?) }}"
+                        ))
+                    }
+                }
+                "WeakMap" => {
+                    if args.is_empty() {
+                        Ok("pingnative_js_runtime::JsValue::Object(__realm.new_weak_map()?)".to_string())
+                    } else {
+                        Ok(format!(
+                            "{{ let __a0 = {arg0}; pingnative_js_runtime::JsValue::Object(__realm.new_weak_map_from_iterable(&__a0)?) }}"
+                        ))
+                    }
+                }
+                "WeakSet" => {
+                    if args.is_empty() {
+                        Ok("pingnative_js_runtime::JsValue::Object(__realm.new_weak_set()?)".to_string())
+                    } else {
+                        Ok(format!(
+                            "{{ let __a0 = {arg0}; pingnative_js_runtime::JsValue::Object(__realm.new_weak_set_from_iterable(&__a0)?) }}"
+                        ))
+                    }
+                }
+                other => Err(format!(
+                    "PING-E1310: `new {other}()` is not yet supported in heap mode"
+                )),
+            }
+        }
         JsExpr::Regex { .. }
         | JsExpr::UnaryAwait(_)
-        | JsExpr::New { .. }
         | JsExpr::NewExpr { .. }
         | JsExpr::Spread(_) => Err(format!(
-            "PING-E1310: expression `{expr:?}` requires M5.4+ heap integration"
+            "PING-E1310: expression `{expr:?}` requires M5.6+ heap integration"
         )),
     }
 }
