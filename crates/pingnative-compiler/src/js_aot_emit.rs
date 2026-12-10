@@ -313,7 +313,7 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
                         emit_js_expr_rust(ce)
                     ));
                     for st in stmts {
-                        if !matches!(st, JsStmt::Break) {
+                        if !matches!(st, JsStmt::Break(_)) {
                             s.push_str(&emit_js_stmt_rust(st, indent + 2, in_loop));
                         }
                     }
@@ -328,7 +328,7 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
                     s.push_str(&format!("{pad}    }} else {{\n"));
                 }
                 for st in dstmts {
-                    if !matches!(st, JsStmt::Break) {
+                    if !matches!(st, JsStmt::Break(_)) {
                         s.push_str(&emit_js_stmt_rust(st, indent + 2, in_loop));
                     }
                 }
@@ -396,15 +396,27 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
             ),
             None => format!("{pad}return (StateValue::Null, __ping_js_get(&__env, \"this\"));\n"),
         },
+        JsStmt::DoWhile { body, cond } => {
+            let mut s = format!("{pad}'__pn_loop: loop {{\n");
+            for st in body {
+                s.push_str(&emit_js_stmt_rust(st, indent + 1, true));
+            }
+            s.push_str(&format!(
+                "{pad}    if !({}).as_bool() {{ break '__pn_loop; }}\n{pad}}}\n",
+                emit_js_expr_rust(cond)
+            ));
+            s
+        }
+        JsStmt::Labeled { stmt, .. } => emit_js_stmt_rust(stmt, indent, in_loop),
         JsStmt::FnDecl { .. } => String::new(),
-        JsStmt::Break => {
+        JsStmt::Break(_) => {
             if in_loop {
                 format!("{pad}break '__pn_loop;\n")
             } else {
                 String::new()
             }
         }
-        JsStmt::Continue => {
+        JsStmt::Continue(_) => {
             if in_loop {
                 format!("{pad}continue '__pn_loop;\n")
             } else {
@@ -1371,7 +1383,7 @@ mod loop_control_tests {
         let stmt = JsStmt::While {
             cond: JsExpr::Lit(StateValue::Bool(true)),
             body: vec![JsStmt::TryCatch {
-                try_body: vec![JsStmt::Continue, JsStmt::Break],
+                try_body: vec![JsStmt::Continue(None), JsStmt::Break(None)],
                 catch_var: None,
                 catch_body: Vec::new(),
                 finally_body: Vec::new(),

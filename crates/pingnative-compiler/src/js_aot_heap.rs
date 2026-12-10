@@ -99,8 +99,15 @@ fn collect_var_decls_recursive(stmts: &[JsStmt], frame: &mut HeapScopeFrame, out
                 collect_var_decls_recursive(then_body, frame, out_vars);
                 collect_var_decls_recursive(else_body, frame, out_vars);
             }
-            JsStmt::While { body, .. } | JsStmt::Block(body) | JsStmt::ForOf { body, .. } | JsStmt::ForIn { body, .. } => {
+            JsStmt::While { body, .. }
+            | JsStmt::DoWhile { body, .. }
+            | JsStmt::Block(body)
+            | JsStmt::ForOf { body, .. }
+            | JsStmt::ForIn { body, .. } => {
                 collect_var_decls_recursive(body, frame, out_vars);
+            }
+            JsStmt::Labeled { stmt, .. } => {
+                collect_var_decls_recursive(std::slice::from_ref(stmt.as_ref()), frame, out_vars);
             }
             JsStmt::For { init, body, .. } => {
                 if let Some(i) = init {
@@ -226,7 +233,7 @@ fn scan_stmts_for_children(
                 scan_expr_for_children(e, chain, parents, queue);
             }
             JsStmt::Return(Some(e)) => scan_expr_for_children(e, chain, parents, queue),
-            JsStmt::Return(None) | JsStmt::Break | JsStmt::Continue => {}
+            JsStmt::Return(None) | JsStmt::Break(_) | JsStmt::Continue(_) => {}
             JsStmt::FnDecl { fn_id, .. } => {
                 parents.entry(*fn_id).or_insert_with(|| chain.clone());
                 queue.push_back(*fn_id);
@@ -240,9 +247,12 @@ fn scan_stmts_for_children(
                 scan_block_for_children(then_body, chain, parents, queue);
                 scan_block_for_children(else_body, chain, parents, queue);
             }
-            JsStmt::While { cond, body } => {
+            JsStmt::While { cond, body } | JsStmt::DoWhile { body, cond } => {
                 scan_expr_for_children(cond, chain, parents, queue);
                 scan_block_for_children(body, chain, parents, queue);
+            }
+            JsStmt::Labeled { stmt, .. } => {
+                scan_stmts_for_children(std::slice::from_ref(stmt.as_ref()), chain, parents, queue);
             }
             JsStmt::For {
                 init,
@@ -295,9 +305,18 @@ fn scan_stmts_for_children(
                 iter_chain.frames.push(iter_frame);
                 scan_stmts_for_children(body, &iter_chain, parents, queue);
             }
-            JsStmt::ForIn { obj, body, .. } => {
+            JsStmt::ForIn {
+                binding,
+                obj,
+                body,
+            } => {
                 scan_expr_for_children(obj, chain, parents, queue);
-                scan_block_for_children(body, chain, parents, queue);
+                let mut iter_frame = HeapScopeFrame::new();
+                collect_pattern_names(binding, &mut iter_frame);
+                collect_scope_decls_shallow(body, &mut iter_frame);
+                let mut iter_chain = chain.clone();
+                iter_chain.frames.push(iter_frame);
+                scan_stmts_for_children(body, &iter_chain, parents, queue);
             }
             JsStmt::Switch { discriminant, cases } => {
                 scan_expr_for_children(discriminant, chain, parents, queue);
@@ -729,6 +748,36 @@ fn __ping_heap_spread_obj(
             Ok(())
         }
         _ => Err(__ping_err("PING-E1310: object spread on non-object requires M5.4+")),
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_for_in_keys(
+    realm: &pingnative_js_runtime::Realm,
+    v: &pingnative_js_runtime::JsValue,
+) -> pingnative_js_runtime::JsResult<Vec<pingnative_js_runtime::JsValue>> {
+    use pingnative_js_runtime::{JsString, JsValue};
+    match v {
+        JsValue::Object(id) => {
+            let keys = realm.enumerable_own_keys(*id)?;
+            Ok(keys
+                .into_iter()
+                .filter_map(|k| match k {
+                    pingnative_js_runtime::property::PropKey::Index(i) => {
+                        Some(JsValue::String(JsString::new(&i.to_string())))
+                    }
+                    pingnative_js_runtime::property::PropKey::String(s) => Some(JsValue::String(s)),
+                    pingnative_js_runtime::property::PropKey::Symbol(_) => None,
+                })
+                .collect())
+        }
+        JsValue::String(s) => {
+            let len = s.len();
+            Ok((0..len)
+                .map(|i| JsValue::String(JsString::new(&i.to_string())))
+                .collect())
+        }
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -2171,14 +2220,19 @@ fn emit_scope_write(chain: &HeapScopeChain, name: &str, val_var: &str) -> Result
     }
 }
 
-fn emit_heap_block(stmts: &[JsStmt], chain: &HeapScopeChain, indent: usize) -> Result<String, String> {
+fn emit_heap_block_ctx(
+    stmts: &[JsStmt],
+    chain: &HeapScopeChain,
+    indent: usize,
+    switch_break: Option<&str>,
+) -> Result<String, String> {
     let pad = "    ".repeat(indent);
     let mut frame = HeapScopeFrame::new();
     collect_scope_decls_shallow(stmts, &mut frame);
     if frame.slots.is_empty() {
         let mut s = format!("{pad}{{\n");
         for st in stmts {
-            s.push_str(&emit_heap_stmt(st, chain, indent + 1)?);
+            s.push_str(&emit_heap_stmt_ctx(st, chain, indent + 1, None, switch_break)?);
         }
         s.push_str(&format!("{pad}}}\n"));
         Ok(s)
@@ -2196,7 +2250,7 @@ fn emit_heap_block(stmts: &[JsStmt], chain: &HeapScopeChain, indent: usize) -> R
             ));
         }
         for st in stmts {
-            s.push_str(&emit_heap_stmt(st, &child_chain, indent + 1)?);
+            s.push_str(&emit_heap_stmt_ctx(st, &child_chain, indent + 1, None, switch_break)?);
         }
         s.push_str(&format!("{pad}}}\n"));
         Ok(s)
@@ -2293,8 +2347,24 @@ fn emit_heap_bind_pattern(
 }
 
 fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Result<String, String> {
+    emit_heap_stmt_ctx(stmt, chain, indent, None, None)
+}
+
+fn emit_heap_stmt_ctx(
+    stmt: &JsStmt,
+    chain: &HeapScopeChain,
+    indent: usize,
+    label: Option<&str>,
+    switch_break: Option<&str>,
+) -> Result<String, String> {
     let pad = "    ".repeat(indent);
+    let lbl_prefix = label
+        .map(|l| format!("'__lbl_{l}: "))
+        .unwrap_or_default();
     match stmt {
+        JsStmt::Labeled { label: lbl, stmt } => {
+            emit_heap_stmt_ctx(stmt, chain, indent, Some(lbl.as_str()), switch_break)
+        }
         JsStmt::FnDecl { .. } => Ok(String::new()),
         JsStmt::VarDecl { pattern, init, is_var } => {
             let init_code = emit_heap_expr(init, chain)?;
@@ -2422,21 +2492,30 @@ fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Resul
         } => {
             let c_code = emit_heap_expr(cond, chain)?;
             let mut s = format!("{pad}if ({c_code}).to_boolean() {{\n");
-            s.push_str(&emit_heap_block(then_body, chain, indent + 1)?);
+            s.push_str(&emit_heap_block_ctx(then_body, chain, indent + 1, switch_break)?);
             if else_body.is_empty() {
                 s.push_str(&format!("{pad}}}\n"));
             } else {
                 s.push_str(&format!("{pad}}} else {{\n"));
-                s.push_str(&emit_heap_block(else_body, chain, indent + 1)?);
+                s.push_str(&emit_heap_block_ctx(else_body, chain, indent + 1, switch_break)?);
                 s.push_str(&format!("{pad}}}\n"));
             }
             Ok(s)
         }
         JsStmt::While { cond, body } => {
             let c_code = emit_heap_expr(cond, chain)?;
-            let mut s = format!("{pad}while ({c_code}).to_boolean() {{\n");
-            s.push_str(&emit_heap_block(body, chain, indent + 1)?);
+            let mut s = format!("{pad}{lbl_prefix}while ({c_code}).to_boolean() {{\n");
+            s.push_str(&emit_heap_block_ctx(body, chain, indent + 1, None)?);
             s.push_str(&format!("{pad}}}\n"));
+            Ok(s)
+        }
+        JsStmt::DoWhile { body, cond } => {
+            let c_code = emit_heap_expr(cond, chain)?;
+            let mut s = format!("{pad}{lbl_prefix}loop {{\n");
+            s.push_str(&emit_heap_block_ctx(body, chain, indent + 1, None)?);
+            s.push_str(&format!(
+                "{pad}    if !({c_code}).to_boolean() {{ break; }}\n{pad}}}\n"
+            ));
             Ok(s)
         }
         JsStmt::For {
@@ -2469,22 +2548,28 @@ fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Resul
                 Some(c) => format!("({}).to_boolean()", emit_heap_expr(c, &loop_chain)?),
                 None => "true".to_string(),
             };
-            s.push_str(&format!("{pad}    loop {{\n{pad}        if !({c_code}) {{ break; }}\n"));
+            s.push_str(&format!("{pad}    let mut __first_iter = true;\n"));
+            s.push_str(&format!("{pad}    {lbl_prefix}loop {{\n"));
+            if let Some(st) = step {
+                s.push_str(&format!(
+                    "{pad}        if __first_iter {{ __first_iter = false; }} else {{\n"
+                ));
+                s.push_str(&emit_heap_stmt(st, &loop_chain, indent + 3)?);
+                s.push_str(&format!("{pad}        }}\n"));
+            } else {
+                s.push_str(&format!("{pad}        __first_iter = false;\n"));
+            }
+            s.push_str(&format!("{pad}        if !({c_code}) {{ break; }}\n"));
             if has_let_init {
                 s.push_str(&format!(
                     "{pad}        {{\n{pad}            let __outer_loop_scope = __scope;\n{pad}            let __scope = __realm.new_scope(Some(__loop_parent_scope), {num_loop_slots})?;\n"
                 ));
-                // Wait: parent of __iter_scope should be the outer scope above __outer_loop_scope,
-                // OR since __loop_chain resolves depth=0 to __iter_scope, we copy slots directly!
-                // Even simpler: copy slot 0..num_loop_slots from __outer_loop_scope into __iter_scope
-                // with parent = parent of __outer_loop_scope (Wait: __outer_loop_scope has parent = caller __scope!
-                // Let's keep __scope's parent as __outer_loop_scope so depth=1+ still reaches caller!).
                 for slot_idx in 0..num_loop_slots {
                     s.push_str(&format!(
                         "{pad}            {{ let __lv = __realm.scope_get(__outer_loop_scope, 0, {slot_idx})?; __realm.scope_initialize(__scope, {slot_idx}, __lv)?; }}\n"
                     ));
                 }
-                s.push_str(&emit_heap_block(body, &loop_chain, indent + 3)?);
+                s.push_str(&emit_heap_block_ctx(body, &loop_chain, indent + 3, None)?);
                 for slot_idx in 0..num_loop_slots {
                     s.push_str(&format!(
                         "{pad}            {{ let __lv = __realm.scope_get(__scope, 0, {slot_idx})?; __realm.scope_set(__outer_loop_scope, 0, {slot_idx}, __lv)?; }}\n"
@@ -2492,10 +2577,7 @@ fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Resul
                 }
                 s.push_str(&format!("{pad}        }}\n"));
             } else {
-                s.push_str(&emit_heap_block(body, &loop_chain, indent + 2)?);
-            }
-            if let Some(st) = step {
-                s.push_str(&emit_heap_stmt(st, &loop_chain, indent + 2)?);
+                s.push_str(&emit_heap_block_ctx(body, &loop_chain, indent + 2, None)?);
             }
             s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
             Ok(s)
@@ -2512,7 +2594,7 @@ fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Resul
             let mut iter_chain = chain.clone();
             iter_chain.frames.push(iter_frame.clone());
             let mut s = format!(
-                "{pad}{{\n{pad}    let __iterable_v = {iter_code};\n{pad}    let __iter_id = __ping_heap_open_iter(__realm, &__iterable_v)?;\n{pad}    loop {{\n{pad}        let (__iter_item, __iter_done) = __realm.iterator_next(__iter_id)?;\n{pad}        if __iter_done {{ break; }}\n{pad}        let __scope = __realm.new_scope(Some(__scope), {})?;\n",
+                "{pad}{{\n{pad}    let __iterable_v = {iter_code};\n{pad}    let __iter_id = __ping_heap_open_iter(__realm, &__iterable_v)?;\n{pad}    {lbl_prefix}loop {{\n{pad}        let (__iter_item, __iter_done) = __realm.iterator_next(__iter_id)?;\n{pad}        if __iter_done {{ break; }}\n{pad}        let __scope = __realm.new_scope(Some(__scope), {})?;\n",
                 iter_frame.slots.len()
             );
             for (fname, fid) in &iter_frame.fn_decls {
@@ -2529,17 +2611,90 @@ fn emit_heap_stmt(stmt: &JsStmt, chain: &HeapScopeChain, indent: usize) -> Resul
                 &format!("{pad}        "),
             )?);
             for st in body {
-                s.push_str(&emit_heap_stmt(st, &iter_chain, indent + 2)?);
+                s.push_str(&emit_heap_stmt_ctx(st, &iter_chain, indent + 2, None, None)?);
             }
             s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
             Ok(s)
         }
-        JsStmt::Block(body) => emit_heap_block(body, chain, indent),
-        JsStmt::Break => Ok(format!("{pad}break;\n")),
-        JsStmt::Continue => Ok(format!("{pad}continue;\n")),
-        JsStmt::ForIn { .. }
-        | JsStmt::Switch { .. }
-        | JsStmt::TryCatch { .. }
+        JsStmt::ForIn {
+            binding,
+            obj,
+            body,
+        } => {
+            let obj_code = emit_heap_expr(obj, chain)?;
+            let mut iter_frame = HeapScopeFrame::new();
+            collect_pattern_names(binding, &mut iter_frame);
+            collect_scope_decls_shallow(body, &mut iter_frame);
+            let mut iter_chain = chain.clone();
+            iter_chain.frames.push(iter_frame.clone());
+            let mut s = format!(
+                "{pad}{{\n{pad}    let __for_in_obj = {obj_code};\n{pad}    let __for_in_keys = __ping_heap_for_in_keys(__realm, &__for_in_obj)?;\n{pad}    {lbl_prefix}for __for_in_item in __for_in_keys {{\n{pad}        let __scope = __realm.new_scope(Some(__scope), {})?;\n",
+                iter_frame.slots.len()
+            );
+            for (fname, fid) in &iter_frame.fn_decls {
+                let slot = iter_frame.slots[fname];
+                s.push_str(&format!(
+                    "{pad}        {{ let __fv = __ping_heap_new_fn_obj(__realm, {fid}, Some(__scope))?; __realm.scope_initialize(__scope, {slot}, __fv)?; }}\n"
+                ));
+            }
+            s.push_str(&emit_heap_bind_pattern(
+                binding,
+                "__for_in_item",
+                &iter_chain,
+                true,
+                &format!("{pad}        "),
+            )?);
+            for st in body {
+                s.push_str(&emit_heap_stmt_ctx(st, &iter_chain, indent + 2, None, None)?);
+            }
+            s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
+            Ok(s)
+        }
+        JsStmt::Switch { discriminant, cases } => {
+            let disc_code = emit_heap_expr(discriminant, chain)?;
+            let mut s = format!(
+                "{pad}{{\n{pad}    let __sw_disc = {disc_code};\n{pad}    let mut __sw_idx: Option<usize> = None;\n{pad}    let mut __sw_def: Option<usize> = None;\n"
+            );
+            for (idx, (case_opt, _)) in cases.iter().enumerate() {
+                match case_opt {
+                    Some(ce) => {
+                        let ce_code = emit_heap_expr(ce, chain)?;
+                        s.push_str(&format!(
+                            "{pad}    if __sw_idx.is_none() {{ let __cv = {ce_code}; if pingnative_js_runtime::equality::strict_equals(&__sw_disc, &__cv) {{ __sw_idx = Some({idx}); }} }}\n"
+                        ));
+                    }
+                    None => {
+                        s.push_str(&format!("{pad}    if __sw_def.is_none() {{ __sw_def = Some({idx}); }}\n"));
+                    }
+                }
+            }
+            s.push_str(&format!(
+                "{pad}    if __sw_idx.is_none() {{ __sw_idx = __sw_def; }}\n{pad}    {lbl_prefix}'__sw_blk: {{\n{pad}        let mut __sw_fall = false;\n"
+            ));
+            for (idx, (_, stmts)) in cases.iter().enumerate() {
+                s.push_str(&format!(
+                    "{pad}        if __sw_fall || __sw_idx == Some({idx}) {{\n{pad}            __sw_fall = true;\n"
+                ));
+                for st in stmts {
+                    s.push_str(&emit_heap_stmt_ctx(st, chain, indent + 3, None, Some("'__sw_blk"))?);
+                }
+                s.push_str(&format!("{pad}        }}\n"));
+            }
+            s.push_str(&format!("{pad}    }}\n{pad}}}\n"));
+            Ok(s)
+        }
+        JsStmt::Block(body) => emit_heap_block_ctx(body, chain, indent, switch_break),
+        JsStmt::Break(None) => {
+            if let Some(sw) = switch_break {
+                Ok(format!("{pad}break {sw};\n"))
+            } else {
+                Ok(format!("{pad}break;\n"))
+            }
+        }
+        JsStmt::Break(Some(lbl)) => Ok(format!("{pad}break '__lbl_{lbl};\n")),
+        JsStmt::Continue(None) => Ok(format!("{pad}continue;\n")),
+        JsStmt::Continue(Some(lbl)) => Ok(format!("{pad}continue '__lbl_{lbl};\n")),
+        JsStmt::TryCatch { .. }
         | JsStmt::Throw(_) => Err(
             "PING-E1310: statement form requires M5.6 integration in heap mode".to_string(),
         ),

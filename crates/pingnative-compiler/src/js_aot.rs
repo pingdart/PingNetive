@@ -102,6 +102,14 @@ pub enum JsStmt {
         cond: JsExpr,
         body: Vec<JsStmt>,
     },
+    DoWhile {
+        body: Vec<JsStmt>,
+        cond: JsExpr,
+    },
+    Labeled {
+        label: String,
+        stmt: Box<JsStmt>,
+    },
     For {
         init: Option<Box<JsStmt>>,
         cond: Option<JsExpr>,
@@ -135,8 +143,8 @@ pub enum JsStmt {
         name: String,
         fn_id: usize,
     },
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4271,6 +4279,22 @@ impl<'a> JsParser<'a> {
             }
             return Ok(None);
         }
+        if matches!(self.peek().kind, JsTokKind::Ident(_))
+            && self.peek_n(1).kind == JsTokKind::Colon
+        {
+            if let JsTokKind::Ident(label) = self.bump().kind {
+                self.bump(); // consume `:`
+                if let Some(inner) =
+                    self.parse_stmt(bundle, local_fns, env_consts, local_classes)?
+                {
+                    return Ok(Some(JsStmt::Labeled {
+                        label,
+                        stmt: Box::new(inner),
+                    }));
+                }
+                return Ok(None);
+            }
+        }
         let is_var = self.eat_kw("var");
         if is_var || self.eat_kw("const") || self.eat_kw("let") {
             let mut decls = Vec::new();
@@ -4315,12 +4339,36 @@ impl<'a> JsParser<'a> {
             return Ok(Some(JsStmt::Return(val)));
         }
         if self.eat_kw("break") {
+            let kw_line = self.tokens[self.pos.saturating_sub(1)].line;
+            let label = if self.peek().line == kw_line {
+                if let JsTokKind::Ident(lbl) = &self.peek().kind {
+                    let lbl = lbl.clone();
+                    self.bump();
+                    Some(lbl)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             self.skip_semi();
-            return Ok(Some(JsStmt::Break));
+            return Ok(Some(JsStmt::Break(label)));
         }
         if self.eat_kw("continue") {
+            let kw_line = self.tokens[self.pos.saturating_sub(1)].line;
+            let label = if self.peek().line == kw_line {
+                if let JsTokKind::Ident(lbl) = &self.peek().kind {
+                    let lbl = lbl.clone();
+                    self.bump();
+                    Some(lbl)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             self.skip_semi();
-            return Ok(Some(JsStmt::Continue));
+            return Ok(Some(JsStmt::Continue(label)));
         }
         if self.eat_kw("throw") {
             let expr = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
@@ -4356,6 +4404,21 @@ impl<'a> JsParser<'a> {
                 then_body,
                 else_body,
             }));
+        }
+        if self.eat_kw("do") {
+            let body = if self.peek().kind == JsTokKind::LBrace {
+                self.parse_block(bundle, local_fns, env_consts, local_classes)?
+            } else if let Some(s) = self.parse_stmt(bundle, local_fns, env_consts, local_classes)? {
+                vec![s]
+            } else {
+                Vec::new()
+            };
+            self.eat_kw("while");
+            self.expect_kind(&JsTokKind::LParen)?;
+            let cond = self.parse_expr_seq(bundle, local_fns, env_consts, local_classes)?;
+            self.expect_kind(&JsTokKind::RParen)?;
+            self.skip_semi();
+            return Ok(Some(JsStmt::DoWhile { body, cond }));
         }
         if self.eat_kw("while") {
             self.expect_kind(&JsTokKind::LParen)?;
@@ -5678,7 +5741,14 @@ fn collect_stmt_vars(stmt: &JsStmt, out: &mut HashSet<String>) {
                 collect_expr_vars(e, out);
             }
         }
-        JsStmt::FnDecl { .. } | JsStmt::Break | JsStmt::Continue => {}
+        JsStmt::DoWhile { body, cond } => {
+            collect_expr_vars(cond, out);
+            for s in body {
+                collect_stmt_vars(s, out);
+            }
+        }
+        JsStmt::Labeled { stmt, .. } => collect_stmt_vars(stmt, out),
+        JsStmt::FnDecl { .. } | JsStmt::Break(_) | JsStmt::Continue(_) => {}
     }
 }
 
@@ -7409,9 +7479,28 @@ fn exec_block(
                 };
                 return Ok(ControlFlow::Return(val));
             }
+            JsStmt::DoWhile { body, cond } => loop {
+                if !frame.consume_fuel() {
+                    return Err(StateValue::Text("AOT do-while loop limit reached".into()));
+                }
+                match exec_block(body, bundle, frame)? {
+                    ControlFlow::None | ControlFlow::Continue => {}
+                    ControlFlow::Break => break,
+                    ControlFlow::Return(v) => return Ok(ControlFlow::Return(v)),
+                }
+                if !eval_js_expr_in(cond, bundle, frame)?.as_bool() {
+                    break;
+                }
+            },
+            JsStmt::Labeled { stmt, .. } => {
+                let flow = exec_block(std::slice::from_ref(stmt.as_ref()), bundle, frame)?;
+                if !matches!(flow, ControlFlow::None) {
+                    return Ok(flow);
+                }
+            }
             JsStmt::FnDecl { .. } => {}
-            JsStmt::Break => return Ok(ControlFlow::Break),
-            JsStmt::Continue => return Ok(ControlFlow::Continue),
+            JsStmt::Break(_) => return Ok(ControlFlow::Break),
+            JsStmt::Continue(_) => return Ok(ControlFlow::Continue),
         }
     }
     Ok(ControlFlow::None)

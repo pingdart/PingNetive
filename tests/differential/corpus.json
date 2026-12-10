@@ -118,5 +118,53 @@
     "category": "m2-operators-and-coercion",
     "description": "Task M2.6: Compound and logical assignment operators (+=, -=, *=, /=, %=, ??=, ||=, &&=)",
     "ts": "let a = 10;\na += 5;\nconsole.log(a);\na -= 3;\nconsole.log(a);\na *= 2;\nconsole.log(a);\na /= 4;\nconsole.log(a);\na %= 4;\nconsole.log(a);\nlet b: any = null;\nb ??= 100;\nconsole.log(b);\nlet c = 0;\nc ||= 50;\nconsole.log(c);\nlet d = 10;\nd &&= 20;\nconsole.log(d);"
+  },
+  {
+    "id": "ts_m3_1_conditions",
+    "category": "m3-control-flow",
+    "description": "Task M3.1: Conditions, nested if/else branches, and truthiness ([] vs \"\")",
+    "ts": "function classify(value: number) {\n  if (value < 0) {\n    return \"negative\";\n  } else if (value === 0) {\n    return \"zero\";\n  } else {\n    if (value % 2 === 0) {\n      return \"positive-even\";\n    }\n    return \"positive-odd\";\n  }\n}\nconsole.log(classify(-5));\nconsole.log(classify(0));\nconsole.log(classify(10));\nconsole.log(classify(7));\nconsole.log(([] as any) ? \"truthy\" : \"falsy\");\nconsole.log(\"\" ? \"truthy\" : \"falsy\");"
+  },
+  {
+    "id": "ts_m3_2_for_loops",
+    "category": "m3-control-flow",
+    "description": "Task M3.2: For loops, nested loops, and descending loops",
+    "ts": "let sum = 0;\nfor (let i = 1; i <= 10; i++) {\n  sum += i;\n}\nconsole.log(sum);\nlet result: number[] = [];\nfor (let i = 1; i <= 3; i++) {\n  for (let j = 1; j <= 3; j++) {\n    result.push(i * j);\n  }\n}\nconsole.log(JSON.stringify(result));\nfor (let i = 3; i >= 0; i--) {\n  console.log(i);\n}"
+  },
+  {
+    "id": "ts_m3_3_while_do_while",
+    "category": "m3-control-flow",
+    "description": "Task M3.3: While and do-while loops",
+    "ts": "let i = 0;\nlet sum = 0;\nwhile (i < 5) {\n  i++;\n  sum += i;\n}\nconsole.log(sum);\nlet count = 0;\ndo {\n  count++;\n} while (false);\nconsole.log(count);\nlet value = 16;\nwhile (value > 1) {\n  value /= 2;\n  console.log(value);\n}"
+  },
+  {
+    "id": "ts_m3_4_break_continue",
+    "category": "m3-control-flow",
+    "description": "Task M3.4: Break and continue in single and nested loops",
+    "ts": "let result: number[] = [];\nfor (let i = 0; i < 10; i++) {\n  if (i === 2) continue;\n  if (i === 6) break;\n  result.push(i);\n}\nconsole.log(JSON.stringify(result));\nlet sum = 0;\nfor (let i = 1; i <= 3; i++) {\n  for (let j = 1; j <= 5; j++) {\n    if (j === 3) break;\n    sum += i * j;\n  }\n}\nconsole.log(sum);"
+  },
+  {
+    "id": "ts_m3_5_switch_fallthrough",
+    "category": "m3-control-flow",
+    "description": "Task M3.5: Switch statements with strict equality matching and fallthrough",
+    "ts": "function test(value: any) {\n  let result = \"\";\n  switch (value) {\n    case 1:\n      result += \"A\";\n    case 2:\n      result += \"B\";\n      break;\n    case 3:\n      result += \"C\";\n      break;\n    default:\n      result += \"D\";\n  }\n  return result;\n}\nconsole.log(test(1));\nconsole.log(test(2));\nconsole.log(test(3));\nconsole.log(test(4));\nconsole.log(test(\"1\"));"
+  },
+  {
+    "id": "ts_m3_6_for_of_for_in",
+    "category": "m3-control-flow",
+    "description": "Task M3.6: For-of array, for-in object keys, and Unicode code-point string for-of",
+    "ts": "const values = [10, 20, 30];\nlet total = 0;\nfor (const value of values) {\n  total += value;\n}\nconsole.log(total);\nconst obj: any = { name: \"PingNative\", version: 1 };\nfor (const key in obj) {\n  console.log(key + \":\" + obj[key]);\n}\nfor (const char of \"A😀B\") {\n  console.log(char);\n}"
+  },
+  {
+    "id": "ts_m3_7_labeled_statements",
+    "category": "m3-control-flow",
+    "description": "Task M3.7: Labeled continue outer and labeled break stop",
+    "ts": "let result: string[] = [];\nouter:\nfor (let i = 0; i < 3; i++) {\n  for (let j = 0; j < 3; j++) {\n    if (j === 1) continue outer;\n    result.push(i + \":\" + j);\n  }\n}\nconsole.log(JSON.stringify(result));\nlet count = 0;\nstop:\nfor (let i = 0; i < 5; i++) {\n  for (let j = 0; j < 5; j++) {\n    count++;\n    if (count === 4) break stop;\n  }\n}\nconsole.log(count);"
+  },
+  {
+    "id": "ts_m3_8_evaluation_order",
+    "category": "m3-control-flow",
+    "description": "Task M3.8: Left-to-right operand evaluation order, ternary short-circuiting, and early return",
+    "ts": "let log: number[] = [];\nfunction mark(value: number) {\n  log.push(value);\n  return value;\n}\nconsole.log(mark(1) + mark(2) * mark(3));\nconsole.log(JSON.stringify(log));\nfunction findValue(values: number[]) {\n  for (const value of values) {\n    if (value > 10) {\n      return value;\n    }\n  }\n  return -1;\n}\nconsole.log(findValue([1, 5, 20, 30]));\nconsole.log(findValue([1, 2, 3]));\nlet count = 0;\nconst result = true ? ++count : (count += 100);\nconsole.log(result);\nconsole.log(count);"
   }
 ]

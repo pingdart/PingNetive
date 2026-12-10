@@ -73,4 +73,15 @@
 ## Semantic Parity Milestones (`pingnative test --suite differential --platform macos --native-only`)
 - [x] **M1.3 — Advanced Data Type Semantics (`902f702`, `darwin-arm64`)**: **`14 PASS, 0 FAIL, 0 UNVERIFIED_ON_HOST`**. Added `JsValue::BigInt(JsBigInt)` (`i128` compact 24 B layout), `Symbol` + `Symbol.for`/`Symbol.keyFor` global registry, `Number.{MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ...}`, and ECMA-262 `Math.round`.
 - [ ] **M1.4 — Arbitrary-Precision BigInt (Tracked Technical Debt)**: Upgrade `JsBigInt` from `i128` to a compact `i128` fast path with a heap-allocated arbitrary-precision integer fallback (preserving the 24-byte `JsValue` layout) so arithmetic and literals beyond signed 128-bit range do not overflow.
-- [x] **M2 — Operators and Type Conversion (`darwin-arm64`)**: **`20 PASS, 0 FAIL, 0 UNVERIFIED_ON_HOST`**. Added M2.1–M2.6 (`ts_m2_1_arithmetic`, `ts_m2_2_comparison_equality`, `ts_m2_3_logical_short_circuit`, `ts_m2_4_bitwise`, `ts_m2_5_optional_chaining_nullish`, `ts_m2_6_compound_assignments`), `?.` / `?.[...]` short-circuit optional chaining, `??=` / `||=` / `&&=` short-circuit logical assignments, `[] == 0` array-to-primitive `==` coercion, and `i64`-typed integer literal emission (`4294967296 | 0`). Cross-platform parity on Windows, Linux, Android, and iOS remains pending.
+- [x] **M2 — Operators and Type Conversion (`dba0af8`, `darwin-arm64`)**: **`20 PASS, 0 FAIL, 0 UNVERIFIED_ON_HOST`**. Added M2.1–M2.6 (`ts_m2_1_arithmetic`, `ts_m2_2_comparison_equality`, `ts_m2_3_logical_short_circuit`, `ts_m2_4_bitwise`, `ts_m2_5_optional_chaining_nullish`, `ts_m2_6_compound_assignments`), `?.` / `?.[...]` short-circuit optional chaining, `??=` / `||=` / `&&=` short-circuit logical assignments, `[] == 0` array-to-primitive `==` coercion, and `i64`-typed integer literal emission (`4294967296 | 0`).
+- [x] **M3 — Control Flow Semantic Parity (`darwin-arm64`)**: **`28 PASS, 0 FAIL, 0 UNVERIFIED_ON_HOST`**. Added M3.1–M3.8 (`ts_m3_1_conditions`, `ts_m3_2_for_loops`, `ts_m3_3_while_do_while`, `ts_m3_4_break_continue`, `ts_m3_5_switch_fallthrough`, `ts_m3_6_for_of_for_in`, `ts_m3_7_labeled_statements`, `ts_m3_8_evaluation_order`), `do { ... } while (...)` (`JsStmt::DoWhile`), labeled statements (`JsStmt::Labeled`, `break label;`, `continue label;`), `switch` strict-equality matching with fallthrough and labeled block `break`, `for-in` enumerable own-key iteration (`__ping_heap_for_in_keys`), and `for` loop `<step>` placement so `continue` / `continue label` always executes the step expression.
+
+### Semantic Parity Technical Debt Register
+| ID | Pending Functionality | Priority |
+| --- | --- | --- |
+| `M1.4` | Arbitrary-precision `BigInt` (beyond `i128`) | P1 |
+| `M2.7` | Logical assignment (`??=`, `\|\|=`, `&&=`) on object properties | P0 |
+| `M2.8` | Logical assignment (`??=`, `\|\|=`, `&&=`) on array indexes | P0 |
+| `M2.9` | Custom `valueOf` and `toString` coercion in `==` | P0 |
+| `M2.10` | Optional chaining function calls (`fn?.()`) and continuous-chain short-circuiting (`a?.b.c`) | P0 |
+| `M11` | Same-commit cross-platform verification (Windows, Linux, Android, iOS) | P0 |
