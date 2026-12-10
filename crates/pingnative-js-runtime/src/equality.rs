@@ -22,6 +22,7 @@ pub fn strict_equals(a: &JsValue, b: &JsValue) -> bool {
         (Bool(x), Bool(y)) => x == y,
         (Number(x), Number(y)) => x == y,
         (String(x), String(y)) => x == y,
+        (BigInt(x), BigInt(y)) => x == y,
         (Symbol(x), Symbol(y)) => x == y,
         (Object(x), Object(y)) => x == y,
         _ => false,
@@ -80,9 +81,17 @@ pub fn loose_equals<C: ObjectCoercion>(
         _ if same_type(a, b) => Ok(strict_equals(a, b)),
         (Number(x), String(s)) => Ok(*x == string_to_number(s)),
         (String(s), Number(y)) => Ok(string_to_number(s) == *y),
+        (BigInt(x), Number(y)) | (Number(y), BigInt(x)) => Ok(y.is_finite()
+            && y.fract() == 0.0
+            && *y >= (i128::MIN as f64)
+            && *y <= (i128::MAX as f64)
+            && (*y as i128) == x.get()),
+        (BigInt(x), String(s)) | (String(s), BigInt(x)) => {
+            Ok(s.trim().to_string_lossy().parse::<i128>().ok() == Some(x.get()))
+        }
         (Bool(x), _) => loose_equals(ctx, &Number(if *x { 1.0 } else { 0.0 }), b),
         (_, Bool(y)) => loose_equals(ctx, a, &Number(if *y { 1.0 } else { 0.0 })),
-        (Object(o), Number(_) | String(_) | Symbol(_)) => {
+        (Object(o), Number(_) | String(_) | Symbol(_) | BigInt(_)) => {
             let p = ctx.to_primitive(*o, PrimitiveHint::Default)?;
             debug_assert!(!p.is_object(), "ToPrimitive must return a primitive");
             if p.is_object() {
@@ -90,7 +99,7 @@ pub fn loose_equals<C: ObjectCoercion>(
             }
             loose_equals(ctx, &p, b)
         }
-        (Number(_) | String(_) | Symbol(_), Object(o)) => {
+        (Number(_) | String(_) | Symbol(_) | BigInt(_), Object(o)) => {
             let p = ctx.to_primitive(*o, PrimitiveHint::Default)?;
             debug_assert!(!p.is_object(), "ToPrimitive must return a primitive");
             if p.is_object() {

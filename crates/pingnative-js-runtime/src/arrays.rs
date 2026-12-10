@@ -164,6 +164,9 @@ impl Realm {
             Err(ConversionError::SymbolConversion) => {
                 return Err(self.throw_type_error("Cannot convert a Symbol value to a number"));
             }
+            Err(ConversionError::BigIntToNumber) => {
+                return Err(self.throw_type_error("Cannot convert a BigInt value to a number"));
+            }
             Err(ConversionError::ObjectRequiresToPrimitive) => {
                 return Err(Abrupt::unsupported(
                     "ToNumber of an object as an array length",

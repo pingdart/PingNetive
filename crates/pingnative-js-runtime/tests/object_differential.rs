@@ -282,6 +282,7 @@ impl Run {
                 .iter()
                 .position(|h| h == id)
                 .map_or("foreign".to_string(), |i| format!("#{i}")),
+            JsValue::BigInt(n) => format!("{n}n"),
             JsValue::Symbol(_) => "symbol".to_string(),
         }
     }

@@ -443,6 +443,7 @@ fn emit_js_args_vec_rust(args: &[JsExpr]) -> String {
 fn emit_js_expr_rust(expr: &JsExpr) -> String {
     match expr {
         JsExpr::Undefined => "StateValue::Null".into(),
+        JsExpr::BigInt(raw) => format!("StateValue::Text({:?}.to_string())", format!("{raw}n")),
         JsExpr::Lit(v) => match v {
             StateValue::Null => "StateValue::Null".into(),
             StateValue::Bool(b) => format!("StateValue::Bool({b})"),

@@ -90,6 +90,7 @@ pub struct Realm {
     pub(crate) id: RealmId,
     pub(crate) heap: JsHeap,
     pub(crate) symbols: Vec<Option<JsString>>,
+    pub(crate) symbol_registry: std::collections::HashMap<JsString, SymbolId>,
     pub(crate) intrinsics: Intrinsics,
     pub(crate) roots: RootTable,
     pub(crate) gc_config: GcConfig,
@@ -164,6 +165,7 @@ impl Realm {
             id,
             heap,
             symbols: Vec::new(),
+            symbol_registry: std::collections::HashMap::new(),
             intrinsics,
             roots: RootTable::default(),
             gc_config: config.gc,
@@ -386,6 +388,22 @@ impl Realm {
         let id = SymbolId(self.symbols.len() as u32);
         self.symbols.push(description);
         id
+    }
+
+    /// Global symbol registry (`Symbol.for(key)`).
+    pub fn symbol_for(&mut self, key: JsString) -> SymbolId {
+        if let Some(&existing) = self.symbol_registry.get(&key) {
+            return existing;
+        }
+        let id = self.new_symbol(Some(key.clone()));
+        self.symbol_registry.insert(key, id);
+        id
+    }
+
+    pub fn symbol_key_for(&self, symbol: SymbolId) -> Option<&JsString> {
+        self.symbol_registry
+            .iter()
+            .find_map(|(k, &v)| if v == symbol { Some(k) } else { None })
     }
 
     pub fn symbol_description(&self, symbol: SymbolId) -> Option<&JsString> {

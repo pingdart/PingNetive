@@ -13,6 +13,35 @@ use crate::string::JsString;
 ///
 /// There is no BigInt variant: BigInt is unsupported until implemented, and the compiler must
 /// reject it with a diagnostic rather than approximate it.
+/// Compact 8-byte-aligned 128-bit signed integer for `JsValue::BigInt`,
+/// keeping `size_of::<JsValue>() == 24`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct JsBigInt([u64; 2]);
+
+impl JsBigInt {
+    pub const fn from_i128(v: i128) -> Self {
+        Self([v as u64, (v >> 64) as u64])
+    }
+
+    pub const fn get(self) -> i128 {
+        (((self.0[1] as u128) << 64) | (self.0[0] as u128)) as i128
+    }
+}
+
+impl std::fmt::Display for JsBigInt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.get())
+    }
+}
+
+/// Every JavaScript value that generated native code can hold.
+///
+/// The size is tested to remain compact (24 bytes on 64-bit targets, forced by `ObjectId`). Any
+/// representation change that blows this up should be caught immediately.
+///
+/// Note on unsupported features: this enum represents the language values. Operations that are
+/// not yet supported (such as `Proxy` or `ToPrimitive` on objects with custom hooks) must
+/// reject it with a diagnostic rather than approximate it.
 #[derive(Clone, Debug)]
 pub enum JsValue {
     Undefined,
@@ -21,6 +50,7 @@ pub enum JsValue {
     /// The single JavaScript numeric type: an IEEE-754 double.
     Number(f64),
     String(JsString),
+    BigInt(JsBigInt),
     Symbol(SymbolId),
     /// Any object: ordinary objects, arrays, functions, collections, host objects.
     Object(ObjectId),
@@ -39,6 +69,8 @@ pub enum PrimitiveHint {
 pub enum ConversionError {
     /// `ToNumber`/`ToString` of a Symbol throws a `TypeError`.
     SymbolConversion,
+    /// Implicit `ToNumber` of a BigInt throws a `TypeError`.
+    BigIntToNumber,
     /// The operand is an object; the caller must run `ToPrimitive` through the heap first.
     ObjectRequiresToPrimitive,
 }
@@ -65,6 +97,7 @@ impl JsValue {
             JsValue::Bool(_) => "boolean",
             JsValue::Number(_) => "number",
             JsValue::String(_) => "string",
+            JsValue::BigInt(_) => "bigint",
             JsValue::Symbol(_) => "symbol",
             JsValue::Object(_) => return None,
         })
@@ -77,6 +110,7 @@ impl JsValue {
             JsValue::Bool(b) => *b,
             JsValue::Number(n) => !(n.is_nan() || *n == 0.0),
             JsValue::String(s) => !s.is_empty(),
+            JsValue::BigInt(n) => n.get() != 0,
             JsValue::Symbol(_) | JsValue::Object(_) => true,
         }
     }
@@ -89,6 +123,7 @@ impl JsValue {
             JsValue::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
             JsValue::Number(n) => Ok(*n),
             JsValue::String(s) => Ok(string_to_number(s)),
+            JsValue::BigInt(_) => Err(ConversionError::BigIntToNumber),
             JsValue::Symbol(_) => Err(ConversionError::SymbolConversion),
             JsValue::Object(_) => Err(ConversionError::ObjectRequiresToPrimitive),
         }
@@ -102,6 +137,7 @@ impl JsValue {
             JsValue::Bool(b) => Ok(JsString::new(if *b { "true" } else { "false" })),
             JsValue::Number(n) => Ok(JsString::new(&number_to_string(*n))),
             JsValue::String(s) => Ok(s.clone()),
+            JsValue::BigInt(n) => Ok(JsString::new(&n.to_string())),
             JsValue::Symbol(_) => Err(ConversionError::SymbolConversion),
             JsValue::Object(_) => Err(ConversionError::ObjectRequiresToPrimitive),
         }

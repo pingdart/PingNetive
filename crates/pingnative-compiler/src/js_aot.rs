@@ -208,6 +208,7 @@ pub enum JsBinOp {
 pub enum JsExpr {
     Undefined,
     Lit(StateValue),
+    BigInt(String),
     Regex {
         pattern: String,
         flags: String,
@@ -3058,6 +3059,7 @@ fn normalize_js_object_to_json(raw: &str) -> String {
 enum JsTokKind {
     Ident(String),
     Num(f64, bool),
+    BigInt(String),
     Str(String),
     TemplateRaw(String),
     Regex(String, String),
@@ -3436,6 +3438,17 @@ fn tokenize_js(src: &str, path: &Path) -> Result<Vec<JsTok>, CompileError> {
                     i += 1;
                 }
                 let cleaned = src[hstart..i].replace('_', "");
+                if i < bytes.len() && bytes[i] == b'n' {
+                    i += 1;
+                    push_tok(
+                        &mut toks,
+                        JsTokKind::BigInt(format!("0x{cleaned}")),
+                        line,
+                        start,
+                        line_start,
+                    );
+                    continue;
+                }
                 let val = i64::from_str_radix(&cleaned, 16).unwrap_or(0) as f64;
                 push_tok(
                     &mut toks,
@@ -3472,6 +3485,17 @@ fn tokenize_js(src: &str, path: &Path) -> Result<Vec<JsTok>, CompileError> {
                 }
             }
             let cleaned = src[start..i].replace('_', "");
+            if !is_float && i < bytes.len() && bytes[i] == b'n' {
+                i += 1;
+                push_tok(
+                    &mut toks,
+                    JsTokKind::BigInt(cleaned),
+                    line,
+                    start,
+                    line_start,
+                );
+                continue;
+            }
             let val = cleaned.parse::<f64>().map_err(|_| CompileError {
                 code: "PING-E0002".into(),
                 file: Some(path.display().to_string()),
@@ -4977,6 +5001,7 @@ impl<'a> JsParser<'a> {
             } else {
                 StateValue::Int(n as i64)
             })),
+            JsTokKind::BigInt(raw) => Ok(JsExpr::BigInt(raw)),
             JsTokKind::Str(s) => Ok(JsExpr::Lit(StateValue::Text(s))),
             JsTokKind::Regex(pat, flags) => Ok(JsExpr::Regex {
                 pattern: pat,
@@ -5366,7 +5391,11 @@ impl<'a> JsParser<'a> {
 
 fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
     match expr {
-        JsExpr::Undefined | JsExpr::Lit(_) | JsExpr::Regex { .. } | JsExpr::FnRef(_) => {}
+        JsExpr::Undefined
+        | JsExpr::Lit(_)
+        | JsExpr::BigInt(_)
+        | JsExpr::Regex { .. }
+        | JsExpr::FnRef(_) => {}
         JsExpr::Var(name) | JsExpr::PostfixUpdate { var: name, .. } => {
             out.insert(name.clone());
         }
@@ -7610,6 +7639,7 @@ fn eval_js_expr_inner(
     match expr {
         JsExpr::Undefined => Ok(StateValue::Null),
         JsExpr::Lit(v) => Ok(v.clone()),
+        JsExpr::BigInt(raw) => Ok(StateValue::Text(format!("{raw}n"))),
         JsExpr::Regex { pattern, flags } => {
             let mut map = BTreeMap::new();
             map.insert("__rx_pat".into(), StateValue::Text(pattern.clone()));

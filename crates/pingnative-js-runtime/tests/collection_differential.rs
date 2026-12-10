@@ -47,6 +47,7 @@ fn fmt_val(realm: &mut Realm, v: &JsValue) -> String {
             }
         }
         JsValue::String(s) => format!("S:{}", s.to_string_lossy()),
+        JsValue::BigInt(n) => format!("BigInt:{n}"),
         JsValue::Symbol(_) => "Sym".into(),
         JsValue::Object(id) => {
             if let Ok(JsValue::String(tag)) = realm.get(*id, &PropKey::named("__tag")) {

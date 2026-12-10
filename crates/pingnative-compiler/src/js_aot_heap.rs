@@ -428,6 +428,7 @@ fn scan_expr_for_children(
         }
         JsExpr::Undefined
         | JsExpr::Lit(_)
+        | JsExpr::BigInt(_)
         | JsExpr::Regex { .. }
         | JsExpr::Var(_)
         | JsExpr::PostfixUpdate { .. } => {}
@@ -505,6 +506,7 @@ fn __ping_heap_to_state(v: pingnative_js_runtime::JsValue) -> Result<StateValue,
             }
         }
         pingnative_js_runtime::JsValue::String(s) => Ok(StateValue::Text(s.to_string_lossy())),
+        pingnative_js_runtime::JsValue::BigInt(n) => Ok(StateValue::Text(format!("{n}n"))),
         pingnative_js_runtime::JsValue::Symbol(_) => {
             Err("PING-E1310: Symbol value cannot cross StateValue boundary".to_string())
         }
@@ -544,7 +546,7 @@ fn __ping_heap_to_prop_key(
         JsValue::Number(n) => Ok(PropKey::from_number(*n)),
         JsValue::String(s) => Ok(PropKey::from_js_string(s)),
         JsValue::Symbol(sym) => Ok(PropKey::Symbol(*sym)),
-        JsValue::Undefined | JsValue::Null | JsValue::Bool(_) => {
+        JsValue::Undefined | JsValue::Null | JsValue::Bool(_) | JsValue::BigInt(_) => {
             Ok(PropKey::from_js_string(&__ping_heap_to_string(v)?))
         }
         JsValue::Object(_) => Err(__ping_err("PING-E1310: Object as property key requires ToPrimitive")),
@@ -760,16 +762,59 @@ fn __ping_heap_add(
     l: &pingnative_js_runtime::JsValue,
     r: &pingnative_js_runtime::JsValue,
 ) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::JsValue> {
-    if matches!(l, pingnative_js_runtime::JsValue::String(_))
-        || matches!(r, pingnative_js_runtime::JsValue::String(_))
-    {
+    use pingnative_js_runtime::{JsBigInt, JsValue};
+    if matches!(l, JsValue::String(_)) || matches!(r, JsValue::String(_)) {
         let ls = __ping_heap_to_string(l)?;
         let rs = __ping_heap_to_string(r)?;
-        Ok(pingnative_js_runtime::JsValue::String(ls.concat(&rs)))
+        Ok(JsValue::String(ls.concat(&rs)))
+    } else if let (JsValue::BigInt(a), JsValue::BigInt(b)) = (l, r) {
+        let sum = a
+            .get()
+            .checked_add(b.get())
+            .ok_or_else(|| __ping_err("PING-E1310: RangeError: BigInt overflow"))?;
+        Ok(JsValue::BigInt(JsBigInt::from_i128(sum)))
+    } else if matches!(l, JsValue::BigInt(_)) || matches!(r, JsValue::BigInt(_)) {
+        Err(__ping_err(
+            "PING-E1310: TypeError: Cannot mix BigInt and other types, use explicit conversions",
+        ))
     } else {
-        Ok(pingnative_js_runtime::JsValue::Number(
+        Ok(JsValue::Number(
             __ping_heap_to_number(l)? + __ping_heap_to_number(r)?,
         ))
+    }
+}
+
+#[allow(dead_code)]
+fn __ping_heap_cmp_bigint_num(a: i128, b: f64) -> (bool, bool, bool) {
+    if b.is_nan() {
+        return (false, false, true);
+    }
+    if b == f64::INFINITY {
+        return (true, false, false);
+    }
+    if b == f64::NEG_INFINITY {
+        return (false, false, false);
+    }
+    let af = a as f64;
+    if b < (i128::MIN as f64) {
+        return (false, false, false);
+    }
+    if b >= 170141183460469231731687303715884105728.0_f64 {
+        return (true, false, false);
+    }
+    let bi = b.trunc() as i128;
+    let bfrac = b - b.trunc();
+    if a < bi {
+        (true, false, false)
+    } else if a > bi {
+        (false, false, false)
+    } else if bfrac > 0.0 {
+        (true, false, false)
+    } else if bfrac < 0.0 {
+        (false, false, false)
+    } else {
+        let _ = af;
+        (false, true, false)
     }
 }
 
@@ -778,20 +823,34 @@ fn __ping_heap_cmp_lt(
     l: &pingnative_js_runtime::JsValue,
     r: &pingnative_js_runtime::JsValue,
 ) -> pingnative_js_runtime::JsResult<(bool, bool, bool)> {
-    if let (
-        pingnative_js_runtime::JsValue::String(ls),
-        pingnative_js_runtime::JsValue::String(rs),
-    ) = (l, r)
-    {
-        let ord = ls.code_units().cmp(rs.code_units());
-        Ok((ord == std::cmp::Ordering::Less, ord == std::cmp::Ordering::Equal, false))
-    } else {
-        let ln = __ping_heap_to_number(l)?;
-        let rn = __ping_heap_to_number(r)?;
-        if ln.is_nan() || rn.is_nan() {
-            Ok((false, false, true))
-        } else {
-            Ok((ln < rn, ln == rn, false))
+    use pingnative_js_runtime::JsValue;
+    match (l, r) {
+        (JsValue::String(ls), JsValue::String(rs)) => {
+            let ord = ls.code_units().cmp(rs.code_units());
+            Ok((ord == std::cmp::Ordering::Less, ord == std::cmp::Ordering::Equal, false))
+        }
+        (JsValue::BigInt(a), JsValue::BigInt(b)) => {
+            let av = a.get();
+            let bv = b.get();
+            Ok((av < bv, av == bv, false))
+        }
+        (JsValue::BigInt(a), JsValue::Number(b)) => Ok(__ping_heap_cmp_bigint_num(a.get(), *b)),
+        (JsValue::Number(a), JsValue::BigInt(b)) => {
+            let (lt, eq, nan) = __ping_heap_cmp_bigint_num(b.get(), *a);
+            if nan {
+                Ok((false, false, true))
+            } else {
+                Ok((!lt && !eq, eq, false))
+            }
+        }
+        _ => {
+            let ln = __ping_heap_to_number(l)?;
+            let rn = __ping_heap_to_number(r)?;
+            if ln.is_nan() || rn.is_nan() {
+                Ok((false, false, true))
+            } else {
+                Ok((ln < rn, ln == rn, false))
+            }
         }
     }
 }
@@ -817,17 +876,92 @@ fn __ping_heap_binop(
             _ => Err(__ping_err("PING-E1310: TypeError: Cannot use 'in' operator on non-object")),
         },
         "+" => __ping_heap_add(l, r),
-        "-" => Ok(JsValue::Number(__ping_heap_to_number(l)? - __ping_heap_to_number(r)?)),
-        "*" => Ok(JsValue::Number(__ping_heap_to_number(l)? * __ping_heap_to_number(r)?)),
-        "/" => Ok(JsValue::Number(__ping_heap_to_number(l)? / __ping_heap_to_number(r)?)),
-        "%" => Ok(JsValue::Number(number::remainder(
-            __ping_heap_to_number(l)?,
-            __ping_heap_to_number(r)?,
-        ))),
-        "**" => Ok(JsValue::Number(number::exponentiate(
-            __ping_heap_to_number(l)?,
-            __ping_heap_to_number(r)?,
-        ))),
+        "-" => match (l, r) {
+            (JsValue::BigInt(a), JsValue::BigInt(b)) => Ok(JsValue::BigInt(
+                pingnative_js_runtime::JsBigInt::from_i128(
+                    a.get()
+                        .checked_sub(b.get())
+                        .ok_or_else(|| __ping_err("PING-E1310: RangeError: BigInt overflow"))?,
+                ),
+            )),
+            (JsValue::BigInt(_), _) | (_, JsValue::BigInt(_)) => Err(__ping_err(
+                "PING-E1310: TypeError: Cannot mix BigInt and other types, use explicit conversions",
+            )),
+            _ => Ok(JsValue::Number(__ping_heap_to_number(l)? - __ping_heap_to_number(r)?)),
+        },
+        "*" => match (l, r) {
+            (JsValue::BigInt(a), JsValue::BigInt(b)) => Ok(JsValue::BigInt(
+                pingnative_js_runtime::JsBigInt::from_i128(
+                    a.get()
+                        .checked_mul(b.get())
+                        .ok_or_else(|| __ping_err("PING-E1310: RangeError: BigInt overflow"))?,
+                ),
+            )),
+            (JsValue::BigInt(_), _) | (_, JsValue::BigInt(_)) => Err(__ping_err(
+                "PING-E1310: TypeError: Cannot mix BigInt and other types, use explicit conversions",
+            )),
+            _ => Ok(JsValue::Number(__ping_heap_to_number(l)? * __ping_heap_to_number(r)?)),
+        },
+        "/" => match (l, r) {
+            (JsValue::BigInt(a), JsValue::BigInt(b)) => {
+                if b.get() == 0 {
+                    return Err(__ping_err("PING-E1310: RangeError: Division by zero"));
+                }
+                Ok(JsValue::BigInt(
+                    pingnative_js_runtime::JsBigInt::from_i128(
+                        a.get()
+                            .checked_div(b.get())
+                            .ok_or_else(|| __ping_err("PING-E1310: RangeError: BigInt overflow"))?,
+                    ),
+                ))
+            }
+            (JsValue::BigInt(_), _) | (_, JsValue::BigInt(_)) => Err(__ping_err(
+                "PING-E1310: TypeError: Cannot mix BigInt and other types, use explicit conversions",
+            )),
+            _ => Ok(JsValue::Number(__ping_heap_to_number(l)? / __ping_heap_to_number(r)?)),
+        },
+        "%" => match (l, r) {
+            (JsValue::BigInt(a), JsValue::BigInt(b)) => {
+                if b.get() == 0 {
+                    return Err(__ping_err("PING-E1310: RangeError: Division by zero"));
+                }
+                Ok(JsValue::BigInt(
+                    pingnative_js_runtime::JsBigInt::from_i128(
+                        a.get()
+                            .checked_rem(b.get())
+                            .ok_or_else(|| __ping_err("PING-E1310: RangeError: BigInt overflow"))?,
+                    ),
+                ))
+            }
+            (JsValue::BigInt(_), _) | (_, JsValue::BigInt(_)) => Err(__ping_err(
+                "PING-E1310: TypeError: Cannot mix BigInt and other types, use explicit conversions",
+            )),
+            _ => Ok(JsValue::Number(number::remainder(
+                __ping_heap_to_number(l)?,
+                __ping_heap_to_number(r)?,
+            ))),
+        },
+        "**" => match (l, r) {
+            (JsValue::BigInt(a), JsValue::BigInt(b)) => {
+                let exp = u32::try_from(b.get()).map_err(|_| {
+                    __ping_err("PING-E1310: RangeError: Exponent must be non-negative")
+                })?;
+                Ok(JsValue::BigInt(
+                    pingnative_js_runtime::JsBigInt::from_i128(
+                        a.get()
+                            .checked_pow(exp)
+                            .ok_or_else(|| __ping_err("PING-E1310: RangeError: BigInt overflow"))?,
+                    ),
+                ))
+            }
+            (JsValue::BigInt(_), _) | (_, JsValue::BigInt(_)) => Err(__ping_err(
+                "PING-E1310: TypeError: Cannot mix BigInt and other types, use explicit conversions",
+            )),
+            _ => Ok(JsValue::Number(number::exponentiate(
+                __ping_heap_to_number(l)?,
+                __ping_heap_to_number(r)?,
+            ))),
+        },
         "<" => {
             let (lt, _, nan) = __ping_heap_cmp_lt(l, r)?;
             Ok(JsValue::Bool(!nan && lt))
@@ -1522,6 +1656,7 @@ fn __ping_heap_json_stringify_inner(
     use pingnative_js_runtime::{number, property::PropKey, JsValue};
     match val {
         JsValue::Undefined | JsValue::Symbol(_) => Ok(false),
+        JsValue::BigInt(_) => Err(__ping_err("PING-E1310: TypeError: Do not know how to serialize a BigInt")),
         JsValue::Null => {
             out.push_str("null");
             Ok(true)
@@ -1759,6 +1894,8 @@ fn __ping_heap_console_log(
     for a in args {
         match a {
             pingnative_js_runtime::JsValue::String(s) => parts.push(s.to_string_lossy()),
+            pingnative_js_runtime::JsValue::BigInt(n) => parts.push(format!("{n}n")),
+            pingnative_js_runtime::JsValue::Symbol(_) => parts.push("Symbol()".to_string()),
             pingnative_js_runtime::JsValue::Object(_) => {
                 match __ping_heap_json_stringify(realm, a)? {
                     pingnative_js_runtime::JsValue::String(js) => parts.push(js.to_string_lossy()),
@@ -2363,6 +2500,17 @@ fn emit_heap_expr(expr: &JsExpr, chain: &HeapScopeChain) -> Result<String, Strin
     match expr {
         JsExpr::Undefined => Ok("pingnative_js_runtime::JsValue::Undefined".to_string()),
         JsExpr::Lit(v) => emit_heap_state_lit(v),
+        JsExpr::BigInt(raw) => {
+            let val = if let Some(hex) = raw.strip_prefix("0x") {
+                i128::from_str_radix(hex, 16)
+            } else {
+                raw.parse::<i128>()
+            }
+            .map_err(|_| format!("BigInt literal `{raw}n` exceeds 128-bit signed integer range"))?;
+            Ok(format!(
+                "pingnative_js_runtime::JsValue::BigInt(pingnative_js_runtime::JsBigInt::from_i128({val}_i128))"
+            ))
+        }
         JsExpr::Var(name) => emit_scope_read(chain, name),
         JsExpr::FnRef(fid) => {
             if let Some((depth, slot)) = chain.resolve_hoisted_fn(*fid) {
@@ -2567,6 +2715,40 @@ fn emit_heap_expr(expr: &JsExpr, chain: &HeapScopeChain) -> Result<String, Strin
             Ok(s)
         }
         JsExpr::Prop { target, prop } => {
+            if let JsExpr::Var(obj) = target.as_ref() {
+                if chain.resolve_var(obj).is_none() {
+                    match (obj.as_str(), prop.as_str()) {
+                        ("Number", "MAX_SAFE_INTEGER") => {
+                            return Ok("pingnative_js_runtime::JsValue::Number(9007199254740991.0_f64)".to_string());
+                        }
+                        ("Number", "MIN_SAFE_INTEGER") => {
+                            return Ok("pingnative_js_runtime::JsValue::Number(-9007199254740991.0_f64)".to_string());
+                        }
+                        ("Number", "MAX_VALUE") => {
+                            return Ok("pingnative_js_runtime::JsValue::Number(f64::MAX)".to_string());
+                        }
+                        ("Number", "MIN_VALUE") => {
+                            return Ok("pingnative_js_runtime::JsValue::Number(5e-324_f64)".to_string());
+                        }
+                        ("Number", "NaN") => {
+                            return Ok("pingnative_js_runtime::JsValue::Number(f64::NAN)".to_string());
+                        }
+                        ("Number", "POSITIVE_INFINITY") => {
+                            return Ok("pingnative_js_runtime::JsValue::Number(f64::INFINITY)".to_string());
+                        }
+                        ("Number", "NEGATIVE_INFINITY") => {
+                            return Ok("pingnative_js_runtime::JsValue::Number(f64::NEG_INFINITY)".to_string());
+                        }
+                        ("Math", "PI") => {
+                            return Ok("pingnative_js_runtime::JsValue::Number(std::f64::consts::PI)".to_string());
+                        }
+                        ("Math", "E") => {
+                            return Ok("pingnative_js_runtime::JsValue::Number(std::f64::consts::E)".to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
             let t = emit_heap_expr(target, chain)?;
             Ok(format!(
                 "{{ let __t = {t}; __ping_heap_get_prop(__realm, &__t, {prop:?})? }}"
@@ -2750,6 +2932,36 @@ fn emit_heap_call(
                     "{{ let __a = {a}; pingnative_js_runtime::JsValue::Bool(__ping_heap_to_number(&__a)?.is_nan()) }}"
                 ))
             }
+            "Symbol" => {
+                if let Some(a) = arg_codes.first() {
+                    Ok(format!(
+                        "{{ let __a = {a}; let __desc = match __a {{ pingnative_js_runtime::JsValue::Undefined => None, ref __v => Some(__ping_heap_to_string(__v)?) }}; pingnative_js_runtime::JsValue::Symbol(__realm.new_symbol(__desc)) }}"
+                    ))
+                } else {
+                    Ok("pingnative_js_runtime::JsValue::Symbol(__realm.new_symbol(None))".to_string())
+                }
+            }
+            "BigInt" => {
+                let a = arg_codes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                Ok(format!(
+                    "{{ let __a = {a}; let __bi = match __a {{ \
+                        pingnative_js_runtime::JsValue::BigInt(n) => n, \
+                        pingnative_js_runtime::JsValue::Bool(b) => pingnative_js_runtime::JsBigInt::from_i128(if b {{ 1 }} else {{ 0 }}), \
+                        pingnative_js_runtime::JsValue::Number(n) => {{ \
+                            if !n.is_finite() || n.fract() != 0.0 {{ return Err(__ping_err(\"PING-E1310: RangeError: Cannot convert non-integer Number to BigInt\")); }} \
+                            pingnative_js_runtime::JsBigInt::from_i128(n as i128) \
+                        }}, \
+                        pingnative_js_runtime::JsValue::String(s) => {{ \
+                            let __v = s.trim().to_string_lossy().parse::<i128>().map_err(|_| __ping_err(\"PING-E1310: SyntaxError: Cannot convert string to BigInt\"))?; \
+                            pingnative_js_runtime::JsBigInt::from_i128(__v) \
+                        }}, \
+                        _ => return Err(__ping_err(\"PING-E1310: TypeError: Cannot convert value to BigInt\")), \
+                    }}; pingnative_js_runtime::JsValue::BigInt(__bi) }}"
+                ))
+            }
             _ => Err(format!(
                 "PING-E1310: ReferenceError: `{name}` is not defined"
             )),
@@ -2853,6 +3065,21 @@ fn emit_heap_call(
                 s.push_str(&format!("__ping_heap_console_log(__realm, &[{}])? }}", names.join(", ")));
                 Ok(s)
             }
+            JsExpr::Var(obj) if obj == "Symbol" && chain.resolve_var(obj).is_none() => {
+                let a = arg_codes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                match prop.as_str() {
+                    "for" => Ok(format!(
+                        "{{ let __a = {a}; let __k = __ping_heap_to_string(&__a)?; pingnative_js_runtime::JsValue::Symbol(__realm.symbol_for(__k)) }}"
+                    )),
+                    "keyFor" => Ok(format!(
+                        "{{ let __a = {a}; match __a {{ pingnative_js_runtime::JsValue::Symbol(__s) => match __realm.symbol_key_for(__s) {{ Some(__k) => pingnative_js_runtime::JsValue::String(__k.clone()), None => pingnative_js_runtime::JsValue::Undefined }}, _ => return Err(__ping_err(\"PING-E1310: TypeError: Symbol.keyFor requires a symbol\")) }} }}"
+                    )),
+                    other => Err(format!("PING-E1310: Symbol.{other}() is not yet supported in heap mode")),
+                }
+            }
             JsExpr::Var(obj) if obj == "Math" && chain.resolve_var(obj).is_none() => {
                 let a = arg_codes
                     .first()
@@ -2866,7 +3093,9 @@ fn emit_heap_call(
                     "abs" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.abs()) }}")),
                     "floor" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.floor()) }}")),
                     "ceil" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.ceil()) }}")),
-                    "round" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number((__ping_heap_to_number(&__a)? + 0.5).floor()) }}")),
+                    "round" => Ok(format!(
+                        "{{ let __a = {a}; let __x = __ping_heap_to_number(&__a)?; let __r = if __x.is_nan() || __x.is_infinite() || __x == 0.0 {{ __x }} else if __x >= -0.5 && __x < 0.0 {{ -0.0 }} else if __x > 0.0 && __x < 0.5 {{ 0.0 }} else {{ (__x + 0.5).floor() }}; pingnative_js_runtime::JsValue::Number(__r) }}"
+                    )),
                     "trunc" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.trunc()) }}")),
                     "sqrt" => Ok(format!("{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number(&__a)?.sqrt()) }}")),
                     "pow" => Ok(format!("{{ let __a = {a}; let __b = {b}; pingnative_js_runtime::JsValue::Number(pingnative_js_runtime::number::exponentiate(__ping_heap_to_number(&__a)?, __ping_heap_to_number(&__b)?)) }}")),

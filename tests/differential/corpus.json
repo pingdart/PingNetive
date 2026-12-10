@@ -52,5 +52,35 @@
     "category": "advanced-business-logic",
     "description": "TypeScript typed calculateTotal with .filter() and .reduce()",
     "ts": "function calculateTotal(prices: number[]): number {\n  return prices.filter(price => price >= 100).reduce((total, price) => total + price, 0);\n}\nconsole.log(calculateTotal([50, 100, 150, 250]));"
+  },
+  {
+    "id": "ts_m1_3_number_edge_cases",
+    "category": "m1-variables-and-types",
+    "description": "Task M1.3 Test 1: Number.isNaN, Number.isFinite, Object.is(-0,0)/(NaN,NaN), 1/-0, MAX/MIN_SAFE_INTEGER, Math.round(-1.5)",
+    "ts": "console.log(Number.isNaN(NaN));\nconsole.log(Number.isFinite(Infinity));\nconsole.log(Object.is(-0, 0));\nconsole.log(Object.is(NaN, NaN));\nconsole.log(1 / -0);\nconsole.log(Number.MAX_SAFE_INTEGER);\nconsole.log(Number.MIN_SAFE_INTEGER);\nconsole.log(Math.round(-1.5));"
+  },
+  {
+    "id": "ts_m1_3_scope_and_mutation",
+    "category": "m1-variables-and-types",
+    "description": "Task M1.3 Test 2: let block shadowing and +=, const, var redeclaration",
+    "ts": "let value = 10;\nvalue += 5;\nconst fixed = 20;\nvar count = 1;\nvar count = 2;\n{\n  let value = 100;\n  console.log(value);\n}\nconsole.log(value);\nconsole.log(fixed);\nconsole.log(count);"
+  },
+  {
+    "id": "ts_m1_3_object_references",
+    "category": "m1-variables-and-types",
+    "description": "Task M1.3 Test 3: Object reference identity and shared mutation",
+    "ts": "const a = { value: 10 };\nconst b = a;\nconst c = { value: 10 };\nconsole.log(a === b);\nconsole.log(a === c);\nb.value = 50;\nconsole.log(a.value);\nconsole.log(b.value);\nconsole.log(c.value);"
+  },
+  {
+    "id": "ts_m1_3_bigint",
+    "category": "m1-variables-and-types",
+    "description": "Task M1.3 Test 4: BigInt arithmetic, typeof, strict and loose equality",
+    "ts": "const a = 9007199254740993n;\nconst b = 2n;\nconsole.log(String(a + b));\nconsole.log(String(a * b));\nconsole.log(typeof a);\nconsole.log(10n === 10);\nconsole.log(10n == 10);"
+  },
+  {
+    "id": "ts_m1_3_symbol",
+    "category": "m1-variables-and-types",
+    "description": "Task M1.3 Test 5: Symbol uniqueness, Symbol.for registry, and object symbol property keys",
+    "ts": "const a = Symbol(\"ping\");\nconst b = Symbol(\"ping\");\nconsole.log(typeof a);\nconsole.log(a === b);\nconsole.log(Symbol.for(\"ping\") === Symbol.for(\"ping\"));\nconst obj: any = {};\nobj[a] = 100;\nobj[b] = 200;\nconsole.log(obj[a]);\nconsole.log(obj[b]);"
   }
 ]

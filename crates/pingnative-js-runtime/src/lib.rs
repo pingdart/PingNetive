@@ -56,4 +56,4 @@ pub use property::{PropKey, Property, PropertyDescriptor, PropertySlot};
 pub use realm::{Intrinsics, NativeDispatch, Realm, RealmConfig};
 pub use string::JsString;
 pub use trace::Trace;
-pub use value::{ConversionError, JsValue, PrimitiveHint};
+pub use value::{ConversionError, JsBigInt, JsValue, PrimitiveHint};

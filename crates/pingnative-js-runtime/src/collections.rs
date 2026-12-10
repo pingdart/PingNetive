@@ -53,6 +53,10 @@ impl Hash for CollectionKey {
                 4u8.hash(state);
                 s.hash(state);
             }
+            JsValue::BigInt(n) => {
+                7u8.hash(state);
+                n.hash(state);
+            }
             JsValue::Symbol(s) => {
                 5u8.hash(state);
                 s.0.hash(state);
