@@ -1065,3 +1065,220 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m5_3_heap_functions_closures_and_eval_order_match_node() {
+    use pingnative_compiler::{
+        compile_tsx_with_semantics, emit_full_app_crate, AppRouteCodegen, JsSemanticsMode,
+    };
+
+    let body = r#"
+  function createCounter() {
+    let count = 0;
+    return () => {
+      count += 1;
+      return count;
+    };
+  }
+  const first = createCounter();
+  const second = createCounter();
+  const c1 = first();
+  const c2 = first();
+  const c3 = second();
+  const c4 = first();
+
+  function makePair() {
+    let x = 10;
+    const inc = () => { x += 5; return x; };
+    const get = () => x;
+    return { inc, get };
+  }
+  const pair = makePair();
+  const p1 = pair.inc();
+  const p2 = pair.get();
+
+  const f = function namedFn(a, b = 10, ...rest) {
+    return a + b + rest.length;
+  };
+  const g = f;
+  const h = function namedFn(a, b = 10, ...rest) {
+    return a + b + rest.length;
+  };
+  f.tag = "tagged";
+
+  const capturedObj = { v: 1 };
+  const capturedArr = [1];
+  const mutBoth = () => {
+    capturedObj.v += 4;
+    capturedArr.push(2, 3);
+  };
+  mutBoth();
+
+  const applyTwice = (cb, v) => cb(cb(v));
+  const doubled = applyTwice((n) => n * 2, 3);
+
+  let shadow = "outer";
+  let innerShadow = "";
+  {
+    let shadow = "inner";
+    innerShadow = shadow;
+  }
+
+  function isEven(n) {
+    if (n === 0) return true;
+    return isOdd(n - 1);
+  }
+  function isOdd(n) {
+    if (n === 0) return false;
+    return isEven(n - 1);
+  }
+
+  const counterObj = {
+    val: 7,
+    bump: function (d) {
+      this.val += d;
+      return this.val;
+    },
+    makeReader: function () {
+      return () => this.val;
+    },
+  };
+  const bumped = counterObj.bump(3);
+  const arrowThis = counterObj.makeReader()();
+
+  function addToThis(x, y) {
+    return this.base + x + y;
+  }
+  const callRes = addToThis.call({ base: 100 }, 2, 3);
+  const applyRes = addToThis.apply({ base: 200 }, [4, 5]);
+  const boundFn = addToThis.bind({ base: 300 }, 6);
+  const bindRes = boundFn(7);
+
+  const evalObj = { count: 1 };
+  function sideEffect() {
+    evalObj.count = 10;
+    return 2;
+  }
+  evalObj.count += sideEffect();
+
+  return [
+    c1, c2, c3, c4,
+    p1, p2,
+    f === g,
+    f === h,
+    typeof f,
+    f.tag,
+    f(1),
+    f(1, 2, 3, 4),
+    capturedObj.v,
+    capturedArr.length,
+    doubled,
+    shadow,
+    innerShadow,
+    isEven(8),
+    isOdd(7),
+    bumped,
+    arrowThis,
+    callRes,
+    applyRes,
+    bindRes,
+    evalObj.count,
+  ].join("|");
+"#;
+
+    let tsx = format!(
+        "import {{ useState }} from \"react\";\nfunction probe() {{\n{body}\n}}\nexport default function M53Probe() {{\n  const [out] = useState(() => probe());\n  return <text>{{out}}</text>;\n}}\n"
+    );
+
+    let node_check = std::process::Command::new("node")
+        .args(["-e", &format!("console.log((function(){{\n{body}\n}})())")])
+        .output()
+        .expect("run node differential comparison");
+    assert!(node_check.status.success());
+    let node_expected = String::from_utf8_lossy(&node_check.stdout)
+        .trim()
+        .to_string();
+
+    let heap_ir =
+        compile_tsx_with_semantics(&tsx, JsSemanticsMode::Heap).expect("compile M5.3 heap TSX");
+
+    let dir = std::env::temp_dir().join(format!(
+        "pn_m53_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let crates_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .unwrap();
+
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "Home".into(),
+            aot_ir: Some(heap_ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &dir,
+        &crates_dir,
+    )
+    .expect("emit M5.3 heap crate");
+
+    let toml = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    assert!(toml.contains("pingnative-js-runtime"));
+    assert!(!toml.contains("pingnative-compiler"));
+
+    std::fs::create_dir_all(dir.join("src/bin")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!("{toml}\n[[bin]]\nname = \"m53_probe\"\npath = \"src/bin/m53_probe.rs\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/bin/m53_probe.rs"),
+        r#"use pingnative_renderer::PingEngine;
+use pingnative_runtime::{NativeApp, RenderNode};
+fn collect_texts(n: &RenderNode, out: &mut Vec<String>) {
+    if let Some(t) = &n.text { if !t.is_empty() { out.push(t.clone()); } }
+    for c in &n.children { collect_texts(c, out); }
+}
+fn main() {
+    let mut engine = PingEngine::new(pingnative_app_aot::PingNativeMobileApp::new(), 800.0, 600.0);
+    let _ = engine.step_frame(16.67, 16);
+    let mut texts = Vec::new();
+    collect_texts(engine.host.tree(), &mut texts);
+    println!("{}", texts.join("\n"));
+}
+"#,
+    )
+    .unwrap();
+
+    let build = std::process::Command::new("cargo")
+        .args(["build", "--offline", "--bin", "m53_probe"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "m53_probe build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let exe_name = if cfg!(target_os = "windows") {
+        "m53_probe.exe"
+    } else {
+        "m53_probe"
+    };
+    let out = std::process::Command::new(dir.join("target/debug").join(exe_name))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let native_actual = stdout.lines().last().unwrap_or("");
+    assert_eq!(native_actual, node_expected);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

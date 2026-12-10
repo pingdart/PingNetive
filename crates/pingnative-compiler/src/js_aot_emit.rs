@@ -393,6 +393,7 @@ fn emit_js_stmt_rust(stmt: &JsStmt, indent: usize, in_loop: bool) -> String {
             ),
             None => format!("{pad}return (StateValue::Null, __ping_js_get(&__env, \"this\"));\n"),
         },
+        JsStmt::FnDecl { .. } => String::new(),
         JsStmt::Break => {
             if in_loop {
                 format!("{pad}break '__pn_loop;\n")

@@ -8,7 +8,6 @@
   "I3b_int_float_equal": "M5",
   "I4_undefined_vs_null": "M5",
   "I8_key_order": "M5",
-  "I7a_closure_factory": "M5",
   "C1_map_object_keys": "M5",
   "C2_set_object_values": "M5",
   "C3_map_key_types": "M5",

@@ -64,6 +64,7 @@ pub struct JsFuncIr {
     pub body: Vec<JsStmt>,
     pub captures: Vec<(String, StateValue)>,
     pub is_async: bool,
+    pub is_arrow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +130,10 @@ pub enum JsStmt {
     Throw(JsExpr),
     Return(Option<JsExpr>),
     Block(Vec<JsStmt>),
+    FnDecl {
+        name: String,
+        fn_id: usize,
+    },
     Break,
     Continue,
 }
@@ -3944,6 +3949,7 @@ impl<'a> JsParser<'a> {
             body: Vec::new(),
             captures: Vec::new(),
             is_async,
+            is_arrow: false,
         });
         let mut inner_fns = local_fns.clone();
         if !name.is_empty() {
@@ -4059,6 +4065,7 @@ impl<'a> JsParser<'a> {
                             body,
                             captures,
                             is_async: is_method_async && mname != "constructor",
+                            is_arrow: false,
                         });
                         if mname == "constructor" {
                             cdef.ctor_fn = Some(id);
@@ -4164,7 +4171,11 @@ impl<'a> JsParser<'a> {
                 stmt_async,
             ) {
                 if !fname.is_empty() {
-                    local_fns.insert(fname, fid);
+                    local_fns.insert(fname.clone(), fid);
+                    return Ok(Some(JsStmt::FnDecl {
+                        name: fname,
+                        fn_id: fid,
+                    }));
                 }
             }
             return Ok(None);
@@ -4722,6 +4733,22 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
+        if self.eat_kind(&JsTokKind::PlusPlus) {
+            let target = self.parse_postfix(bundle, local_fns, env_consts, local_classes)?;
+            return Ok(JsExpr::Assign {
+                target: Box::new(target),
+                op: JsAssignOp::Add,
+                value: Box::new(JsExpr::Lit(StateValue::Int(1))),
+            });
+        }
+        if self.eat_kind(&JsTokKind::MinusMinus) {
+            let target = self.parse_postfix(bundle, local_fns, env_consts, local_classes)?;
+            return Ok(JsExpr::Assign {
+                target: Box::new(target),
+                op: JsAssignOp::Sub,
+                value: Box::new(JsExpr::Lit(StateValue::Int(1))),
+            });
+        }
         let mut ops: Vec<u8> = Vec::new();
         loop {
             if self.eat_kind(&JsTokKind::Bang) {
@@ -4925,6 +4952,7 @@ impl<'a> JsParser<'a> {
                     body: Vec::new(),
                     captures: Vec::new(),
                     is_async: is_fn_async,
+                    is_arrow: false,
                 });
                 let mut fn_local = local_fns.clone();
                 if !opt_name.is_empty() {
@@ -5133,6 +5161,7 @@ impl<'a> JsParser<'a> {
                                 body,
                                 captures,
                                 is_async: is_obj_method_async,
+                                is_arrow: false,
                             });
                             entries.push(JsObjItem::Prop {
                                 key,
@@ -5225,6 +5254,7 @@ impl<'a> JsParser<'a> {
             body,
             captures,
             is_async,
+            is_arrow: true,
         });
         Ok(JsExpr::FnRef(fid))
     }
@@ -5520,7 +5550,7 @@ fn collect_stmt_vars(stmt: &JsStmt, out: &mut HashSet<String>) {
                 collect_expr_vars(e, out);
             }
         }
-        JsStmt::Break | JsStmt::Continue => {}
+        JsStmt::FnDecl { .. } | JsStmt::Break | JsStmt::Continue => {}
     }
 }
 
@@ -7222,6 +7252,7 @@ fn exec_block(
                 };
                 return Ok(ControlFlow::Return(val));
             }
+            JsStmt::FnDecl { .. } => {}
             JsStmt::Break => return Ok(ControlFlow::Break),
             JsStmt::Continue => return Ok(ControlFlow::Continue),
         }
