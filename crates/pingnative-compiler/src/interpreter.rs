@@ -1081,7 +1081,10 @@ fn eval_expr_env(expr: &ExprIr, state: &StateStore, env: &mut EvalEnv) -> StateV
                     pingnative_runtime::web_apis::js_math_call(&other["Math.".len()..], &eval_args)
                 }
                 other if other.starts_with("Object.") => {
-                    pingnative_runtime::web_apis::js_object_call(&other["Object.".len()..], &eval_args)
+                    pingnative_runtime::web_apis::js_object_call(
+                        &other["Object.".len()..],
+                        &eval_args,
+                    )
                 }
                 _ => StateValue::Null,
             }

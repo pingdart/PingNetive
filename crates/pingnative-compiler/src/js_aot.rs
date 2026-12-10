@@ -643,9 +643,12 @@ impl JsCompilerSession {
             {
                 break;
             }
-            if let Ok(val) =
-                eval_top_expr_frozen_res(&expr, &mut self.bundle, &state.env_consts, &state.local_fns)
-            {
+            if let Ok(val) = eval_top_expr_frozen_res(
+                &expr,
+                &mut self.bundle,
+                &state.env_consts,
+                &state.local_fns,
+            ) {
                 state.env_consts.insert(name.clone(), val.clone());
                 if is_export {
                     if let Some(fid) = decode_fn_val(&val) {
@@ -676,7 +679,9 @@ impl JsCompilerSession {
                 ) {
                     let _ = pingnative_runtime::browser::aot_browser_set_prop(&ov, &prop, &val);
                     if let Some(fid) = decode_fn_val(&ov) {
-                        self.bundle.fn_props.insert((fid, prop.clone()), val.clone());
+                        self.bundle
+                            .fn_props
+                            .insert((fid, prop.clone()), val.clone());
                     }
                     state.env_consts.insert(format!("{lhs}.{prop}"), val);
                 }
@@ -1534,12 +1539,12 @@ impl JsCompilerSession {
                             &state.env_consts,
                             &state.local_classes,
                         ) {
-                            let eff_owner_val = state
-                                .env_consts
-                                .get(&lhs)
-                                .cloned()
-                                .or_else(|| state.local_fns.get(&lhs).map(|&id| encode_fn_val(id)));
-                            if let Some(owner_fid) = eff_owner_val.as_ref().and_then(decode_fn_val) {
+                            let eff_owner_val =
+                                state.env_consts.get(&lhs).cloned().or_else(|| {
+                                    state.local_fns.get(&lhs).map(|&id| encode_fn_val(id))
+                                });
+                            if let Some(owner_fid) = eff_owner_val.as_ref().and_then(decode_fn_val)
+                            {
                                 let prop_tgt = match &rhs_expr {
                                     JsExpr::FnRef(fid) => Some(JsExportTarget::Function(*fid)),
                                     JsExpr::Var(v) => state
@@ -1579,7 +1584,9 @@ impl JsCompilerSession {
                                             );
                                         }
                                         JsExportTarget::Const(v) => {
-                                            state.env_consts.insert(format!("{lhs}.{prop}"), v.clone());
+                                            state
+                                                .env_consts
+                                                .insert(format!("{lhs}.{prop}"), v.clone());
                                             self.bundle
                                                 .fn_props
                                                 .insert((owner_fid, prop.clone()), v.clone());
@@ -1596,16 +1603,25 @@ impl JsCompilerSession {
                                         .or_default()
                                         .insert(prop.clone(), tgt);
                                 } else if state.pending_prop_assigns.len() < 128 {
-                                    state.pending_prop_assigns.push((lhs.clone(), prop.clone(), rhs_expr.clone()));
+                                    state.pending_prop_assigns.push((
+                                        lhs.clone(),
+                                        prop.clone(),
+                                        rhs_expr.clone(),
+                                    ));
                                 }
                             } else if state.pending_prop_assigns.len() < 128 {
-                                state.pending_prop_assigns.push((lhs.clone(), prop.clone(), rhs_expr.clone()));
+                                state.pending_prop_assigns.push((
+                                    lhs.clone(),
+                                    prop.clone(),
+                                    rhs_expr.clone(),
+                                ));
                             }
                             match rhs_expr {
                                 JsExpr::FnRef(fid) => {
-                                    state
-                                        .exports
-                                        .insert(format!("{lhs}.{prop}"), JsExportTarget::Function(fid));
+                                    state.exports.insert(
+                                        format!("{lhs}.{prop}"),
+                                        JsExportTarget::Function(fid),
+                                    );
                                 }
                                 JsExpr::Var(ref v) => {
                                     if let Some(&fid) = state.local_fns.get(v) {
@@ -1620,7 +1636,10 @@ impl JsCompilerSession {
                         }
                         p.skip_semi();
                         continue;
-                    } else if lhs != "exports" && lhs != "module" && state.pending_prop_assigns.len() < 128 {
+                    } else if lhs != "exports"
+                        && lhs != "module"
+                        && state.pending_prop_assigns.len() < 128
+                    {
                         p.bump();
                         p.bump();
                         let prop = p.try_ident().unwrap_or_default();
@@ -5154,6 +5173,7 @@ impl<'a> JsParser<'a> {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_arrow_body(
         &mut self,
         params: Vec<JsParam>,
@@ -6338,7 +6358,8 @@ fn invoke_callable_val(
                 "Promise.race" => {
                     let items = args.first().map(|v| v.items().to_vec()).unwrap_or_default();
                     let first = items.into_iter().next().unwrap_or(StateValue::Null);
-                    if matches!(&first, StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Promise")) {
+                    if matches!(&first, StateValue::Object(m) if m.get("__type").is_some_and(|t| t.display() == "Promise"))
+                    {
                         first
                     } else {
                         make_resolved_promise(first)
@@ -7815,7 +7836,14 @@ fn eval_js_expr_inner(
                     }
                     if matches!(
                         prop.as_str(),
-                        "keys" | "values" | "entries" | "assign" | "hasOwn" | "freeze" | "getPrototypeOf" | "fromEntries"
+                        "keys"
+                            | "values"
+                            | "entries"
+                            | "assign"
+                            | "hasOwn"
+                            | "freeze"
+                            | "getPrototypeOf"
+                            | "fromEntries"
                     ) {
                         return Ok(StateValue::Text(format!("__pn_builtin:Object.{prop}")));
                     }
@@ -7948,8 +7976,10 @@ fn eval_js_expr_inner(
                     StateValue::Null => StateValue::Null,
                 });
             }
-            if matches!(prop.as_str(), "valueOf" | "toString" | "hasOwnProperty" | "propertyIsEnumerable")
-                && matches!(&tgt, StateValue::Object(m) if !m.contains_key(prop))
+            if matches!(
+                prop.as_str(),
+                "valueOf" | "toString" | "hasOwnProperty" | "propertyIsEnumerable"
+            ) && matches!(&tgt, StateValue::Object(m) if !m.contains_key(prop))
                 && is_js_date_object(&tgt).is_none()
             {
                 return Ok(StateValue::Text(format!("__pn_builtin:Object.{prop}")));
@@ -8330,8 +8360,7 @@ fn eval_js_call(
             if let Some(f) = bundle.functions.get(*fid) {
                 if !f.name.is_empty() && !f.name.starts_with('<') {
                     if let Some(v) = frame.get_var(&f.name) {
-                        if decode_fn_val_scope(&v)
-                            .is_none_or(|(vf, vs)| vf != *fid || vs.is_some())
+                        if decode_fn_val_scope(&v).is_none_or(|(vf, vs)| vf != *fid || vs.is_some())
                         {
                             return invoke_callable_val(
                                 bundle,

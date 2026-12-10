@@ -1777,20 +1777,37 @@ impl<A: NativeApp> PingEngine<A> {
                     if let Some(pf) = prev_dom_focus {
                         if pf != pingnative_runtime::dom::BODY_ID {
                             let mut bi = std::collections::BTreeMap::new();
-                            bi.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(false));
-                            let (_, d1) = self.host.dispatch_browser_event(pf, "FocusEvent", "blur", bi);
+                            bi.insert(
+                                "bubbles".into(),
+                                pingnative_runtime::StateValue::Bool(false),
+                            );
+                            let (_, d1) =
+                                self.host
+                                    .dispatch_browser_event(pf, "FocusEvent", "blur", bi);
                             let mut foi = std::collections::BTreeMap::new();
-                            foi.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(true));
-                            let (_, d2) = self.host.dispatch_browser_event(pf, "FocusEvent", "focusout", foi);
+                            foi.insert(
+                                "bubbles".into(),
+                                pingnative_runtime::StateValue::Bool(true),
+                            );
+                            let (_, d2) =
+                                self.host
+                                    .dispatch_browser_event(pf, "FocusEvent", "focusout", foi);
                             dom_dirty |= d1 | d2;
                         }
                     }
                     let mut fi = std::collections::BTreeMap::new();
-                    fi.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(false));
-                    let (_, d1) = self.host.dispatch_browser_event(eid, "FocusEvent", "focus", fi);
+                    fi.insert(
+                        "bubbles".into(),
+                        pingnative_runtime::StateValue::Bool(false),
+                    );
+                    let (_, d1) = self
+                        .host
+                        .dispatch_browser_event(eid, "FocusEvent", "focus", fi);
                     let mut fii = std::collections::BTreeMap::new();
                     fii.insert("bubbles".into(), pingnative_runtime::StateValue::Bool(true));
-                    let (_, d2) = self.host.dispatch_browser_event(eid, "FocusEvent", "focusin", fii);
+                    let (_, d2) =
+                        self.host
+                            .dispatch_browser_event(eid, "FocusEvent", "focusin", fii);
                     dom_dirty |= d1 | d2;
                 }
             }
