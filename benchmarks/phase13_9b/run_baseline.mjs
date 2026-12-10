@@ -33,6 +33,8 @@ const args = process.argv.slice(2);
 const writeXfail = args.includes("--write-xfail");
 const onlyArg = args.find((a) => a.startsWith("--only="));
 const only = onlyArg ? new Set(onlyArg.slice("--only=".length).split(",")) : null;
+const jsSemanticsArg = args.find((a) => a.startsWith("--js-semantics="));
+const jsSemantics = jsSemanticsArg ? jsSemanticsArg.slice("--js-semantics=".length) : null;
 
 if (!fs.existsSync(WORKER)) {
   console.error(`Missing AOT worker: ${WORKER}\nBuild: cargo build --release --manifest-path benchmarks/phase13_6/aot_worker/Cargo.toml`);
@@ -74,6 +76,7 @@ function runCase(c, tmp) {
   fs.writeFileSync(pagePath, pageFor(c));
   const argv = [pagePath];
   if (c.actions) argv.push(`--actions=${c.actions}`);
+  if (jsSemantics) argv.push(`--js-semantics=${jsSemantics}`);
   const t0 = Date.now();
   const res = spawnSync(WORKER, argv, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   const wallMs = Date.now() - t0;
@@ -138,11 +141,13 @@ if (!only) {
     platform: `${process.platform}-${process.arch}`,
     node: process.version,
     worker: path.relative(ROOT, WORKER),
+    jsSemantics: jsSemantics ?? "legacy",
     summary, results,
   };
-  const out = path.join(DIR, `baseline_results_${process.platform}.json`);
+  const suffix = jsSemantics === "heap" ? "_heap" : "";
+  const out = path.join(DIR, `baseline_results${suffix}_${process.platform}.json`);
   fs.writeFileSync(out, JSON.stringify(report, null, 2) + "\n");
   console.log(`Wrote ${out}`);
 }
 
-process.exit(!writeXfail && (summary.REGRESSION > 0 || summary.XPASS > 0) ? 1 : 0);
+process.exit(!writeXfail && (summary.REGRESSION > 0 || (jsSemantics !== "heap" && summary.XPASS > 0)) ? 1 : 0);

@@ -1,4 +1,7 @@
-use pingnative_compiler::{compile_tsx_file_for_target, emit_full_app_crate, AppRouteCodegen};
+use pingnative_compiler::{
+    compile_tsx_file_for_target_with_semantics, emit_full_app_crate, AppRouteCodegen,
+    JsSemanticsMode,
+};
 use pingnative_runtime::CompileTarget;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,9 +61,24 @@ fn main() {
     let actions_batch = args
         .iter()
         .find_map(|a| a.strip_prefix("--actions-batch="));
+    let js_semantics = match args.iter().find_map(|a| a.strip_prefix("--js-semantics=")) {
+        None | Some("legacy") => JsSemanticsMode::Legacy,
+        Some("heap") => JsSemanticsMode::Heap,
+        Some(other) => {
+            println!(
+                "{{\"ok\":false,\"stage\":\"cli\",\"errorCode\":\"INVALID_SEMANTICS\",\"errorMsg\":{}}}",
+                json_esc(&format!("Unknown --js-semantics={other} (expected legacy|heap)"))
+            );
+            std::process::exit(2);
+        }
+    };
 
     let t0 = Instant::now();
-    let ir = match compile_tsx_file_for_target(&page_path, target_os_from_host()) {
+    let ir = match compile_tsx_file_for_target_with_semantics(
+        &page_path,
+        target_os_from_host(),
+        js_semantics,
+    ) {
         Ok(ir) => ir,
         Err(e) => {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -113,7 +131,9 @@ fn main() {
         let _ = fs::write("/tmp/pn_aot_lib_dump.rs", &lib_src);
     }
     // Production evaluator exclusion checks
-    let boundary_clean = !manifest.contains("pingnative-compiler")
+    let runtime_allowed = js_semantics == JsSemanticsMode::Heap || !manifest.contains("pingnative-js-runtime");
+    let boundary_clean = runtime_allowed
+        && !manifest.contains("pingnative-compiler")
         && !lib_src.contains("IrNativeApp")
         && !lib_src.contains("eval_compiled_js_fn")
         && !lib_src.contains("eval_js_fn_in_frame")

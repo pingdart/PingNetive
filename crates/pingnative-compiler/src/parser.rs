@@ -16,21 +16,28 @@ use crate::adapters::{
 };
 use crate::ir::{
     offset_expr_slots, ArrayItemIr, ArrayMethodKind, BinOp, ComponentIr, EffectIr, EventHandlerIr,
-    ExprIr, HandlerActionIr, JsxNodeIr, JsxRepeatIr, JsxVirtualIr, LodashOpKind, ObjectEntryIr,
-    RefHookIr, RouterPropKind, StateHookIr, StringMethodKind, TextSegmentIr,
+    ExprIr, HandlerActionIr, JsSemanticsMode, JsxNodeIr, JsxRepeatIr, JsxVirtualIr, LodashOpKind,
+    ObjectEntryIr, RefHookIr, RouterPropKind, StateHookIr, StringMethodKind, TextSegmentIr,
 };
 use crate::js_aot::{JsCompilerSession, JsExportTarget};
 use crate::lexer::{tokenize, CompileError, Token, TokenKind};
 
 pub fn compile_tsx(src: &str) -> Result<ComponentIr, CompileError> {
-    compile_tsx_impl(src, None, None)
+    compile_tsx_impl(src, None, None, JsSemanticsMode::Legacy)
+}
+
+pub fn compile_tsx_with_semantics(
+    src: &str,
+    js_semantics: JsSemanticsMode,
+) -> Result<ComponentIr, CompileError> {
+    compile_tsx_impl(src, None, None, js_semantics)
 }
 
 pub fn compile_tsx_for_target(
     src: &str,
     target: CompileTarget,
 ) -> Result<ComponentIr, CompileError> {
-    let mut ir = compile_tsx_impl(src, Some(target), None)?;
+    let mut ir = compile_tsx_impl(src, Some(target), None, JsSemanticsMode::Legacy)?;
     optimize_ir_for_target(&mut ir, target);
     Ok(ir)
 }
@@ -43,12 +50,20 @@ pub fn compile_tsx_file(entry_file: &Path) -> Result<ComponentIr, CompileError> 
         line: 1,
         col: 1,
     })?;
-    compile_tsx_impl(&src, None, Some(entry_file))
+    compile_tsx_impl(&src, None, Some(entry_file), JsSemanticsMode::Legacy)
 }
 
 pub fn compile_tsx_file_for_target(
     entry_file: &Path,
     target: CompileTarget,
+) -> Result<ComponentIr, CompileError> {
+    compile_tsx_file_for_target_with_semantics(entry_file, target, JsSemanticsMode::Legacy)
+}
+
+pub fn compile_tsx_file_for_target_with_semantics(
+    entry_file: &Path,
+    target: CompileTarget,
+    js_semantics: JsSemanticsMode,
 ) -> Result<ComponentIr, CompileError> {
     let src = fs::read_to_string(entry_file).map_err(|e| CompileError {
         code: "PING-E0003".into(),
@@ -57,7 +72,7 @@ pub fn compile_tsx_file_for_target(
         line: 1,
         col: 1,
     })?;
-    let mut ir = compile_tsx_impl(&src, Some(target), Some(entry_file))?;
+    let mut ir = compile_tsx_impl(&src, Some(target), Some(entry_file), js_semantics)?;
     optimize_ir_for_target(&mut ir, target);
     Ok(ir)
 }
@@ -98,6 +113,7 @@ fn compile_tsx_impl(
     src: &str,
     target: Option<CompileTarget>,
     entry_file: Option<&Path>,
+    js_semantics: JsSemanticsMode,
 ) -> Result<ComponentIr, CompileError> {
     let mut imports = LoadedImports::default();
     if let Some(path) = entry_file {
@@ -151,12 +167,14 @@ fn compile_tsx_impl(
         next_event_id: 1,
         parse_depth: 0,
     };
-    parser.parse_module().map_err(|mut e| {
+    let mut ir = parser.parse_module().map_err(|mut e| {
         if e.file.is_none() {
             e.file = file_path;
         }
         e
-    })
+    })?;
+    ir.js_semantics = js_semantics;
+    Ok(ir)
 }
 
 #[derive(Debug, Clone)]
@@ -499,6 +517,7 @@ impl<'a> Parser<'a> {
             effects: self.effects.clone(),
             events: self.events.clone(),
             js_bundle: self.js_session.bundle.clone(),
+            js_semantics: JsSemanticsMode::Legacy,
             root,
         })
     }

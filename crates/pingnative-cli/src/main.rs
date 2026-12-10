@@ -26,7 +26,8 @@ use icon_gen::{
     sync_macos_icns, sync_windows_icon,
 };
 use pingnative_compiler::{
-    compile_tsx_file_for_target, emit_full_app_crate, extract_safe_area_from_tsx, AppRouteCodegen,
+    compile_tsx_file_for_target_with_semantics, emit_full_app_crate, extract_safe_area_from_tsx,
+    AppRouteCodegen, JsSemanticsMode,
 };
 use pingnative_router::scan_app_dir;
 use pingnative_runtime::{get_module_capabilities, is_method_implemented, CompileTarget};
@@ -82,6 +83,16 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let skip_tc_flag = args.iter().any(|a| a == "--skip-typecheck");
     if skip_tc_flag {
         env::set_var("PINGNATIVE_SKIP_TYPECHECK", "1");
+    }
+    if let Some(mode) = parse_js_semantics_flag(&args)? {
+        match mode.as_str() {
+            "legacy" | "heap" => env::set_var("PINGNATIVE_JS_SEMANTICS", &mode),
+            other => {
+                return Err(format!(
+                    "Unknown `--js-semantics` mode `{other}` (expected `legacy` or `heap`)."
+                ));
+            }
+        }
     }
 
     match cmd {
@@ -2829,16 +2840,33 @@ fn emit_app_from_dir(
         ));
     }
 
+    let js_semantics = match env::var("PINGNATIVE_JS_SEMANTICS").as_deref() {
+        Ok("heap") => JsSemanticsMode::Heap,
+        _ => JsSemanticsMode::Legacy,
+    };
     let mut routes = Vec::new();
     for entry in &manifest.routes {
         let src = fs::read_to_string(&entry.page_file).map_err(|e| e.to_string())?;
-        let aot_ir = compile_tsx_file_for_target(&entry.page_file, target).ok();
-        if let Err(err) = compile_tsx_file_for_target(&entry.page_file, target) {
-            term_log::log_warn(&format!(
-                "[PingNative] Warning compiling `{}`: {err}",
-                entry.page_file.display()
-            ));
-        }
+        let aot_ir = match compile_tsx_file_for_target_with_semantics(
+            &entry.page_file,
+            target,
+            js_semantics,
+        ) {
+            Ok(ir) => Some(ir),
+            Err(err) => {
+                if js_semantics == JsSemanticsMode::Heap {
+                    return Err(format!(
+                        "Failed compiling `{}` with --js-semantics=heap: {err}",
+                        entry.page_file.display()
+                    ));
+                }
+                term_log::log_warn(&format!(
+                    "[PingNative] Warning compiling `{}`: {err}",
+                    entry.page_file.display()
+                ));
+                None
+            }
+        };
         let system_bar = aot_ir
             .as_ref()
             .and_then(|ir| ir.root.system_bar.clone())
@@ -2886,7 +2914,7 @@ fn emit_app_from_dir(
 
     let navbar_file = app_dir.join("components").join("Navbar.tsx");
     let navbar_ir = if navbar_file.is_file() {
-        compile_tsx_file_for_target(&navbar_file, target).ok()
+        compile_tsx_file_for_target_with_semantics(&navbar_file, target, js_semantics).ok()
     } else {
         None
     };
@@ -3181,6 +3209,21 @@ pub fn find_file_named_with_ext(dir: &Path, ext: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn parse_js_semantics_flag(args: &[String]) -> Result<Option<String>, String> {
+    for (i, a) in args.iter().enumerate() {
+        if let Some(val) = a.strip_prefix("--js-semantics=") {
+            return Ok(Some(val.to_string()));
+        }
+        if a == "--js-semantics" {
+            let val = args.get(i + 1).ok_or_else(|| {
+                "Missing value after `--js-semantics` (expected `legacy` or `heap`)".to_string()
+            })?;
+            return Ok(Some(val.clone()));
+        }
+    }
+    Ok(None)
 }
 
 fn find_flag(args: &[String], name: &str) -> Result<Option<String>, String> {

@@ -1,10 +1,11 @@
 {
-  "generatedAt": "2026-12-10T08:21:33.171Z",
-  "commit": "11226da3db8bb538226c2865dff8b62b5df359d9",
+  "generatedAt": "2026-12-10T11:47:37.262Z",
+  "commit": "3a8de98fa0959dbefc1f4e1cae125cc76307e0ea",
   "dirty": true,
   "platform": "darwin-arm64",
   "node": "v26.13.1",
   "worker": "benchmarks/phase13_6/aot_worker/target/release/aot-worker-136",
+  "jsSemantics": "legacy",
   "summary": {
     "total": 29,
     "PASS": 6,
@@ -27,7 +28,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 3103,
+      "wallMs": 2973,
       "detail": null
     },
     {
@@ -42,7 +43,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2051,
+      "wallMs": 2067,
       "detail": null
     },
     {
@@ -57,7 +58,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2082,
+      "wallMs": 2057,
       "detail": null
     },
     {
@@ -72,7 +73,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2360,
+      "wallMs": 2153,
       "detail": null
     },
     {
@@ -87,7 +88,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2115,
+      "wallMs": 2307,
       "detail": null
     },
     {
@@ -102,7 +103,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2133,
+      "wallMs": 2088,
       "detail": null
     },
     {
@@ -117,7 +118,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 1984,
+      "wallMs": 2098,
       "detail": null
     },
     {
@@ -132,7 +133,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2348,
+      "wallMs": 2139,
       "detail": null
     },
     {
@@ -147,7 +148,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2110,
+      "wallMs": 2362,
       "detail": null
     },
     {
@@ -162,7 +163,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2154,
+      "wallMs": 2198,
       "detail": null
     },
     {
@@ -177,7 +178,7 @@
       "outcome": "NO_OUTPUT",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 1974,
+      "wallMs": 2081,
       "detail": null
     },
     {
@@ -192,7 +193,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2012,
+      "wallMs": 2111,
       "detail": null
     },
     {
@@ -207,7 +208,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2174,
+      "wallMs": 2144,
       "detail": null
     },
     {
@@ -222,7 +223,7 @@
       "outcome": "NO_OUTPUT",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2190,
+      "wallMs": 2115,
       "detail": null
     },
     {
@@ -237,7 +238,7 @@
       "outcome": "NO_OUTPUT",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2122,
+      "wallMs": 2206,
       "detail": null
     },
     {
@@ -252,7 +253,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2078,
+      "wallMs": 2229,
       "detail": null
     },
     {
@@ -267,7 +268,7 @@
       "outcome": "NO_OUTPUT",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 1981,
+      "wallMs": 2147,
       "detail": null
     },
     {
@@ -282,7 +283,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2168,
+      "wallMs": 2082,
       "detail": null
     },
     {
@@ -297,7 +298,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2079,
+      "wallMs": 2140,
       "detail": null
     },
     {
@@ -312,7 +313,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 3576,
+      "wallMs": 2225,
       "detail": null
     },
     {
@@ -327,7 +328,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 3317,
+      "wallMs": 2273,
       "detail": null
     },
     {
@@ -338,11 +339,11 @@
       "kind": "probe",
       "expectedSource": "node-live",
       "expected": "1e+21|0.000001|0.3333333333333333|123.456|0|1e-7|9007199254740992",
-      "actual": "1|0.000001|0.3333333333333333|123.456|0|1|55",
+      "actual": "1000000000000000000000|0.000001|0.3333333333333333|123.456|0|0.0000001|55",
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2437,
+      "wallMs": 2498,
       "detail": null
     },
     {
@@ -357,7 +358,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 2144,
+      "wallMs": 2164,
       "detail": null
     },
     {
@@ -372,7 +373,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 5760,
+      "wallMs": 2120,
       "detail": null
     },
     {
@@ -387,7 +388,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2406,
+      "wallMs": 2080,
       "detail": null
     },
     {
@@ -402,7 +403,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 1875,
+      "wallMs": 1952,
       "detail": null
     },
     {
@@ -417,7 +418,7 @@
       "outcome": "VALUE",
       "silent": false,
       "status": "PASS",
-      "wallMs": 2007,
+      "wallMs": 1873,
       "detail": null
     },
     {
@@ -432,7 +433,7 @@
       "outcome": "VALUE",
       "silent": true,
       "status": "XFAIL",
-      "wallMs": 1894,
+      "wallMs": 1904,
       "detail": null
     },
     {
@@ -447,7 +448,7 @@
       "outcome": "DIAGNOSTIC",
       "silent": false,
       "status": "XFAIL",
-      "wallMs": 8,
+      "wallMs": 9,
       "detail": "Unsupported statement `r` inside event handler"
     }
   ]

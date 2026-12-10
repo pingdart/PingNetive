@@ -441,6 +441,7 @@ fn emit_js_args_vec_rust(args: &[JsExpr]) -> String {
 
 fn emit_js_expr_rust(expr: &JsExpr) -> String {
     match expr {
+        JsExpr::Undefined => "StateValue::Null".into(),
         JsExpr::Lit(v) => match v {
             StateValue::Null => "StateValue::Null".into(),
             StateValue::Bool(b) => format!("StateValue::Bool({b})"),
@@ -589,8 +590,8 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                         JsBinOp::Mul => "*",
                         JsBinOp::Div => "/",
                         JsBinOp::Mod => "%",
-                        JsBinOp::Eq => "==",
-                        JsBinOp::NotEq => "!=",
+                        JsBinOp::Eq | JsBinOp::StrictEq => "==",
+                        JsBinOp::NotEq | JsBinOp::StrictNotEq => "!=",
                         JsBinOp::Lt => "<",
                         JsBinOp::LtEq => "<=",
                         JsBinOp::Gt => ">",

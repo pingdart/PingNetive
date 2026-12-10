@@ -179,6 +179,8 @@ pub enum JsBinOp {
     Pow,
     Eq,
     NotEq,
+    StrictEq,
+    StrictNotEq,
     Lt,
     LtEq,
     Gt,
@@ -198,6 +200,7 @@ pub enum JsBinOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsExpr {
+    Undefined,
     Lit(StateValue),
     Regex {
         pattern: String,
@@ -3445,6 +3448,19 @@ fn tokenize_js(src: &str, path: &Path) -> Result<Vec<JsTok>, CompileError> {
                 }
                 i += 1;
             }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let mut exp_i = i + 1;
+                if exp_i < bytes.len() && (bytes[exp_i] == b'+' || bytes[exp_i] == b'-') {
+                    exp_i += 1;
+                }
+                if exp_i < bytes.len() && bytes[exp_i].is_ascii_digit() {
+                    is_float = true;
+                    i = exp_i;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+            }
             let cleaned = src[start..i].replace('_', "");
             let val = cleaned.parse::<f64>().map_err(|_| CompileError {
                 code: "PING-E0002".into(),
@@ -4647,8 +4663,10 @@ impl<'a> JsParser<'a> {
             JsTokKind::Pipe => Some((JsBinOp::BitOr, 4, false)),
             JsTokKind::Caret => Some((JsBinOp::BitXor, 5, false)),
             JsTokKind::Amp => Some((JsBinOp::BitAnd, 6, false)),
-            JsTokKind::EqEq | JsTokKind::EqEqEq => Some((JsBinOp::Eq, 7, false)),
-            JsTokKind::NotEq | JsTokKind::NotEqEq => Some((JsBinOp::NotEq, 7, false)),
+            JsTokKind::EqEq => Some((JsBinOp::Eq, 7, false)),
+            JsTokKind::EqEqEq => Some((JsBinOp::StrictEq, 7, false)),
+            JsTokKind::NotEq => Some((JsBinOp::NotEq, 7, false)),
+            JsTokKind::NotEqEq => Some((JsBinOp::StrictNotEq, 7, false)),
             JsTokKind::Lt => Some((JsBinOp::Lt, 8, false)),
             JsTokKind::LtEq => Some((JsBinOp::LtEq, 8, false)),
             JsTokKind::Gt => Some((JsBinOp::Gt, 8, false)),
@@ -4876,9 +4894,8 @@ impl<'a> JsParser<'a> {
             }
             JsTokKind::Ident(id) if id == "true" => Ok(JsExpr::Lit(StateValue::Bool(true))),
             JsTokKind::Ident(id) if id == "false" => Ok(JsExpr::Lit(StateValue::Bool(false))),
-            JsTokKind::Ident(id) if id == "null" || id == "undefined" => {
-                Ok(JsExpr::Lit(StateValue::Null))
-            }
+            JsTokKind::Ident(id) if id == "null" => Ok(JsExpr::Lit(StateValue::Null)),
+            JsTokKind::Ident(id) if id == "undefined" => Ok(JsExpr::Undefined),
             JsTokKind::Ident(id) if id == "function" => {
                 let mut opt_name = String::new();
                 if let JsTokKind::Ident(_) = self.peek().kind {
@@ -5252,7 +5269,7 @@ impl<'a> JsParser<'a> {
 
 fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
     match expr {
-        JsExpr::Lit(_) | JsExpr::Regex { .. } | JsExpr::FnRef(_) => {}
+        JsExpr::Undefined | JsExpr::Lit(_) | JsExpr::Regex { .. } | JsExpr::FnRef(_) => {}
         JsExpr::Var(name) | JsExpr::PostfixUpdate { var: name, .. } => {
             out.insert(name.clone());
         }
@@ -7463,6 +7480,7 @@ fn eval_js_expr_inner(
     frame: &mut EvalFrame,
 ) -> Result<StateValue, StateValue> {
     match expr {
+        JsExpr::Undefined => Ok(StateValue::Null),
         JsExpr::Lit(v) => Ok(v.clone()),
         JsExpr::Regex { pattern, flags } => {
             let mut map = BTreeMap::new();
@@ -10118,8 +10136,8 @@ fn apply_js_binop(op: JsBinOp, l: &StateValue, r: &StateValue) -> StateValue {
             }
         }
         JsBinOp::Pow => StateValue::Float(l.as_f64().powf(r.as_f64())),
-        JsBinOp::Eq => StateValue::Bool(l == r),
-        JsBinOp::NotEq => StateValue::Bool(l != r),
+        JsBinOp::Eq | JsBinOp::StrictEq => StateValue::Bool(l == r),
+        JsBinOp::NotEq | JsBinOp::StrictNotEq => StateValue::Bool(l != r),
         JsBinOp::Lt => StateValue::Bool(
             if let (StateValue::Text(ls), StateValue::Text(rs)) = (l, r) {
                 ls < rs
@@ -11089,4 +11107,5 @@ fn __ping_js_call_method(__r: StateValue, prop: &str, __args: &[StateValue]) -> 
     out
 }
 
+include!("js_aot_heap.rs");
 include!("js_aot_emit.rs");

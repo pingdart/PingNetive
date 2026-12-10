@@ -746,3 +746,166 @@ pub fn probe_stress_gc() -> usize {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn m5_1_heap_primitives_compile_execute_and_audit_cleanly() {
+    use pingnative_compiler::{
+        compile_tsx_with_semantics, emit_full_app_crate, AppRouteCodegen, JsSemanticsMode,
+    };
+
+    let tsx = r#"
+import { useState } from "react";
+function probe() {
+  const u = undefined;
+  const negZero = -0;
+  return [
+    u === null,
+    typeof u,
+    typeof null,
+    1 === 1.0,
+    NaN === NaN,
+    Object.is(NaN, NaN),
+    Object.is(0, negZero),
+    "😀".length,
+    "😀".charCodeAt(0),
+    "😀".codePointAt(0),
+    String(1e21),
+    String(negZero),
+    String(1e-7),
+    Number("0x10"),
+    Number("12px"),
+    Number("  12  "),
+  ].join("|");
+}
+export default function M51Probe() {
+  const [out] = useState(() => probe());
+  return <text>{out}</text>;
+}
+"#;
+
+    let heap_ir =
+        compile_tsx_with_semantics(tsx, JsSemanticsMode::Heap).expect("compile M5.1 heap TSX");
+    let legacy_ir =
+        compile_tsx_with_semantics(tsx, JsSemanticsMode::Legacy).expect("compile M5.1 legacy TSX");
+
+    let dir = std::env::temp_dir().join(format!(
+        "pn_m51_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let heap_dir = dir.join("heap");
+    let legacy_dir = dir.join("legacy");
+    let crates_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .unwrap();
+
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "Home".into(),
+            aot_ir: Some(heap_ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &heap_dir,
+        &crates_dir,
+    )
+    .expect("emit heap crate");
+    emit_full_app_crate(
+        &[AppRouteCodegen {
+            route_path: "/".into(),
+            label: "Home".into(),
+            aot_ir: Some(legacy_ir),
+            system_bar: None,
+        }],
+        "",
+        None,
+        &legacy_dir,
+        &crates_dir,
+    )
+    .expect("emit legacy crate");
+
+    let heap_toml = std::fs::read_to_string(heap_dir.join("Cargo.toml")).unwrap();
+    let legacy_toml = std::fs::read_to_string(legacy_dir.join("Cargo.toml")).unwrap();
+    let heap_lib = std::fs::read_to_string(heap_dir.join("src/lib.rs")).unwrap();
+
+    assert!(heap_toml.contains("pingnative-js-runtime"));
+    assert!(!heap_toml.contains("pingnative-compiler"));
+    assert!(!legacy_toml.contains("pingnative-js-runtime"));
+    assert!(heap_lib.contains("pingnative_js_runtime::"));
+    assert!(!heap_lib.contains("IrNativeApp"));
+    assert!(!heap_lib.contains("eval_compiled_js_fn"));
+    assert!(!heap_lib.contains("eval_js_fn_in_frame"));
+
+    std::fs::create_dir_all(heap_dir.join("src/bin")).unwrap();
+    std::fs::write(
+        heap_dir.join("Cargo.toml"),
+        format!("{heap_toml}\n[[bin]]\nname = \"m51_probe\"\npath = \"src/bin/m51_probe.rs\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        heap_dir.join("src/bin/m51_probe.rs"),
+        r#"use pingnative_renderer::PingEngine;
+use pingnative_runtime::{NativeApp, RenderNode};
+fn collect_texts(n: &RenderNode, out: &mut Vec<String>) {
+    if let Some(t) = &n.text { if !t.is_empty() { out.push(t.clone()); } }
+    for c in &n.children { collect_texts(c, out); }
+}
+fn main() {
+    let mut engine = PingEngine::new(pingnative_app_aot::PingNativeMobileApp::new(), 800.0, 600.0);
+    let _ = engine.step_frame(16.67, 16);
+    let mut texts = Vec::new();
+    collect_texts(engine.host.tree(), &mut texts);
+    println!("{}", texts.join("\n"));
+}
+"#,
+    )
+    .unwrap();
+
+    let build = std::process::Command::new("cargo")
+        .args(["build", "--offline", "--bin", "m51_probe"])
+        .current_dir(&heap_dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "m51_probe build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let exe_name = if cfg!(target_os = "windows") {
+        "m51_probe.exe"
+    } else {
+        "m51_probe"
+    };
+    let out = std::process::Command::new(heap_dir.join("target/debug").join(exe_name))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert_eq!(
+        stdout.lines().last().unwrap_or(""),
+        "false|undefined|object|true|false|true|false|2|55357|128512|1e+21|0|1e-7|16|NaN|12"
+    );
+
+    // Verify unsupported M5.2+ construct fails explicitly with PING-E1310 (no silent fallback)
+    let unsupported_tsx = r#"
+import { useState } from "react";
+function probe() { const o = { a: 1 }; return String(o.a); }
+export default function U() { const [s] = useState(() => probe()); return <text>{s}</text>; }
+"#;
+    let unsupported_ir =
+        compile_tsx_with_semantics(unsupported_tsx, JsSemanticsMode::Heap).expect("IR parses");
+    let unsupported_err =
+        pingnative_compiler::js_aot::emit_rust_js_bundle_heap(&unsupported_ir.js_bundle)
+            .expect_err("M5.2+ object literal must fail explicitly in M5.1 heap mode");
+    assert!(
+        unsupported_err.contains("PING-E1310"),
+        "got: {unsupported_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
