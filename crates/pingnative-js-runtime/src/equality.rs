@@ -12,7 +12,7 @@
 //! `Object.is`. None of them is structural.
 
 use crate::value::{JsValue, PrimitiveHint};
-use crate::{handle::ObjRef, number::string_to_number};
+use crate::{handle::ObjectId, number::string_to_number};
 
 /// `===` (IsStrictlyEqual).
 pub fn strict_equals(a: &JsValue, b: &JsValue) -> bool {
@@ -56,8 +56,11 @@ pub fn same_value_zero(a: &JsValue, b: &JsValue) -> bool {
 /// exists; it must return a primitive (never `JsValue::Object`).
 pub trait ObjectCoercion {
     type Error;
-    fn to_primitive(&mut self, object: ObjRef, hint: PrimitiveHint)
-        -> Result<JsValue, Self::Error>;
+    fn to_primitive(
+        &mut self,
+        object: ObjectId,
+        hint: PrimitiveHint,
+    ) -> Result<JsValue, Self::Error>;
 }
 
 fn same_type(a: &JsValue, b: &JsValue) -> bool {
@@ -102,7 +105,7 @@ pub fn loose_equals<C: ObjectCoercion>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handle::SymbolId;
+    use crate::handle::{RealmId, SymbolId};
 
     fn n(x: f64) -> JsValue {
         JsValue::Number(x)
@@ -111,14 +114,14 @@ mod tests {
         JsValue::string(x)
     }
     fn obj(i: u32) -> JsValue {
-        JsValue::Object(ObjRef::new(i, 0))
+        JsValue::Object(ObjectId::new(RealmId::from_raw(0), i, 0))
     }
 
     /// Coercion stub: object 100 is `"1"`, object 101 is `1`, everything else is `"[object]"`.
     struct Stub;
     impl ObjectCoercion for Stub {
         type Error = ();
-        fn to_primitive(&mut self, o: ObjRef, _: PrimitiveHint) -> Result<JsValue, ()> {
+        fn to_primitive(&mut self, o: ObjectId, _: PrimitiveHint) -> Result<JsValue, ()> {
             Ok(match o.index() {
                 100 => JsValue::string("1"),
                 101 => JsValue::Number(1.0),
@@ -149,9 +152,17 @@ mod tests {
 
     #[test]
     fn a_stale_generation_is_a_different_object() {
-        let live = JsValue::Object(ObjRef::new(7, 1));
-        let reused = JsValue::Object(ObjRef::new(7, 2));
+        let realm = RealmId::from_raw(0);
+        let live = JsValue::Object(ObjectId::new(realm, 7, 1));
+        let reused = JsValue::Object(ObjectId::new(realm, 7, 2));
         assert!(!strict_equals(&live, &reused));
+    }
+
+    #[test]
+    fn the_same_index_in_another_realm_is_a_different_object() {
+        let a = JsValue::Object(ObjectId::new(RealmId::from_raw(1), 7, 1));
+        let b = JsValue::Object(ObjectId::new(RealmId::from_raw(2), 7, 1));
+        assert!(!strict_equals(&a, &b));
     }
 
     #[test]

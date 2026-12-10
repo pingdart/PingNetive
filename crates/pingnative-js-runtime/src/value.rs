@@ -1,6 +1,6 @@
 //! The JavaScript value model.
 
-use crate::handle::{ObjRef, SymbolId};
+use crate::handle::{ObjectId, SymbolId};
 use crate::number::{number_to_string, string_to_number};
 use crate::string::JsString;
 
@@ -23,7 +23,7 @@ pub enum JsValue {
     String(JsString),
     Symbol(SymbolId),
     /// Any object: ordinary objects, arrays, functions, collections, host objects.
-    Object(ObjRef),
+    Object(ObjectId),
 }
 
 /// The `hint` passed to `ToPrimitive`.
@@ -111,13 +111,18 @@ impl JsValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handle::RealmId;
+
+    fn oid(index: u32) -> ObjectId {
+        ObjectId::new(RealmId::from_raw(0), index, 0)
+    }
 
     #[test]
     fn undefined_and_null_are_distinct_values() {
         assert!(JsValue::Undefined.is_nullish() && JsValue::Null.is_nullish());
         assert_eq!(JsValue::Undefined.type_of_primitive(), Some("undefined"));
         assert_eq!(JsValue::Null.type_of_primitive(), Some("object"));
-        assert_eq!(JsValue::Object(ObjRef::new(0, 0)).type_of_primitive(), None);
+        assert_eq!(JsValue::Object(oid(0)).type_of_primitive(), None);
     }
 
     #[test]
@@ -128,7 +133,7 @@ mod tests {
         assert!(JsValue::Number(f64::INFINITY).to_boolean());
         assert!(!JsValue::string("").to_boolean());
         assert!(JsValue::string("0").to_boolean());
-        assert!(JsValue::Object(ObjRef::new(1, 0)).to_boolean());
+        assert!(JsValue::Object(oid(1)).to_boolean());
         assert!(!JsValue::Undefined.to_boolean() && !JsValue::Null.to_boolean());
     }
 
@@ -143,9 +148,7 @@ mod tests {
             Err(ConversionError::SymbolConversion)
         );
         assert_eq!(
-            JsValue::Object(ObjRef::new(0, 0))
-                .to_string_primitive()
-                .unwrap_err(),
+            JsValue::Object(oid(0)).to_string_primitive().unwrap_err(),
             ConversionError::ObjectRequiresToPrimitive
         );
         assert_eq!(
@@ -165,10 +168,11 @@ mod tests {
     }
 
     #[test]
-    fn value_is_sixteen_bytes_and_send_sync() {
+    fn value_is_compact_and_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<JsValue>();
-        assert_eq!(std::mem::size_of::<JsValue>(), 16);
-        assert_eq!(std::mem::size_of::<ObjRef>(), 8);
+        assert_send_sync::<ObjectId>();
+        assert_eq!(std::mem::size_of::<JsValue>(), 24);
+        assert_eq!(std::mem::size_of::<ObjectId>(), 16);
     }
 }

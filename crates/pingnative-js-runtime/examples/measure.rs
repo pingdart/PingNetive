@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use pingnative_js_runtime::number::{number_to_string, string_to_number};
-use pingnative_js_runtime::{strict_equals, JsString, JsValue, ObjRef};
+use pingnative_js_runtime::{strict_equals, JsString, JsValue, ObjectId};
 
 struct Counting;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
@@ -60,7 +60,7 @@ fn main() {
     println!("== sizes (bytes) ==");
     println!("JsValue            {}", std::mem::size_of::<JsValue>());
     println!("JsString (handle)  {}", std::mem::size_of::<JsString>());
-    println!("ObjRef             {}", std::mem::size_of::<ObjRef>());
+    println!("ObjectId          {}", std::mem::size_of::<ObjectId>());
     println!(
         "StateValue (current runtime, for contrast)  {}",
         std::mem::size_of::<pingnative_runtime::StateValue>()

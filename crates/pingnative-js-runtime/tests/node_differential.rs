@@ -12,8 +12,8 @@ use std::process::{Command, Stdio};
 
 use pingnative_js_runtime::number::{number_to_string, string_to_number, to_int32, to_uint32};
 use pingnative_js_runtime::{
-    loose_equals, same_value, same_value_zero, strict_equals, JsString, JsValue, ObjRef,
-    ObjectCoercion, PrimitiveHint,
+    loose_equals, same_value, same_value_zero, strict_equals, JsString, JsValue, ObjectCoercion,
+    ObjectId, PrimitiveHint,
 };
 
 fn hex_num(x: f64) -> String {
@@ -53,7 +53,7 @@ fn utf16(s: &str) -> Vec<u16> {
 struct NoObjects;
 impl ObjectCoercion for NoObjects {
     type Error = ();
-    fn to_primitive(&mut self, _: ObjRef, _: PrimitiveHint) -> Result<JsValue, ()> {
+    fn to_primitive(&mut self, _: ObjectId, _: PrimitiveHint) -> Result<JsValue, ()> {
         Err(())
     }
 }

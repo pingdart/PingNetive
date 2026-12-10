@@ -70,6 +70,24 @@ impl JsString {
         })
     }
 
+    /// Approximate heap bytes owned by this string's `Arc<Repr>` and backing buffer.
+    pub(crate) fn alloc_bytes(&self) -> usize {
+        let payload = match &*self.0 {
+            Repr::Ascii(s) => s.len(),
+            Repr::Wide(w) => w.len() * 2,
+        };
+        // 16 bytes ArcInner header (strong+weak), Repr wrapper, 16 bytes boxed slice alloc overhead.
+        16 + std::mem::size_of::<Repr>() + 16 + payload
+    }
+
+    /// Shared-allocation accounting: divides the `Arc` payload by `Arc::strong_count` so
+    /// uniquely owned strings charge 100% while N-way shared strings (e.g. repeated property keys)
+    /// charge `alloc_bytes / N` without N-fold overcounting.
+    pub(crate) fn shared_bytes_estimate(&self) -> usize {
+        let count = Arc::strong_count(&self.0).max(1);
+        self.alloc_bytes() / count
+    }
+
     /// Length in UTF-16 code units (`String.prototype.length`).
     pub fn len(&self) -> usize {
         match &*self.0 {
