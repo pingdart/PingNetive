@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const dotenv = req("dotenv"); console.log(dotenv.parse("PORT=8080").PORT);

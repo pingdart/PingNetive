@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const classNames = req("classnames"); console.log(String(classNames("a", { b: true, c: false })));

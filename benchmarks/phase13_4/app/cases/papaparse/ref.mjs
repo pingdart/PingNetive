@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const Papa = req("papaparse"); console.log(String(Papa.parse("a,b\n1,2").data[1][1]));

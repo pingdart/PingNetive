@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const w = req("wretch").default || req("wretch"); console.log(typeof w);

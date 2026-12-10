@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const matter = req("gray-matter"); console.log(matter("---\ntitle: hi\n---\nbody").data.title);

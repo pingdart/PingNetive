@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const Joi = req("joi"); const S = Joi.object({ a: Joi.string().min(2).required() }); console.log(String(!S.validate({ a: "ok" }).error));

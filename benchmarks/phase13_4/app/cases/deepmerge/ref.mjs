@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const deepmerge = req("deepmerge"); console.log(String(deepmerge({ a: 1 }, { b: 2 }).b));

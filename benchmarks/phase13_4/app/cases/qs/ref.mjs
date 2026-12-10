@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const qs = req("qs"); console.log(qs.stringify({ a: 1, b: "x" }));

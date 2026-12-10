@@ -1,0 +1,31 @@
+{
+  "generatedAt": "2026-12-10T02:04:38.816Z",
+  "platform": "win32-x64",
+  "nodeVersion": "v22.22.3",
+  "total": 100,
+  "tsValidCount": 100,
+  "aotCompiledCount": 59,
+  "binaryExecutedCount": 59,
+  "statusCounts": {
+    "Supported": 10,
+    "Partial": 25,
+    "WebOnly": 25,
+    "Unsupported": 40
+  },
+  "clusterCounts": {
+    "pass_direct_aot": 6,
+    "runtime_value_mismatch": 19,
+    "fetch_network_or_typeof": 2,
+    "compile_PING-E1301": 2,
+    "pass_web_dom_aot": 2,
+    "web_only_dom_or_hook": 23,
+    "compile_PING-E1000": 11,
+    "external_hook_mismatch": 4,
+    "compile_PING-E1000_web_only": 2,
+    "rustc_codegen_error": 24,
+    "proxy_runtime_or_unsupported": 1,
+    "pass_svg_adapter": 2,
+    "compile_TIMEOUT": 1,
+    "compile_PING-E1006": 1
+  }
+}

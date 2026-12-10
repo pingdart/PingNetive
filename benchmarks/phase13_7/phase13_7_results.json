@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-09T02:24:27.277Z",
+  "generatedAt": "2026-12-10T00:57:45.089Z",
   "platform": "win32-x64",
   "nodeVersion": "v22.22.3",
   "paritySummary": {
@@ -22,7 +22,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 5687.5,
+        "compileAndRunMs": 8002.15,
         "jsFns": 0,
         "probe": {
           "ok": true,
@@ -64,7 +64,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 1750.76,
+        "compileAndRunMs": 18038.49,
         "jsFns": 0,
         "probe": {
           "ok": true,
@@ -106,7 +106,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2829.58,
+        "compileAndRunMs": 17895.47,
         "jsFns": 2,
         "probe": {
           "ok": true,
@@ -148,7 +148,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2554.08,
+        "compileAndRunMs": 19594.53,
         "jsFns": 4,
         "probe": {
           "ok": true,
@@ -190,7 +190,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2062.08,
+        "compileAndRunMs": 3431.41,
         "jsFns": 6,
         "probe": {
           "ok": true,
@@ -232,7 +232,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2321.27,
+        "compileAndRunMs": 90734.99,
         "jsFns": 5,
         "probe": {
           "ok": true,
@@ -275,7 +275,7 @@
         "ok": true,
         "binaryExecuted": true,
         "evaluatorExcluded": true,
-        "compileAndRunMs": 2190.24,
+        "compileAndRunMs": 9040.48,
         "jsFns": 0,
         "probe": {
           "ok": true,
@@ -330,10 +330,15 @@
       "worker": {
         "ok": false,
         "stage": "rustc",
-        "compileMs": 621.9,
+        "compileMs": 2925.02,
         "jsFns": 1,
         "errorCode": "error: PING-E1301: `alert` is not yet implemented for native AOT lowering",
-        "stderr": "     Locking 4 packages to highest compatible versions\n   Compiling pingnative-app-aot v0.1.0 (C:\\Users\\malle\\AppData\\Local\\Temp\\pn_aot_136_3276_1796782735351586500)\nerror: PING-E1301: `alert` is not yet implemented for native AOT lowering\n   --> src\\lib.rs:317:21\n    |\n317 |     { let __ret = { compile_error!(\"PING-E1301: `alert` is not yet implemented for native AOT lowering\"); StateValue::Null }; retur...\n    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror: could not compile `pingnative-app-aot` (lib) due to 1 previous error\n"
+        "compilerExitCode": 101,
+        "generatedSourcePath": "C:\\Users\\malle\\AppData\\Local\\Temp\\pn_aot_136_236_1796864147751798200\\src/lib.rs",
+        "stderrPath": "C:\\Users\\malle\\AppData\\Local\\Temp\\pn_aot_136_236_1796864147751798200\\rustc.stderr",
+        "stdoutPath": "C:\\Users\\malle\\AppData\\Local\\Temp\\pn_aot_136_236_1796864147751798200\\rustc.stdout",
+        "stderr": "     Locking 4 packages to highest compatible versions\n    Blocking waiting for file lock on build directory\n   Compiling pingnative-app-aot v0.1.0 (C:\\Users\\malle\\AppData\\Local\\Temp\\pn_aot_136_236_1796864147751798200)\nerror: PING-E1301: `alert` is not yet implemented for native AOT lowering\n    --> src\\lib.rs:1132:25\n     |\n1132 | ...   { let __ret = { compile_error!(\"PING-E1301: `alert` is not yet implemented for native AOT lowering\"); StateValue::Null }; re...\n     |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\nerror: could not compile `pingnative-app-aot` (lib) due to 1 previous error\n",
+        "stdout": ""
       },
       "passed": true
     }
@@ -437,7 +442,7 @@
       "errorCode": null,
       "texts": [
         "Home",
-        "Select:object"
+        "Select:function"
       ],
       "stage": "binary_executed"
     },

@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const s = req("semver"); console.log(String(s.gt("2.0.0", "1.5.0")));

@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const XLSX = req("xlsx"); const ws = XLSX.utils.aoa_to_sheet([[1,2]]); console.log(String(ws.A1.v));

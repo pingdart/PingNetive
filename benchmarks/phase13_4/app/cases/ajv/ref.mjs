@@ -1,0 +1,1 @@
+import { createRequire } from "module"; const req = createRequire("E:/Ravindra Projucts/PingNetive/benchmarks/phase13_4/package.json"); const Ajv = req("ajv"); const ajv = new Ajv(); const v = ajv.compile({ type: "object", properties: { a: { type: "number" } }, required: ["a"] }); console.log(String(v({ a: 1 })));

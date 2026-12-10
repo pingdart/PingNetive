@@ -1,0 +1,1 @@
+import { createMachine, createActor } from "xstate"; const m = createMachine({ initial: "idle", states: { idle: { on: { GO: "done" } }, done: {} } }); const a = createActor(m).start(); a.send({ type: "GO" }); console.log(String(a.getSnapshot().value));
