@@ -35,6 +35,7 @@ struct HeapScopeChain {
     frames: Vec<HeapScopeFrame>,
     classes: std::sync::Arc<BTreeMap<String, JsClassDef>>,
     super_class: Option<String>,
+    live_globals: std::sync::Arc<HashSet<String>>,
 }
 
 impl HeapScopeChain {
@@ -148,7 +149,57 @@ fn collect_pattern_names(pat: &JsPattern, frame: &mut HeapScopeFrame) {
     }
 }
 
+fn collect_assigned_vars_stmts(stmts: &[JsStmt], out: &mut HashSet<String>) {
+    for st in stmts {
+        match st {
+            JsStmt::Assign {
+                target: JsAssignTarget::Var(v),
+                ..
+            } => {
+                out.insert(v.clone());
+            }
+            JsStmt::If { then_body, else_body, .. } => {
+                collect_assigned_vars_stmts(then_body, out);
+                collect_assigned_vars_stmts(else_body, out);
+            }
+            JsStmt::While { body, .. }
+            | JsStmt::DoWhile { body, .. }
+            | JsStmt::For { body, .. }
+            | JsStmt::ForOf { body, .. }
+            | JsStmt::ForIn { body, .. }
+            | JsStmt::Block(body) => collect_assigned_vars_stmts(body, out),
+            JsStmt::Labeled { stmt, .. } => {
+                collect_assigned_vars_stmts(std::slice::from_ref(stmt.as_ref()), out);
+            }
+            JsStmt::Switch { cases, .. } => {
+                for (_, b) in cases {
+                    collect_assigned_vars_stmts(b, out);
+                }
+            }
+            JsStmt::TryCatch { try_body, catch_body, finally_body, .. } => {
+                collect_assigned_vars_stmts(try_body, out);
+                collect_assigned_vars_stmts(catch_body, out);
+                collect_assigned_vars_stmts(finally_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn build_fn_parent_chains(bundle: &JsAotBundle) -> HashMap<usize, HeapScopeChain> {
+    let mut assigned = HashSet::new();
+    let mut captured = HashSet::new();
+    for func in &bundle.functions {
+        collect_assigned_vars_stmts(&func.body, &mut assigned);
+        for (k, _) in &func.captures {
+            if k != "arguments" {
+                captured.insert(k.clone());
+            }
+        }
+    }
+    let live_globals: std::sync::Arc<HashSet<String>> = std::sync::Arc::new(
+        captured.intersection(&assigned).cloned().collect(),
+    );
     let mut parents: HashMap<usize, HeapScopeChain> = HashMap::new();
     let mut visited: HashSet<usize> = HashSet::new();
     let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
@@ -169,6 +220,7 @@ fn build_fn_parent_chains(bundle: &JsAotBundle) -> HashMap<usize, HeapScopeChain
             frames: Vec::new(),
             classes: empty_classes.clone(),
             super_class: None,
+            live_globals: live_globals.clone(),
         };
         let mut tmp_parents: HashMap<usize, HeapScopeChain> = HashMap::new();
         let mut tmp_queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
@@ -203,8 +255,9 @@ fn build_fn_parent_chains(bundle: &JsAotBundle) -> HashMap<usize, HeapScopeChain
                     frames: Vec::new(),
                     classes: empty_classes.clone(),
                     super_class: None,
+                    live_globals: live_globals.clone(),
                 });
-            let fn_frame = make_fn_scope_frame(func);
+            let fn_frame = make_fn_scope_frame(func, &live_globals);
             chain.frames.push(fn_frame);
             scan_stmts_for_children(&func.body, &chain, &mut parents, &mut queue);
         }
@@ -212,14 +265,14 @@ fn build_fn_parent_chains(bundle: &JsAotBundle) -> HashMap<usize, HeapScopeChain
     parents
 }
 
-fn make_fn_scope_frame(func: &JsFuncIr) -> HeapScopeFrame {
+fn make_fn_scope_frame(func: &JsFuncIr, live_globals: &HashSet<String>) -> HeapScopeFrame {
     let mut frame = HeapScopeFrame::new();
     if !func.is_arrow {
         frame.alloc_slot("this");
     }
     frame.alloc_slot("arguments");
     for (k, _) in &func.captures {
-        if k != "arguments" {
+        if k != "arguments" && !live_globals.contains(k) {
             frame.alloc_slot(k);
         }
     }
@@ -494,6 +547,11 @@ fn scan_expr_for_children(
         JsExpr::Seq(items) => {
             for it in items {
                 scan_expr_for_children(it, chain, parents, queue);
+            }
+        }
+        JsExpr::Yield { value, .. } => {
+            if let Some(e) = value {
+                scan_expr_for_children(e, chain, parents, queue);
             }
         }
         JsExpr::Undefined
@@ -925,6 +983,7 @@ fn __ping_heap_open_iter(
     iterable: &pingnative_js_runtime::JsValue,
 ) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::ObjectId> {
     use pingnative_js_runtime::object::ObjectKind;
+    use pingnative_js_runtime::property::PropKey;
     use pingnative_js_runtime::JsValue;
     match iterable {
         JsValue::Object(id) => match realm.heap().get(*id)?.kind() {
@@ -932,7 +991,16 @@ fn __ping_heap_open_iter(
             ObjectKind::Set(_) => realm.set_values(*id),
             ObjectKind::Iterator(_) => Ok(*id),
             ObjectKind::Array(_) => realm.array_values(*id),
-            _ => Err(realm.throw_type_error("Object is not iterable")),
+            _ => {
+                if let Ok(next_fn) = realm.get(*id, &PropKey::named("next")) {
+                    if let JsValue::Object(nfid) = next_fn {
+                        if realm.heap().get(nfid).map(|o| o.is_callable()).unwrap_or(false) {
+                            return Ok(*id);
+                        }
+                    }
+                }
+                Err(realm.throw_type_error("Object is not iterable"))
+            }
         },
         JsValue::String(s) => {
             let mut chars = Vec::new();
@@ -949,6 +1017,31 @@ fn __ping_heap_open_iter(
 }
 
 #[allow(dead_code)]
+fn __ping_heap_iter_next_val(
+    realm: &mut pingnative_js_runtime::Realm,
+    iter_id: pingnative_js_runtime::ObjectId,
+) -> pingnative_js_runtime::JsResult<(pingnative_js_runtime::JsValue, bool)> {
+    use pingnative_js_runtime::object::ObjectKind;
+    use pingnative_js_runtime::property::PropKey;
+    use pingnative_js_runtime::JsValue;
+    if matches!(realm.heap().get(iter_id)?.kind(), ObjectKind::Iterator(_)) {
+        return realm.iterator_next(iter_id);
+    }
+    let next_fn = realm.get(iter_id, &PropKey::named("next"))?;
+    let res = realm.call(&next_fn, JsValue::Object(iter_id), &[])?;
+    let JsValue::Object(robj) = res else {
+        return Err(realm.throw_type_error("Iterator result is not an object"));
+    };
+    let done = realm.get(robj, &PropKey::named("done"))?.to_boolean();
+    let val = if done {
+        JsValue::Undefined
+    } else {
+        realm.get(robj, &PropKey::named("value"))?
+    };
+    Ok((val, done))
+}
+
+#[allow(dead_code)]
 fn __ping_heap_spread_arr(
     realm: &mut pingnative_js_runtime::Realm,
     dst: pingnative_js_runtime::ObjectId,
@@ -958,7 +1051,7 @@ fn __ping_heap_spread_arr(
     use pingnative_js_runtime::property::PropKey;
     let iter = __ping_heap_open_iter(realm, src)?;
     loop {
-        let (v, done) = realm.iterator_next(iter)?;
+        let (v, done) = __ping_heap_iter_next_val(realm, iter)?;
         if done {
             break;
         }
@@ -1055,7 +1148,7 @@ fn __ping_heap_binop(
         "in" => match r {
             JsValue::Object(id) => {
                 let pk = __ping_heap_to_prop_key(l)?;
-                Ok(JsValue::Bool(realm.has_property(*id, &pk)?))
+                Ok(JsValue::Bool(realm.has_property_mut(*id, &pk)?))
             }
             _ => Err(__ping_err("PING-E1310: TypeError: Cannot use 'in' operator on non-object")),
         },
@@ -2589,7 +2682,18 @@ fn __ping_js_invoke_val(_callee: StateValue, _this_val: StateValue, _args: &[Sta
 
     // Emit NativeDispatch
     out.push_str(
-        "#[allow(dead_code, unused_variables)]\nfn __ping_heap_dispatch(__realm: &mut pingnative_js_runtime::Realm, __ctx: &pingnative_js_runtime::functions::CallContext<'_>) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::JsValue> {\n    if __ctx.code.0 == u32::MAX {\n        let __bs = __ctx.env.ok_or_else(|| __ping_err(\"PING-E1310: missing bound env\"))?;\n        let __target = __realm.scope_get(__bs, 0, 0)?;\n        let __bthis = __realm.scope_get(__bs, 0, 1)?;\n        let __barr = __realm.scope_get(__bs, 0, 2)?;\n        let mut __merged = Vec::new();\n        if let pingnative_js_runtime::JsValue::Object(__aid) = __barr {\n            let __blen = __realm.array_length(__aid)?;\n            for __i in 0..__blen {\n                __merged.push(__realm.get(__aid, &pingnative_js_runtime::property::PropKey::Index(__i))?);\n            }\n        }\n        __merged.extend_from_slice(__ctx.args);\n        return __realm.call(&__target, __bthis, &__merged);\n    }\n    match __ctx.code.0 as usize {\n",
+        "#[allow(dead_code, unused_variables)]\nfn __ping_heap_dispatch(__realm: &mut pingnative_js_runtime::Realm, __ctx: &pingnative_js_runtime::functions::CallContext<'_>) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::JsValue> {\n    if __ctx.code.0 == u32::MAX {\n        let __bs = __ctx.env.ok_or_else(|| __ping_err(\"PING-E1310: missing bound env\"))?;\n        let __target = __realm.scope_get(__bs, 0, 0)?;\n        let __bthis = __realm.scope_get(__bs, 0, 1)?;\n        let __barr = __realm.scope_get(__bs, 0, 2)?;\n        let mut __merged = Vec::new();\n        if let pingnative_js_runtime::JsValue::Object(__aid) = __barr {\n            let __blen = __realm.array_length(__aid)?;\n            for __i in 0..__blen {\n                __merged.push(__realm.get(__aid, &pingnative_js_runtime::property::PropKey::Index(__i))?);\n            }\n        }\n        __merged.extend_from_slice(__ctx.args);\n        return __realm.call(&__target, __bthis, &__merged);\n    }\n    if (__ctx.code.0 & 0x8000_0000) != 0 {\n        let __gs = __ctx.env.ok_or_else(|| __ping_err(\"PING-E1310: missing gen env\"))?;\n        let pingnative_js_runtime::JsValue::Object(__gen_id) = __realm.scope_get(__gs, 0, 0)? else {\n            return Err(__ping_err(\"PING-E1310: invalid generator object\"));\n        };\n        let __sent = __ctx.args.first().cloned().unwrap_or(pingnative_js_runtime::JsValue::Undefined);\n        return match (__ctx.code.0 & 0x3FFF_FFFF) as usize {\n",
+    );
+    for func in &bundle.functions {
+        if func.is_generator {
+            out.push_str(&format!(
+                "            {id} => __ping_js_heap_gen_step_{id}(__realm, __gen_id, __sent),\n",
+                id = func.id
+            ));
+        }
+    }
+    out.push_str(
+        "            other => Err(__ping_err(format!(\"PING-E1310: unknown generator id {other}\"))),\n        };\n    }\n    if (__ctx.code.0 & 0x4000_0000) != 0 {\n        let __gs = __ctx.env.ok_or_else(|| __ping_err(\"PING-E1310: missing gen env\"))?;\n        let pingnative_js_runtime::JsValue::Object(__gen_id) = __realm.scope_get(__gs, 0, 0)? else {\n            return Err(__ping_err(\"PING-E1310: invalid generator object\"));\n        };\n        __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named(\"__pn_gen_done\"), pingnative_js_runtime::JsValue::Bool(true))?;\n        let __rv = __ctx.args.first().cloned().unwrap_or(pingnative_js_runtime::JsValue::Undefined);\n        let __res = __realm.new_object()?;\n        __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"value\"), __rv)?;\n        __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"done\"), pingnative_js_runtime::JsValue::Bool(true))?;\n        return Ok(pingnative_js_runtime::JsValue::Object(__res));\n    }\n    match __ctx.code.0 as usize {\n",
     );
     for func in &bundle.functions {
         out.push_str(&format!(
@@ -2602,6 +2706,19 @@ fn __ping_js_invoke_val(_callee: StateValue, _this_val: StateValue, _args: &[Sta
     );
 
     let empty_classes = std::sync::Arc::new(bundle.classes.clone());
+    let live_globals_for_roots: std::sync::Arc<HashSet<String>> = {
+        let mut assigned = HashSet::new();
+        let mut captured = HashSet::new();
+        for func in &bundle.functions {
+            collect_assigned_vars_stmts(&func.body, &mut assigned);
+            for (k, _) in &func.captures {
+                if k != "arguments" {
+                    captured.insert(k.clone());
+                }
+            }
+        }
+        std::sync::Arc::new(captured.intersection(&assigned).cloned().collect())
+    };
     for func in &bundle.functions {
         let base_chain = parent_chains
             .get(&func.id)
@@ -2610,6 +2727,7 @@ fn __ping_js_invoke_val(_callee: StateValue, _this_val: StateValue, _args: &[Sta
                 frames: Vec::new(),
                 classes: empty_classes.clone(),
                 super_class: None,
+                live_globals: live_globals_for_roots.clone(),
             });
         out.push_str(&emit_heap_single_fn(func, &base_chain)?);
     }
@@ -2634,7 +2752,7 @@ fn __ping_js_invoke_val(_callee: StateValue, _this_val: StateValue, _args: &[Sta
 }
 
 fn emit_heap_single_fn(func: &JsFuncIr, parent_chain: &HeapScopeChain) -> Result<String, String> {
-    let fn_frame = make_fn_scope_frame(func);
+    let fn_frame = make_fn_scope_frame(func, &parent_chain.live_globals);
     let mut chain = parent_chain.clone();
     if let Some((cls_name, _)) = func.name.split_once('.') {
         if let Some(cdef) = chain.classes.get(cls_name) {
@@ -2664,11 +2782,18 @@ fn emit_heap_single_fn(func: &JsFuncIr, parent_chain: &HeapScopeChain) -> Result
         if k == "arguments" {
             continue;
         }
-        let slot = fn_frame.slots[k];
         let val_code = emit_heap_state_lit(v)?;
-        s.push_str(&format!(
-            "    {{ let __cap = {val_code}; __realm.scope_initialize(__scope, {slot}, __cap)?; }}\n"
-        ));
+        if chain.live_globals.contains(k) {
+            let live_key = format!("__pn_live_{k}");
+            s.push_str(&format!(
+                "    {{ let __g = __realm.intrinsics().module_env; if !__realm.has_property(__g, &pingnative_js_runtime::property::PropKey::named({live_key:?}))? {{ let __cap = {val_code}; __realm.set(__g, pingnative_js_runtime::property::PropKey::named({live_key:?}), __cap)?; }} }}\n"
+            ));
+        } else {
+            let slot = fn_frame.slots[k];
+            s.push_str(&format!(
+                "    {{ let __cap = {val_code}; __realm.scope_initialize(__scope, {slot}, __cap)?; }}\n"
+            ));
+        }
     }
     for (idx, param) in func.params.iter().enumerate() {
         let default_code = match &param.default {
@@ -2712,6 +2837,24 @@ fn emit_heap_single_fn(func: &JsFuncIr, parent_chain: &HeapScopeChain) -> Result
                 "    __realm.scope_initialize(__scope, {slot}, pingnative_js_runtime::JsValue::Undefined)?;\n"
             ));
         }
+    }
+    if func.is_generator {
+        let fid = func.id;
+        s.push_str(&format!(
+            "    let __gen = __realm.new_object()?;\n\
+             \x20   __realm.set(__gen, pingnative_js_runtime::property::PropKey::named(\"__pn_gen_pc\"), pingnative_js_runtime::JsValue::Number(0.0))?;\n\
+             \x20   __realm.set(__gen, pingnative_js_runtime::property::PropKey::named(\"__pn_gen_done\"), pingnative_js_runtime::JsValue::Bool(false))?;\n\
+             \x20   __realm.set(__gen, pingnative_js_runtime::property::PropKey::named(\"__pn_gen_scope\"), pingnative_js_runtime::JsValue::Object(__scope))?;\n\
+             \x20   let __gen_env = __realm.new_scope(None, 1)?;\n\
+             \x20   __realm.scope_initialize(__gen_env, 0, pingnative_js_runtime::JsValue::Object(__gen))?;\n\
+             \x20   let __next_id = __realm.new_function(pingnative_js_runtime::functions::FunctionSpec {{ code: pingnative_js_runtime::object::CodeId(0x8000_0000 | {fid}), env: Some(__gen_env), name: pingnative_js_runtime::JsString::new(\"next\"), length: 1, kind: pingnative_js_runtime::object::FunctionKind::Normal }})?;\n\
+             \x20   let __ret_id = __realm.new_function(pingnative_js_runtime::functions::FunctionSpec {{ code: pingnative_js_runtime::object::CodeId(0x4000_0000 | {fid}), env: Some(__gen_env), name: pingnative_js_runtime::JsString::new(\"return\"), length: 1, kind: pingnative_js_runtime::object::FunctionKind::Normal }})?;\n\
+             \x20   __realm.set(__gen, pingnative_js_runtime::property::PropKey::named(\"next\"), pingnative_js_runtime::JsValue::Object(__next_id))?;\n\
+             \x20   __realm.set(__gen, pingnative_js_runtime::property::PropKey::named(\"return\"), pingnative_js_runtime::JsValue::Object(__ret_id))?;\n\
+             \x20   Ok(pingnative_js_runtime::JsValue::Object(__gen))\n}}\n"
+        ));
+        s.push_str(&emit_heap_generator_step_fn(func, &chain)?);
+        return Ok(s);
     }
     if func.is_async {
         let await_pos = func.body.iter().position(|st| {
@@ -2845,6 +2988,12 @@ fn emit_scope_read(chain: &HeapScopeChain, name: &str) -> Result<String, String>
     if let Some((depth, slot)) = chain.resolve_var(name) {
         return Ok(format!("__realm.scope_get(__scope, {depth}, {slot})?"));
     }
+    if chain.live_globals.contains(name) {
+        let live_key = format!("__pn_live_{name}");
+        return Ok(format!(
+            "__realm.get(__realm.intrinsics().module_env, &pingnative_js_runtime::property::PropKey::named({live_key:?}))?"
+        ));
+    }
     match name {
         "undefined" => Ok("pingnative_js_runtime::JsValue::Undefined".to_string()),
         "NaN" => Ok("pingnative_js_runtime::JsValue::Number(f64::NAN)".to_string()),
@@ -2863,6 +3012,11 @@ fn emit_scope_write(chain: &HeapScopeChain, name: &str, val_var: &str) -> Result
     if let Some((depth, slot)) = chain.resolve_var(name) {
         Ok(format!(
             "__realm.scope_set(__scope, {depth}, {slot}, {val_var})?;"
+        ))
+    } else if chain.live_globals.contains(name) {
+        let live_key = format!("__pn_live_{name}");
+        Ok(format!(
+            "{{ let __g = __realm.intrinsics().module_env; __realm.set(__g, pingnative_js_runtime::property::PropKey::named({live_key:?}), {val_var})?; }}"
         ))
     } else {
         Err(format!(
@@ -3298,7 +3452,7 @@ fn emit_heap_stmt_ctx(
             let mut iter_chain = chain.clone();
             iter_chain.frames.push(iter_frame.clone());
             let mut s = format!(
-                "{pad}{{\n{pad}    let __iterable_v = {iter_code};\n{pad}    let __iter_id = __ping_heap_open_iter(__realm, &__iterable_v)?;\n{pad}    {lbl_prefix}loop {{\n{pad}        let (__iter_item, __iter_done) = __realm.iterator_next(__iter_id)?;\n{pad}        if __iter_done {{ break; }}\n{pad}        let __scope = __realm.new_scope(Some(__scope), {})?;\n",
+                "{pad}{{\n{pad}    let __iterable_v = {iter_code};\n{pad}    let __iter_id = __ping_heap_open_iter(__realm, &__iterable_v)?;\n{pad}    {lbl_prefix}loop {{\n{pad}        let (__iter_item, __iter_done) = __ping_heap_iter_next_val(__realm, __iter_id)?;\n{pad}        if __iter_done {{ break; }}\n{pad}        let __scope = __realm.new_scope(Some(__scope), {})?;\n",
                 iter_frame.slots.len()
             );
             for (fname, fid) in &iter_frame.fn_decls {
@@ -3995,6 +4149,15 @@ fn emit_heap_expr(expr: &JsExpr, chain: &HeapScopeChain) -> Result<String, Strin
                         ))
                     }
                 }
+                "Proxy" => {
+                    let arg1 = match args.get(1) {
+                        Some(a) => emit_heap_expr(a, chain)?,
+                        None => "pingnative_js_runtime::JsValue::Undefined".to_string(),
+                    };
+                    Ok(format!(
+                        "{{ let __t = {arg0}; let __h = {arg1}; match (__t, __h) {{ (pingnative_js_runtime::JsValue::Object(__tid), pingnative_js_runtime::JsValue::Object(__hid)) => pingnative_js_runtime::JsValue::Object(__realm.new_proxy(__tid, __hid)?), _ => return Err(__realm.throw_type_error(\"Cannot create proxy with a non-object as target or handler\")) }} }}"
+                    ))
+                }
                 "Date" => {
                     if args.is_empty() {
                         Ok("{{ let __ms = pingnative_runtime::web_apis::js_date_now_ms() as f64; let __d = __realm.new_object()?; __realm.set(__d, pingnative_js_runtime::property::PropKey::named(\"__date_ms\"), pingnative_js_runtime::JsValue::Number(__ms))?; pingnative_js_runtime::JsValue::Object(__d) }}".to_string())
@@ -4144,6 +4307,7 @@ fn emit_heap_expr(expr: &JsExpr, chain: &HeapScopeChain) -> Result<String, Strin
             ))
         }
         JsExpr::UnaryAwait(_)
+        | JsExpr::Yield { .. }
         | JsExpr::Spread(_) => Err(format!(
             "PING-E1310: expression `{expr:?}` requires M5.6+ heap integration"
         )),
@@ -4413,6 +4577,51 @@ fn emit_heap_call(
                     other => Err(format!("PING-E1310: Symbol.{other}() is not yet supported in heap mode")),
                 }
             }
+            JsExpr::Var(obj) if obj == "Reflect" && chain.resolve_var(obj).is_none() => {
+                let a0 = arg_codes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                let a1 = arg_codes
+                    .get(1)
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                let a2 = arg_codes
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                let a3 = arg_codes
+                    .get(3)
+                    .cloned()
+                    .unwrap_or_else(|| "pingnative_js_runtime::JsValue::Undefined".to_string());
+                match prop.as_str() {
+                    "get" => {
+                        let has_recv = arg_codes.len() >= 3;
+                        Ok(format!(
+                            "{{ let __t = {a0}; let __k = {a1}; let __r = {a2}; match __t {{ pingnative_js_runtime::JsValue::Object(__tid) => {{ let __pk = __ping_heap_to_prop_key(&__k)?; let __recv = if {has_recv} {{ __r }} else {{ pingnative_js_runtime::JsValue::Object(__tid) }}; __realm.get_with_receiver(__tid, &__pk, __recv)? }}, _ => return Err(__realm.throw_type_error(\"Reflect.get called on non-object\")) }} }}"
+                        ))
+                    }
+                    "set" => {
+                        let has_recv = arg_codes.len() >= 4;
+                        Ok(format!(
+                            "{{ let __t = {a0}; let __k = {a1}; let __v = {a2}; let __r = {a3}; match __t {{ pingnative_js_runtime::JsValue::Object(__tid) => {{ let __pk = __ping_heap_to_prop_key(&__k)?; let __recv = if {has_recv} {{ __r }} else {{ pingnative_js_runtime::JsValue::Object(__tid) }}; pingnative_js_runtime::JsValue::Bool(__realm.set_with_receiver(__tid, __pk, __v, __recv)?) }}, _ => return Err(__realm.throw_type_error(\"Reflect.set called on non-object\")) }} }}"
+                        ))
+                    }
+                    "has" => Ok(format!(
+                        "{{ let __t = {a0}; let __k = {a1}; match __t {{ pingnative_js_runtime::JsValue::Object(__tid) => {{ let __pk = __ping_heap_to_prop_key(&__k)?; pingnative_js_runtime::JsValue::Bool(__realm.has_property_mut(__tid, &__pk)?) }}, _ => return Err(__realm.throw_type_error(\"Reflect.has called on non-object\")) }} }}"
+                    )),
+                    "deleteProperty" => Ok(format!(
+                        "{{ let __t = {a0}; let __k = {a1}; match __t {{ pingnative_js_runtime::JsValue::Object(__tid) => {{ let __pk = __ping_heap_to_prop_key(&__k)?; pingnative_js_runtime::JsValue::Bool(__realm.delete(__tid, &__pk)?) }}, _ => return Err(__realm.throw_type_error(\"Reflect.deleteProperty called on non-object\")) }} }}"
+                    )),
+                    "apply" => Ok(format!(
+                        "{{ let __fn = {a0}; let __this = {a1}; let __args_val = {a2}; let mut __vec = Vec::new(); if let pingnative_js_runtime::JsValue::Object(__aid) = __args_val {{ let __len = __realm.array_length(__aid)?; for __i in 0..__len {{ __vec.push(__realm.get(__aid, &pingnative_js_runtime::property::PropKey::Index(__i))?); }} }} __realm.call(&__fn, __this, &__vec)? }}"
+                    )),
+                    "ownKeys" => Ok(format!(
+                        "{{ let __t = {a0}; match __t {{ pingnative_js_runtime::JsValue::Object(__tid) => {{ let __ks = __realm.own_keys(__tid)?; let __vals: Vec<_> = __ks.into_iter().map(|k| match k {{ pingnative_js_runtime::property::PropKey::String(s) => pingnative_js_runtime::JsValue::String(s), pingnative_js_runtime::property::PropKey::Index(i) => pingnative_js_runtime::JsValue::string(&i.to_string()), pingnative_js_runtime::property::PropKey::Symbol(s) => pingnative_js_runtime::JsValue::Symbol(s) }}).collect(); pingnative_js_runtime::JsValue::Object(__realm.new_array_from(__vals)?) }}, _ => return Err(__realm.throw_type_error(\"Reflect.ownKeys called on non-object\")) }} }}"
+                    )),
+                    other => Err(format!("PING-E1310: Reflect.{other}() is not yet supported in heap mode")),
+                }
+            }
             JsExpr::Var(obj) if obj == "Math" && chain.resolve_var(obj).is_none() => {
                 let a = arg_codes
                     .first()
@@ -4509,4 +4718,428 @@ fn emit_heap_call(
             Ok(s)
         }
     }
+}
+
+fn expr_contains_yield(expr: &JsExpr) -> bool {
+    match expr {
+        JsExpr::Yield { .. } => true,
+        JsExpr::UnaryNot(e)
+        | JsExpr::UnaryNeg(e)
+        | JsExpr::UnaryPlus(e)
+        | JsExpr::UnaryTypeof(e)
+        | JsExpr::UnaryDelete(e)
+        | JsExpr::UnaryAwait(e)
+        | JsExpr::UnaryBitNot(e)
+        | JsExpr::Spread(e) => expr_contains_yield(e),
+        JsExpr::Binary { left, right, .. } => expr_contains_yield(left) || expr_contains_yield(right),
+        JsExpr::Assign { target, value, .. } => expr_contains_yield(target) || expr_contains_yield(value),
+        JsExpr::Ternary { cond, then_expr, else_expr } => {
+            expr_contains_yield(cond) || expr_contains_yield(then_expr) || expr_contains_yield(else_expr)
+        }
+        JsExpr::Prop { target, .. } => expr_contains_yield(target),
+        JsExpr::Index { target, index } => expr_contains_yield(target) || expr_contains_yield(index),
+        JsExpr::Call { callee, args } | JsExpr::NewExpr { callee, args } => {
+            expr_contains_yield(callee) || args.iter().any(expr_contains_yield)
+        }
+        JsExpr::New { args, .. } | JsExpr::Seq(args) => {
+            args.iter().any(expr_contains_yield)
+        }
+        JsExpr::Array(items) => items.iter().any(|it| match it {
+            JsArrayItem::Val(e) | JsArrayItem::Spread(e) => expr_contains_yield(e),
+            JsArrayItem::Hole => false,
+        }),
+        JsExpr::Object(items) => items.iter().any(|it| match it {
+            JsObjItem::Prop { val, .. } | JsObjItem::Spread(val) => expr_contains_yield(val),
+            JsObjItem::Computed { key, val } => expr_contains_yield(key) || expr_contains_yield(val),
+        }),
+        JsExpr::Template(parts) => parts.iter().any(|p| match p {
+            JsTemplateSeg::Expr(e) => expr_contains_yield(e),
+            JsTemplateSeg::Lit(_) => false,
+        }),
+        JsExpr::OptionalChain { root, steps } => {
+            expr_contains_yield(root)
+                || steps.iter().any(|st| match st {
+                    JsOptStep::Prop { .. } => false,
+                    JsOptStep::Index { index, .. } => expr_contains_yield(index),
+                    JsOptStep::Call { args, .. } => args.iter().any(expr_contains_yield),
+                })
+        }
+        _ => false,
+    }
+}
+
+fn stmt_contains_yield(stmt: &JsStmt) -> bool {
+    match stmt {
+        JsStmt::VarDecl { init, .. } => expr_contains_yield(init),
+        JsStmt::Assign { target, value, .. } => {
+            let t_has = match target {
+                JsAssignTarget::Var(_) | JsAssignTarget::Prop { .. } => false,
+                JsAssignTarget::Index { index, .. } => expr_contains_yield(index),
+                JsAssignTarget::Chain { segments, .. } => segments.iter().any(|sg| match sg {
+                    JsPathSeg::Prop(_) => false,
+                    JsPathSeg::Index(e) => expr_contains_yield(e),
+                }),
+            };
+            t_has || expr_contains_yield(value)
+        }
+        JsStmt::Expr(e) => expr_contains_yield(e),
+        JsStmt::If { cond, then_body, else_body } => {
+            expr_contains_yield(cond)
+                || then_body.iter().any(stmt_contains_yield)
+                || else_body.iter().any(stmt_contains_yield)
+        }
+        JsStmt::While { cond, body } | JsStmt::DoWhile { body, cond } => {
+            expr_contains_yield(cond) || body.iter().any(stmt_contains_yield)
+        }
+        JsStmt::Labeled { stmt, .. } => stmt_contains_yield(stmt),
+        JsStmt::For { init, cond, step, body } => {
+            init.as_ref().is_some_and(|s| stmt_contains_yield(s))
+                || cond.as_ref().is_some_and(expr_contains_yield)
+                || step.as_ref().is_some_and(|s| stmt_contains_yield(s))
+                || body.iter().any(stmt_contains_yield)
+        }
+        JsStmt::ForOf { iterable, body, .. } => {
+            expr_contains_yield(iterable) || body.iter().any(stmt_contains_yield)
+        }
+        JsStmt::ForIn { obj, body, .. } => {
+            expr_contains_yield(obj) || body.iter().any(stmt_contains_yield)
+        }
+        JsStmt::Switch { discriminant, cases } => {
+            expr_contains_yield(discriminant) || cases.iter().any(|(_, b)| b.iter().any(stmt_contains_yield))
+        }
+        JsStmt::TryCatch { try_body, catch_body, finally_body, .. } => {
+            try_body.iter().any(stmt_contains_yield)
+                || catch_body.iter().any(stmt_contains_yield)
+                || finally_body.iter().any(stmt_contains_yield)
+        }
+        JsStmt::Block(b) => b.iter().any(stmt_contains_yield),
+        JsStmt::Return(Some(e)) | JsStmt::Throw(e) => expr_contains_yield(e),
+        JsStmt::Return(None) | JsStmt::Break(_) | JsStmt::Continue(_) | JsStmt::FnDecl { .. } => false,
+    }
+}
+
+struct GenBuilder {
+    blocks: Vec<String>,
+}
+
+impl GenBuilder {
+    fn new() -> Self {
+        Self { blocks: Vec::new() }
+    }
+
+    fn alloc_block(&mut self) -> usize {
+        let id = self.blocks.len();
+        self.blocks.push(String::new());
+        id
+    }
+
+    fn emit_seq(
+        &mut self,
+        stmts: &[JsStmt],
+        chain: &HeapScopeChain,
+        entry_pc: usize,
+        exit_pc: usize,
+        break_pc: Option<usize>,
+        continue_pc: Option<usize>,
+    ) -> Result<(), String> {
+        if stmts.is_empty() {
+            self.blocks[entry_pc] = format!("__pc = {exit_pc}; continue;");
+            return Ok(());
+        }
+        let mut cur_pc = entry_pc;
+        for (i, st) in stmts.iter().enumerate() {
+            let next_pc = if i + 1 == stmts.len() {
+                exit_pc
+            } else {
+                self.alloc_block()
+            };
+            self.emit_stmt(st, chain, cur_pc, next_pc, break_pc, continue_pc)?;
+            cur_pc = next_pc;
+        }
+        Ok(())
+    }
+
+    fn emit_yield_value(
+        &mut self,
+        val_opt: Option<&JsExpr>,
+        chain: &HeapScopeChain,
+        cur_pc: usize,
+        resume_pc: usize,
+    ) -> Result<(), String> {
+        let y_code = match val_opt {
+            Some(e) => emit_heap_expr(e, chain)?,
+            None => "pingnative_js_runtime::JsValue::Undefined".to_string(),
+        };
+        self.blocks[cur_pc] = format!(
+            "let __yv = {y_code};\n\
+             __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named(\"__pn_gen_cur_scope\"), pingnative_js_runtime::JsValue::Object(__scope))?;\n\
+             __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named(\"__pn_gen_pc\"), pingnative_js_runtime::JsValue::Number({resume_pc} as f64))?;\n\
+             let __res = __realm.new_object()?;\n\
+             __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"value\"), __yv)?;\n\
+             __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"done\"), pingnative_js_runtime::JsValue::Bool(false))?;\n\
+             return Ok(pingnative_js_runtime::JsValue::Object(__res));"
+        );
+        Ok(())
+    }
+
+    fn emit_stmt(
+        &mut self,
+        stmt: &JsStmt,
+        chain: &HeapScopeChain,
+        cur_pc: usize,
+        next_pc: usize,
+        break_pc: Option<usize>,
+        continue_pc: Option<usize>,
+    ) -> Result<(), String> {
+        if !stmt_contains_yield(stmt) {
+            match stmt {
+                JsStmt::Return(opt) => {
+                    let r_code = match opt {
+                        Some(e) => emit_heap_expr(e, chain)?,
+                        None => "pingnative_js_runtime::JsValue::Undefined".to_string(),
+                    };
+                    self.blocks[cur_pc] = format!(
+                        "let __rv = {r_code};\n\
+                         __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named(\"__pn_gen_done\"), pingnative_js_runtime::JsValue::Bool(true))?;\n\
+                         let __res = __realm.new_object()?;\n\
+                         __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"value\"), __rv)?;\n\
+                         __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"done\"), pingnative_js_runtime::JsValue::Bool(true))?;\n\
+                         return Ok(pingnative_js_runtime::JsValue::Object(__res));"
+                    );
+                }
+                JsStmt::Break(None) if break_pc.is_some() => {
+                    self.blocks[cur_pc] = format!("__pc = {}; continue;", break_pc.unwrap());
+                }
+                JsStmt::Continue(None) if continue_pc.is_some() => {
+                    self.blocks[cur_pc] = format!("__pc = {}; continue;", continue_pc.unwrap());
+                }
+                _ => {
+                    let code = emit_heap_stmt(stmt, chain, 0)?;
+                    self.blocks[cur_pc] = format!("{code}\n__pc = {next_pc}; continue;");
+                }
+            }
+            return Ok(());
+        }
+
+        match stmt {
+            JsStmt::Block(stmts) => {
+                self.emit_seq(stmts, chain, cur_pc, next_pc, break_pc, continue_pc)
+            }
+            JsStmt::Expr(JsExpr::Yield { value, delegate: false }) => {
+                self.emit_yield_value(value.as_deref(), chain, cur_pc, next_pc)
+            }
+            JsStmt::Expr(JsExpr::Yield { value: Some(iter_e), delegate: true }) => {
+                let iter_code = emit_heap_expr(iter_e, chain)?;
+                let loop_pc = self.alloc_block();
+                let key = format!("__pn_gen_sub_{cur_pc}");
+                self.blocks[cur_pc] = format!(
+                    "let __sub_it_v = {iter_code};\n\
+                     let __sub_it = __ping_heap_open_iter(__realm, &__sub_it_v)?;\n\
+                     __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named({key:?}), pingnative_js_runtime::JsValue::Object(__sub_it))?;\n\
+                     __pc = {loop_pc}; continue;"
+                );
+                self.blocks[loop_pc] = format!(
+                    "let pingnative_js_runtime::JsValue::Object(__sub_it) = __realm.get(__gen_id, &pingnative_js_runtime::property::PropKey::named({key:?}))? else {{ __pc = {next_pc}; continue; }};\n\
+                     let (__sv, __sdone) = __ping_heap_iter_next_val(__realm, __sub_it)?;\n\
+                     if __sdone {{ __pc = {next_pc}; continue; }}\n\
+                     __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named(\"__pn_gen_pc\"), pingnative_js_runtime::JsValue::Number({loop_pc} as f64))?;\n\
+                     let __res = __realm.new_object()?;\n\
+                     __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"value\"), __sv)?;\n\
+                     __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"done\"), pingnative_js_runtime::JsValue::Bool(false))?;\n\
+                     return Ok(pingnative_js_runtime::JsValue::Object(__res));"
+                );
+                Ok(())
+            }
+            JsStmt::VarDecl { pattern, init: JsExpr::Yield { value, delegate: false }, .. } => {
+                let assign_pc = self.alloc_block();
+                self.emit_yield_value(value.as_deref(), chain, cur_pc, assign_pc)?;
+                let bind = emit_heap_bind_pattern(pattern, "__sent_val", chain, true, "")?;
+                self.blocks[assign_pc] = format!("{bind}\n__pc = {next_pc}; continue;");
+                Ok(())
+            }
+            JsStmt::Assign { target, op: JsAssignOp::Set, value: JsExpr::Yield { value, delegate: false } } => {
+                let assign_pc = self.alloc_block();
+                self.emit_yield_value(value.as_deref(), chain, cur_pc, assign_pc)?;
+                let write = match target {
+                    JsAssignTarget::Var(v) => emit_scope_write(chain, v, "__sent_val")?,
+                    JsAssignTarget::Prop { object, prop } => {
+                        let o_code = emit_scope_read(chain, object)?;
+                        format!("{{ let __o = {o_code}; __ping_heap_set_prop(__realm, &__o, {prop:?}, __sent_val)?; }}")
+                    }
+                    JsAssignTarget::Index { object, index } => {
+                        let o_code = emit_scope_read(chain, object)?;
+                        let i_code = emit_heap_expr(index, chain)?;
+                        format!("{{ let __o = {o_code}; let __i = {i_code}; __ping_heap_set_index(__realm, &__o, &__i, __sent_val)?; }}")
+                    }
+                    JsAssignTarget::Chain { .. } => {
+                        return Err("PING-E1310: chained assignment to yield is not yet supported".into());
+                    }
+                };
+                self.blocks[assign_pc] = format!("{write}\n__pc = {next_pc}; continue;");
+                Ok(())
+            }
+            JsStmt::If { cond, then_body, else_body } => {
+                let cond_code = emit_heap_expr(cond, chain)?;
+                let then_pc = self.alloc_block();
+                let else_pc = if else_body.is_empty() { next_pc } else { self.alloc_block() };
+                self.blocks[cur_pc] = format!(
+                    "if ({cond_code}).to_boolean() {{ __pc = {then_pc}; continue; }} else {{ __pc = {else_pc}; continue; }}"
+                );
+                self.emit_seq(then_body, chain, then_pc, next_pc, break_pc, continue_pc)?;
+                if !else_body.is_empty() {
+                    self.emit_seq(else_body, chain, else_pc, next_pc, break_pc, continue_pc)?;
+                }
+                Ok(())
+            }
+            JsStmt::While { cond, body } => {
+                let body_pc = self.alloc_block();
+                let cond_code = emit_heap_expr(cond, chain)?;
+                self.blocks[cur_pc] = format!(
+                    "if ({cond_code}).to_boolean() {{ __pc = {body_pc}; continue; }} else {{ __pc = {next_pc}; continue; }}"
+                );
+                self.emit_seq(body, chain, body_pc, cur_pc, Some(next_pc), Some(cur_pc))
+            }
+            JsStmt::For { init, cond, step, body } => {
+                let mut for_frame = HeapScopeFrame::new();
+                if let Some(init_s) = init {
+                    collect_scope_decls_shallow(std::slice::from_ref(init_s.as_ref()), &mut for_frame);
+                }
+                collect_scope_decls_shallow(body, &mut for_frame);
+                let mut for_chain = chain.clone();
+                let scope_key = format!("__pn_gen_forscope_{cur_pc}");
+                let init_pc = if for_frame.slots.is_empty() {
+                    cur_pc
+                } else {
+                    for_chain.frames.push(for_frame.clone());
+                    let ipc = self.alloc_block();
+                    self.blocks[cur_pc] = format!(
+                        "let __for_scope = __realm.new_scope(Some(__scope), {})?;\n\
+                         __scope = __for_scope;\n\
+                         __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named({scope_key:?}), pingnative_js_runtime::JsValue::Object(__for_scope))?;\n\
+                         __pc = {ipc}; continue;",
+                        for_frame.slots.len()
+                    );
+                    ipc
+                };
+                let head_pc = self.alloc_block();
+                let body_pc = self.alloc_block();
+                let step_pc = if step.is_some() { self.alloc_block() } else { head_pc };
+                let scope_bind = if for_frame.slots.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "if let pingnative_js_runtime::JsValue::Object(__fs) = __realm.get(__gen_id, &pingnative_js_runtime::property::PropKey::named({scope_key:?}))? {{ __scope = __fs; }}\n"
+                    )
+                };
+                if let Some(init_s) = init {
+                    let sub_init_pc = self.alloc_block();
+                    self.blocks[init_pc] = format!("{scope_bind}__pc = {sub_init_pc}; continue;");
+                    self.emit_stmt(init_s, &for_chain, sub_init_pc, head_pc, break_pc, continue_pc)?;
+                } else {
+                    self.blocks[init_pc] = format!("__pc = {head_pc}; continue;");
+                }
+                if let Some(c) = cond {
+                    let cond_code = emit_heap_expr(c, &for_chain)?;
+                    self.blocks[head_pc] = format!(
+                        "{scope_bind}if ({cond_code}).to_boolean() {{ __pc = {body_pc}; continue; }} else {{ __pc = {next_pc}; continue; }}"
+                    );
+                } else {
+                    self.blocks[head_pc] = format!("__pc = {body_pc}; continue;");
+                }
+                let sub_body_pc = self.alloc_block();
+                self.blocks[body_pc] = format!("{scope_bind}__pc = {sub_body_pc}; continue;");
+                self.emit_seq(body, &for_chain, sub_body_pc, step_pc, Some(next_pc), Some(step_pc))?;
+                if let Some(step_s) = step {
+                    let sub_step_pc = self.alloc_block();
+                    self.blocks[step_pc] = format!("{scope_bind}__pc = {sub_step_pc}; continue;");
+                    self.emit_stmt(step_s, &for_chain, sub_step_pc, head_pc, Some(next_pc), Some(head_pc))?;
+                }
+                Ok(())
+            }
+            JsStmt::ForOf { binding, iterable, body } => {
+                let iter_code = emit_heap_expr(iterable, chain)?;
+                let head_pc = self.alloc_block();
+                let body_pc = self.alloc_block();
+                let key = format!("__pn_gen_forof_{cur_pc}");
+                self.blocks[cur_pc] = format!(
+                    "let __fo_it_v = {iter_code};\n\
+                     let __fo_it = __ping_heap_open_iter(__realm, &__fo_it_v)?;\n\
+                     __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named({key:?}), pingnative_js_runtime::JsValue::Object(__fo_it))?;\n\
+                     __pc = {head_pc}; continue;"
+                );
+                let mut iter_frame = HeapScopeFrame::new();
+                collect_pattern_names(binding, &mut iter_frame);
+                collect_scope_decls_shallow(body, &mut iter_frame);
+                let mut iter_chain = chain.clone();
+                iter_chain.frames.push(iter_frame.clone());
+                let bind = emit_heap_bind_pattern(binding, "__fo_item", &iter_chain, true, "")?;
+                let scope_key = format!("__pn_gen_foscope_{cur_pc}");
+                self.blocks[head_pc] = format!(
+                    "let pingnative_js_runtime::JsValue::Object(__fo_it) = __realm.get(__gen_id, &pingnative_js_runtime::property::PropKey::named({key:?}))? else {{ __pc = {next_pc}; continue; }};\n\
+                     let (__fo_item, __fo_done) = __ping_heap_iter_next_val(__realm, __fo_it)?;\n\
+                     if __fo_done {{ __pc = {next_pc}; continue; }}\n\
+                     let __sub_scope = __realm.new_scope(Some(__scope), {})?;\n\
+                     {{ let __scope = __sub_scope; {bind} }}\n\
+                     __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named({scope_key:?}), pingnative_js_runtime::JsValue::Object(__sub_scope))?;\n\
+                     __pc = {body_pc}; continue;",
+                    iter_frame.slots.len()
+                );
+                let sub_body_pc = self.alloc_block();
+                self.blocks[body_pc] = format!(
+                    "let pingnative_js_runtime::JsValue::Object(__scope) = __realm.get(__gen_id, &pingnative_js_runtime::property::PropKey::named({scope_key:?}))? else {{ __pc = {head_pc}; continue; }};\n\
+                     __pc = {sub_body_pc}; continue;"
+                );
+                self.emit_seq(body, &iter_chain, sub_body_pc, head_pc, Some(next_pc), Some(head_pc))
+            }
+            other => Err(format!("PING-E1310: yield inside `{other:?}` is not yet supported")),
+        }
+    }
+}
+
+fn emit_heap_generator_step_fn(func: &JsFuncIr, chain: &HeapScopeChain) -> Result<String, String> {
+    let mut builder = GenBuilder::new();
+    let entry_pc = builder.alloc_block();
+    let done_pc = builder.alloc_block();
+    builder.blocks[done_pc] = "\
+        __realm.set(__gen_id, pingnative_js_runtime::property::PropKey::named(\"__pn_gen_done\"), pingnative_js_runtime::JsValue::Bool(true))?;\n\
+        let __res = __realm.new_object()?;\n\
+        __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"value\"), pingnative_js_runtime::JsValue::Undefined)?;\n\
+        __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"done\"), pingnative_js_runtime::JsValue::Bool(true))?;\n\
+        return Ok(pingnative_js_runtime::JsValue::Object(__res));".to_string();
+    builder.emit_seq(&func.body, chain, entry_pc, done_pc, None, None)?;
+
+    let mut out = format!(
+        "#[allow(unused_variables, unused_mut, unused_assignments, unreachable_code)]\n\
+         fn __ping_js_heap_gen_step_{}(__realm: &mut pingnative_js_runtime::Realm, __gen_id: pingnative_js_runtime::ObjectId, __sent_val: pingnative_js_runtime::JsValue) -> pingnative_js_runtime::JsResult<pingnative_js_runtime::JsValue> {{\n\
+             if __realm.get(__gen_id, &pingnative_js_runtime::property::PropKey::named(\"__pn_gen_done\"))?.to_boolean() {{\n\
+                 let __res = __realm.new_object()?;\n\
+                 __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"value\"), pingnative_js_runtime::JsValue::Undefined)?;\n\
+                 __realm.set(__res, pingnative_js_runtime::property::PropKey::named(\"done\"), pingnative_js_runtime::JsValue::Bool(true))?;\n\
+                 return Ok(pingnative_js_runtime::JsValue::Object(__res));\n\
+             }}\n\
+             let mut __scope = match __realm.get(__gen_id, &pingnative_js_runtime::property::PropKey::named(\"__pn_gen_cur_scope\"))? {{\n\
+                 pingnative_js_runtime::JsValue::Object(__cs) => __cs,\n\
+                 _ => match __realm.get(__gen_id, &pingnative_js_runtime::property::PropKey::named(\"__pn_gen_scope\"))? {{\n\
+                     pingnative_js_runtime::JsValue::Object(__s) => __s,\n\
+                     _ => return Err(__ping_err(\"PING-E1310: missing generator scope\")),\n\
+                 }},\n\
+             }};\n\
+             let mut __pc = match __realm.get(__gen_id, &pingnative_js_runtime::property::PropKey::named(\"__pn_gen_pc\"))? {{\n\
+                 pingnative_js_runtime::JsValue::Number(n) => n as usize,\n\
+                 _ => 0,\n\
+             }};\n\
+             loop {{\n\
+                 match __pc {{\n",
+        func.id
+    );
+    for (pc, blk) in builder.blocks.iter().enumerate() {
+        out.push_str(&format!("            {pc} => {{\n{blk}\n            }}\n"));
+    }
+    out.push_str(
+        "            _ => { __pc = 1; continue; }\n\
+                 }\n\
+             }\n\
+         }\n",
+    );
+    Ok(out)
 }

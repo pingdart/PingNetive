@@ -69,6 +69,7 @@ pub struct Intrinsics {
     pub weak_map_prototype: ObjectId,
     pub weak_set_prototype: ObjectId,
     pub iterator_prototype: ObjectId,
+    pub module_env: ObjectId,
     pub to_primitive_symbol: SymbolId,
 }
 
@@ -151,6 +152,7 @@ impl Realm {
         let weak_map_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
         let weak_set_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
         let iterator_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
+        let module_env = alloc(None, ObjectKind::Ordinary);
         let intrinsics = Intrinsics {
             object_prototype,
             function_prototype,
@@ -165,6 +167,7 @@ impl Realm {
             weak_map_prototype,
             weak_set_prototype,
             iterator_prototype,
+            module_env,
             to_primitive_symbol: SymbolId(0),
         };
         let mut realm = Realm {
@@ -319,6 +322,7 @@ impl Realm {
             self.intrinsics.weak_map_prototype,
             self.intrinsics.weak_set_prototype,
             self.intrinsics.iterator_prototype,
+            self.intrinsics.module_env,
         ];
         self.roots.collect_root_objects(&mut root_ids);
         let roots_bytes = self.roots.bytes();

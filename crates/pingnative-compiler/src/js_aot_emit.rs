@@ -1340,6 +1340,7 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
                 _ => "StateValue::Null".into(),
             }
         }
+        JsExpr::Yield { .. } => "StateValue::Null".into(),
     }
 }
 

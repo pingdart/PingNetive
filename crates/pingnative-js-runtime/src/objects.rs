@@ -16,7 +16,7 @@
 use crate::equality::same_value;
 use crate::error::{Abrupt, JsResult};
 use crate::handle::ObjectId;
-use crate::object::{HeapObject, ObjectKind};
+use crate::object::{HeapObject, ObjectKind, ProxyData};
 use crate::property::{PropKey, Property, PropertyDescriptor, PropertySlot};
 use crate::realm::Realm;
 use crate::trace::Trace;
@@ -60,6 +60,82 @@ impl Realm {
             self.heap.get(p)?;
         }
         self.alloc(HeapObject::new(proto, ObjectKind::Ordinary))
+    }
+
+    /// Creates a `Proxy(target, handler)`.
+    pub fn new_proxy(&mut self, target: ObjectId, handler: ObjectId) -> JsResult<ObjectId> {
+        self.heap.get(target)?;
+        self.heap.get(handler)?;
+        self.alloc(HeapObject::new(
+            None,
+            ObjectKind::Proxy(ProxyData {
+                target,
+                handler,
+                revoked: false,
+            }),
+        ))
+    }
+
+    /// Revokes a `Proxy` object.
+    pub fn revoke_proxy(&mut self, id: ObjectId) -> JsResult<()> {
+        if let ObjectKind::Proxy(p) = &mut self.heap.get_mut(id)?.kind {
+            p.revoked = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn proxy_parts(&mut self, id: ObjectId) -> JsResult<Option<(ObjectId, ObjectId)>> {
+        match self.heap.get(id)?.kind {
+            ObjectKind::Proxy(p) => {
+                if p.revoked {
+                    Err(self.throw_type_error(
+                        "Cannot perform operation on a Proxy that has been revoked",
+                    ))
+                } else {
+                    Ok(Some((p.target, p.handler)))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn prop_key_to_js(&self, key: &PropKey) -> JsValue {
+        match key {
+            PropKey::String(s) => JsValue::String(s.clone()),
+            PropKey::Index(i) => JsValue::string(&i.to_string()),
+            PropKey::Symbol(s) => JsValue::Symbol(*s),
+        }
+    }
+
+    fn is_callable_or_proxy(&self, val: &JsValue) -> JsResult<bool> {
+        let JsValue::Object(id) = val else {
+            return Ok(false);
+        };
+        let mut cur = *id;
+        for _ in 0..32 {
+            match self.heap.get(cur)?.kind {
+                ObjectKind::Function(_) => return Ok(true),
+                ObjectKind::Proxy(p) if !p.revoked => cur = p.target,
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
+    fn get_proxy_trap(&mut self, handler: ObjectId, trap_name: &str) -> JsResult<Option<JsValue>> {
+        let val = self.get(handler, &PropKey::named(trap_name))?;
+        match val {
+            JsValue::Undefined | JsValue::Null => Ok(None),
+            other => {
+                if self.is_callable_or_proxy(&other)? {
+                    Ok(Some(other))
+                } else {
+                    Err(self.throw_type_error(&format!(
+                        "'{trap_name}' on proxy handler is not a function"
+                    )))
+                }
+            }
+        }
     }
 
     pub fn get_prototype_of(&self, id: ObjectId) -> JsResult<Option<ObjectId>> {
@@ -167,6 +243,27 @@ impl Realm {
     /// `[[Get]]`: walks the prototype chain; an accessor's getter runs with the original object
     /// as `this`. A missing property is `undefined`.
     pub fn get(&mut self, id: ObjectId, key: &PropKey) -> JsResult<JsValue> {
+        self.get_with_receiver(id, key, JsValue::Object(id))
+    }
+
+    /// `[[Get]]` with an explicit `receiver` (used by `Proxy` and `Reflect.get`).
+    pub fn get_with_receiver(
+        &mut self,
+        id: ObjectId,
+        key: &PropKey,
+        receiver: JsValue,
+    ) -> JsResult<JsValue> {
+        if let Some((target, handler)) = self.proxy_parts(id)? {
+            if let Some(trap) = self.get_proxy_trap(handler, "get")? {
+                let k = self.prop_key_to_js(key);
+                return self.call(
+                    &trap,
+                    JsValue::Object(handler),
+                    &[JsValue::Object(target), k, receiver],
+                );
+            }
+            return self.get_with_receiver(target, key, receiver);
+        }
         let mut cursor = id;
         loop {
             match self.get_own_property(cursor, key)? {
@@ -179,9 +276,7 @@ impl Realm {
                     ..
                 }) => {
                     return match get {
-                        Some(getter) => {
-                            self.call(&JsValue::Object(getter), JsValue::Object(id), &[])
-                        }
+                        Some(getter) => self.call(&JsValue::Object(getter), receiver, &[]),
                         None => Ok(JsValue::Undefined),
                     };
                 }
@@ -193,9 +288,62 @@ impl Realm {
         }
     }
 
+    /// `[[HasProperty]]` (`key in obj` / `Reflect.has`), honoring `Proxy` `has` traps.
+    pub fn has_property_mut(&mut self, id: ObjectId, key: &PropKey) -> JsResult<bool> {
+        if let Some((target, handler)) = self.proxy_parts(id)? {
+            if let Some(trap) = self.get_proxy_trap(handler, "has")? {
+                let k = self.prop_key_to_js(key);
+                let res = self.call(
+                    &trap,
+                    JsValue::Object(handler),
+                    &[JsValue::Object(target), k],
+                )?;
+                return Ok(res.to_boolean());
+            }
+            return self.has_property_mut(target, key);
+        }
+        let mut cursor = id;
+        loop {
+            if self.get_own_property(cursor, key)?.is_some() {
+                return Ok(true);
+            }
+            match self.heap.get(cursor)?.proto {
+                Some(parent) => cursor = parent,
+                None => return Ok(false),
+            }
+        }
+    }
+
     /// `[[Set]]` with the object as its own receiver. `Ok(false)` means the assignment was
     /// rejected (a strict-mode caller throws `TypeError`; see [`Realm::put`]).
     pub fn set(&mut self, id: ObjectId, key: PropKey, value: JsValue) -> JsResult<bool> {
+        self.set_with_receiver(id, key, value, JsValue::Object(id))
+    }
+
+    /// `[[Set]]` with an explicit `receiver` (used by `Proxy` and `Reflect.set`).
+    pub fn set_with_receiver(
+        &mut self,
+        id: ObjectId,
+        key: PropKey,
+        value: JsValue,
+        receiver: JsValue,
+    ) -> JsResult<bool> {
+        if let Some((target, handler)) = self.proxy_parts(id)? {
+            if let Some(trap) = self.get_proxy_trap(handler, "set")? {
+                let k = self.prop_key_to_js(&key);
+                let res = self.call(
+                    &trap,
+                    JsValue::Object(handler),
+                    &[JsValue::Object(target), k, value, receiver],
+                )?;
+                return Ok(res.to_boolean());
+            }
+            return self.set_with_receiver(target, key, value, receiver);
+        }
+        let recv_id = match receiver {
+            JsValue::Object(rid) => rid,
+            _ => id,
+        };
         let mut holder = id;
         loop {
             match self.get_own_property(holder, &key)? {
@@ -204,19 +352,19 @@ impl Realm {
                         PropertySlot::Data {
                             writable: false, ..
                         } => Ok(false),
-                        PropertySlot::Data { .. } => self.set_on_receiver(id, key, value),
+                        PropertySlot::Data { .. } => self.set_on_receiver(recv_id, key, value),
                         PropertySlot::Accessor { set: None, .. } => Ok(false),
                         PropertySlot::Accessor {
                             set: Some(setter), ..
                         } => {
-                            self.call(&JsValue::Object(setter), JsValue::Object(id), &[value])?;
+                            self.call(&JsValue::Object(setter), receiver, &[value])?;
                             Ok(true)
                         }
                     };
                 }
                 None => match self.heap.get(holder)?.proto {
                     Some(parent) => holder = parent,
-                    None => return self.set_on_receiver(id, key, value),
+                    None => return self.set_on_receiver(recv_id, key, value),
                 },
             }
         }
@@ -274,6 +422,9 @@ impl Realm {
         key: PropKey,
         desc: PropertyDescriptor,
     ) -> JsResult<bool> {
+        if let Some((target, _)) = self.proxy_parts(id)? {
+            return self.define_own_property(target, key, desc);
+        }
         if desc.is_accessor_descriptor() && desc.is_data_descriptor() {
             return Err(self.throw_type_error(
                 "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
@@ -448,6 +599,18 @@ impl Realm {
 
     /// `[[Delete]]`: `Ok(false)` for a non-configurable property.
     pub fn delete(&mut self, id: ObjectId, key: &PropKey) -> JsResult<bool> {
+        if let Some((target, handler)) = self.proxy_parts(id)? {
+            if let Some(trap) = self.get_proxy_trap(handler, "deleteProperty")? {
+                let k = self.prop_key_to_js(key);
+                let res = self.call(
+                    &trap,
+                    JsValue::Object(handler),
+                    &[JsValue::Object(target), k],
+                )?;
+                return Ok(res.to_boolean());
+            }
+            return self.delete(target, key);
+        }
         let Some(existing) = self.get_own_property(id, key)? else {
             return Ok(true);
         };

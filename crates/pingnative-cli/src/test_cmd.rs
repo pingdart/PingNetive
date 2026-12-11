@@ -644,11 +644,15 @@ pub fn run_test_command(args: &[String]) -> Result<(), String> {
     let repo_root = find_repo_root();
     if suite == "conformance" {
         let out_path = find_val("--out").map(PathBuf::from);
+        let test262_dir = find_val("--test262-dir").map(PathBuf::from);
+        let limit = find_val("--limit").and_then(|s| s.parse::<usize>().ok());
         return crate::conformance_cmd::run_conformance_suite(
             &repo_root,
             &platform,
             &report,
             out_path.as_deref(),
+            test262_dir.as_deref(),
+            limit,
         );
     }
     let corpus_path = find_val("--corpus")

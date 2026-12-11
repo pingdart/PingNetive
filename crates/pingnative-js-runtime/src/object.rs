@@ -309,6 +309,14 @@ impl Trace for ArrayData {
     }
 }
 
+/// A Proxy object's target, handler, and revocation flag.
+#[derive(Clone, Copy, Debug)]
+pub struct ProxyData {
+    pub target: ObjectId,
+    pub handler: ObjectId,
+    pub revoked: bool,
+}
+
 /// What kind of object this is, with its kind-specific state.
 #[derive(Clone, Debug)]
 pub enum ObjectKind {
@@ -322,6 +330,7 @@ pub enum ObjectKind {
     WeakMap(WeakMapData),
     WeakSet(WeakSetData),
     Iterator(IteratorData),
+    Proxy(ProxyData),
 }
 
 /// An object stored in the heap.
@@ -443,6 +452,10 @@ impl Trace for HeapObject {
             ObjectKind::Map(m) => m.trace(visitor),
             ObjectKind::Set(s) => s.trace(visitor),
             ObjectKind::Iterator(it) => it.trace(visitor),
+            ObjectKind::Proxy(p) => {
+                p.target.trace(visitor);
+                p.handler.trace(visitor);
+            }
             ObjectKind::Scope(s) => {
                 s.parent.trace(visitor);
                 s.slots.iter().flatten().for_each(|v| v.trace(visitor));

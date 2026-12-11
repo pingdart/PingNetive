@@ -65,6 +65,7 @@ pub struct JsFuncIr {
     pub captures: Vec<(String, StateValue)>,
     pub is_async: bool,
     pub is_arrow: bool,
+    pub is_generator: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,6 +240,10 @@ pub enum JsExpr {
     UnaryTypeof(Box<JsExpr>),
     UnaryDelete(Box<JsExpr>),
     UnaryAwait(Box<JsExpr>),
+    Yield {
+        value: Option<Box<JsExpr>>,
+        delegate: bool,
+    },
     Binary {
         op: JsBinOp,
         left: Box<JsExpr>,
@@ -4011,6 +4016,7 @@ impl<'a> JsParser<'a> {
         local_classes: &HashMap<String, String>,
         is_async: bool,
     ) -> Option<(String, usize)> {
+        let is_generator = self.eat_kind(&JsTokKind::Star);
         let name = self.try_ident().unwrap_or_default();
         self.skip_ts_generics();
         let fn_id = bundle.push_fn(JsFuncIr {
@@ -4023,6 +4029,7 @@ impl<'a> JsParser<'a> {
             captures: Vec::new(),
             is_async,
             is_arrow: false,
+            is_generator,
         });
         let mut inner_fns = local_fns.clone();
         if !name.is_empty() {
@@ -4146,6 +4153,7 @@ impl<'a> JsParser<'a> {
                             captures,
                             is_async: is_method_async && mname != "constructor",
                             is_arrow: false,
+                            is_generator: false,
                         });
                         if mname == "constructor" {
                             cdef.ctor_fn = Some(id);
@@ -4827,6 +4835,29 @@ impl<'a> JsParser<'a> {
         env_consts: &BTreeMap<String, StateValue>,
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
+        if self.eat_kw("yield") {
+            let delegate = self.eat_kind(&JsTokKind::Star);
+            let value = if matches!(
+                self.peek().kind,
+                JsTokKind::Semicolon
+                    | JsTokKind::RBrace
+                    | JsTokKind::RParen
+                    | JsTokKind::RBracket
+                    | JsTokKind::Comma
+                    | JsTokKind::Colon
+                    | JsTokKind::Eof
+            ) {
+                None
+            } else {
+                Some(Box::new(self.parse_assign(
+                    bundle,
+                    local_fns,
+                    env_consts,
+                    local_classes,
+                )?))
+            };
+            return Ok(JsExpr::Yield { value, delegate });
+        }
         let mut lhs = self.parse_ternary(bundle, local_fns, env_consts, local_classes)?;
         if let JsExpr::FnRef(fid) = lhs {
             if matches!(
@@ -5252,6 +5283,7 @@ impl<'a> JsParser<'a> {
             JsTokKind::Ident(id) if id == "null" => Ok(JsExpr::Lit(StateValue::Null)),
             JsTokKind::Ident(id) if id == "undefined" => Ok(JsExpr::Undefined),
             JsTokKind::Ident(id) if id == "function" => {
+                let is_generator = self.eat_kind(&JsTokKind::Star);
                 let mut opt_name = String::new();
                 if let JsTokKind::Ident(_) = self.peek().kind {
                     opt_name = self.try_ident().unwrap_or_default();
@@ -5274,6 +5306,7 @@ impl<'a> JsParser<'a> {
                     captures: Vec::new(),
                     is_async: is_fn_async,
                     is_arrow: false,
+                    is_generator,
                 });
                 let mut fn_local = local_fns.clone();
                 if !opt_name.is_empty() {
@@ -5439,6 +5472,7 @@ impl<'a> JsParser<'a> {
                                 captures,
                                 is_async: false,
                                 is_arrow: false,
+                                is_generator: false,
                             });
                             entries.push(JsObjItem::Computed {
                                 key: k,
@@ -5507,6 +5541,7 @@ impl<'a> JsParser<'a> {
                                 captures,
                                 is_async: is_obj_method_async,
                                 is_arrow: false,
+                                is_generator: false,
                             });
                             entries.push(JsObjItem::Prop {
                                 key,
@@ -5600,6 +5635,7 @@ impl<'a> JsParser<'a> {
             captures,
             is_async,
             is_arrow: true,
+            is_generator: false,
         });
         Ok(JsExpr::FnRef(fid))
     }
@@ -5667,6 +5703,11 @@ fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
         | JsExpr::UnaryDelete(e)
         | JsExpr::UnaryAwait(e)
         | JsExpr::UnaryBitNot(e) => collect_expr_vars(e, out),
+        JsExpr::Yield { value, .. } => {
+            if let Some(e) = value {
+                collect_expr_vars(e, out);
+            }
+        }
         JsExpr::Assign { target, value, .. } => {
             collect_expr_vars(target, out);
             collect_expr_vars(value, out);
@@ -8153,6 +8194,9 @@ fn eval_js_expr_inner(
             Ok(unwrap_promise_val(&v))
         }
         JsExpr::Spread(inner) => eval_js_expr_in(inner, bundle, frame),
+        JsExpr::Yield { .. } => Err(StateValue::Text(
+            "PING-E1310: yield requires heap-mode generator lowering".into(),
+        )),
         JsExpr::Seq(items) => {
             let mut last = StateValue::Null;
             for item in items {

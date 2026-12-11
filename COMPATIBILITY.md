@@ -4,14 +4,14 @@
 
 ## 1. Platform Verification Matrix
 
-| Platform | Differential Pass (`207`) | Fail | Unverified | Conformance (`25` discovered / `22` selected) | Notes |
+| Platform | Differential Pass (`211`) | Fail | Unverified | Conformance (`25` discovered / `24` selected) | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **macOS (`darwin-arm64`)** | **207** | **0** | **0** | **22 PASS, 0 FAIL, 3 UNSUPPORTED_FEATURE** | Verified via `pingnative test --suite differential` & `--suite conformance` (`tests/conformance/report_macos.json`). |
-| **Windows (`x64`)** | 0 | 0 | 207 | `UNVERIFIED_ON_HOST` | Requires `windows-latest` CI runner in `.github/workflows/native-parity.yml` (`gh` CLI unavailable locally). |
-| **Linux (`x64`)** | 0 | 0 | 207 | `UNVERIFIED_ON_HOST` | Requires `ubuntu-latest` CI runner in `.github/workflows/native-parity.yml` (`gh` CLI unavailable locally). |
-| **Android (`arm64-v8a` / `x86_64`)** | 0 | 0 | 207 | `UNVERIFIED_ON_HOST` | Requires Android NDK/emulator runner. |
-| **iOS (Simulator / Device)** | 0 | 0 | 207 | `UNVERIFIED_ON_HOST` | Requires iOS Simulator / physical device runner. |
-| **Web Reference** | — | — | — | — | Reference execution via Node.js (`tests/differential/corpus.json`). |
+| **macOS (`darwin-arm64`)** | **211** | **0** | **0** | **24 PASS, 0 FAIL, 1 UNSUPPORTED_FEATURE (`eval`)** | Verified via `pingnative test --suite differential` & `--suite conformance` (`tests/conformance/report_macos.json`); upstream `tc39/test262@a0d14da` `types/number` sample: `19/21 PASS` (`report_upstream_sample.json`). |
+| **Windows (`x64`)** | 0 | 0 | 211 | `UNVERIFIED_ON_HOST` | Requires `windows-latest` CI runner in `.github/workflows/native-parity.yml` (`gh` CLI unavailable locally). |
+| **Linux (`x64`)** | 0 | 0 | 211 | `UNVERIFIED_ON_HOST` | Requires `ubuntu-latest` CI runner in `.github/workflows/native-parity.yml` (`gh` CLI unavailable locally). |
+| **Android (`arm64-v8a` / `x86_64`)** | 0 | 0 | 211 | `UNVERIFIED_ON_HOST` | `aarch64-linux-android` Rust target not installed on this host. |
+| **iOS (Simulator / Device)** | 0 | 0 | 211 | `UNVERIFIED_ON_HOST` (7/7 `PingNativeIosTests` XCTest passed on `iPhone Duo`) | `xcodebuild test` (`iOS 27.1` Simulator) passed `7/7`; full 211-case iOS differential harness pending. |
+| **Web Reference** | **211** | **0** | **0** | — | Verified via `pingnative test --suite differential --platform web` (`node v26.13.1`). |
 
 ## 2. M1–M11 Semantic Parity Status
 

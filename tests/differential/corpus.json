@@ -33,7 +33,7 @@
     "id": "ts_primitives_utf16_math",
     "category": "basic-ts-functions",
     "description": "Primitives, UTF-16 code units, scientific notation, Math helpers",
-    "ts": "const u = undefined;\nreturn [u === null, typeof u, typeof null, NaN === NaN, Object.is(NaN, NaN), \"😀\".length, Math.max(3, 9, 2), Math.floor(4.9)].join(\"|\");"
+    "ts": "const u = undefined;\nreturn [u === null, typeof u, typeof null, NaN === NaN, Object.is(NaN, NaN), \"\ud83d\ude00\".length, Math.max(3, 9, 2), Math.floor(4.9)].join(\"|\");"
   },
   {
     "id": "ts_m1_1_primitives_typeof_console",
@@ -45,7 +45,7 @@
     "id": "ts_m1_2_js_coercion_tricky_expressions",
     "category": "m2-operators-and-coercion",
     "description": "JS coercion, float precision, null==undefined, Boolean([])/{}, Infinity, UTF-16",
-    "ts": "return [1 + \"2\", \"5\" - 2, null == undefined, null === undefined, 0.1 + 0.2, NaN === NaN, Boolean([]), Boolean({}), 1 / 0, \"😀\".length].join(\"|\");"
+    "ts": "return [1 + \"2\", \"5\" - 2, null == undefined, null === undefined, 0.1 + 0.2, NaN === NaN, Boolean([]), Boolean({}), 1 / 0, \"\ud83d\ude00\".length].join(\"|\");"
   },
   {
     "id": "ts_calculate_total",
@@ -153,7 +153,7 @@
     "id": "ts_m3_6_for_of_for_in",
     "category": "m3-control-flow",
     "description": "Task M3.6: For-of array, for-in object keys, and Unicode code-point string for-of",
-    "ts": "const values = [10, 20, 30];\nlet total = 0;\nfor (const value of values) {\n  total += value;\n}\nconsole.log(total);\nconst obj: any = { name: \"PingNative\", version: 1 };\nfor (const key in obj) {\n  console.log(key + \":\" + obj[key]);\n}\nfor (const char of \"A😀B\") {\n  console.log(char);\n}"
+    "ts": "const values = [10, 20, 30];\nlet total = 0;\nfor (const value of values) {\n  total += value;\n}\nconsole.log(total);\nconst obj: any = { name: \"PingNative\", version: 1 };\nfor (const key in obj) {\n  console.log(key + \":\" + obj[key]);\n}\nfor (const char of \"A\ud83d\ude00B\") {\n  console.log(char);\n}"
   },
   {
     "id": "ts_m3_7_labeled_statements",
@@ -207,7 +207,7 @@
     "id": "crit_m7_stdlib",
     "category": "m7-stdlib",
     "description": "Critical M7: JSON, String.includes, UTF-16 length vs code points, RegExp.test, Date.getUTCFullYear, Uint8Array",
-    "ts": "const data = JSON.parse('{\"name\":\"PingNative\",\"value\":100}');\nconsole.log(data.name);\nconsole.log(JSON.stringify(data));\nconsole.log(\"PingNative\".includes(\"Native\"));\nconsole.log(\"A😀B\".length);\nconsole.log(Array.from(\"A😀B\").length);\nconsole.log(/^[a-z]+$/i.test(\"PingNative\"));\nconsole.log(new Date(\"2025-01-01T00:00:00Z\").getUTCFullYear());\nconst bytes = new Uint8Array([255, 256, 257]);\nconsole.log(JSON.stringify(Array.from(bytes)));"
+    "ts": "const data = JSON.parse('{\"name\":\"PingNative\",\"value\":100}');\nconsole.log(data.name);\nconsole.log(JSON.stringify(data));\nconsole.log(\"PingNative\".includes(\"Native\"));\nconsole.log(\"A\ud83d\ude00B\".length);\nconsole.log(Array.from(\"A\ud83d\ude00B\").length);\nconsole.log(/^[a-z]+$/i.test(\"PingNative\"));\nconsole.log(new Date(\"2025-01-01T00:00:00Z\").getUTCFullYear());\nconst bytes = new Uint8Array([255, 256, 257]);\nconsole.log(JSON.stringify(Array.from(bytes)));"
   },
   {
     "id": "crit_m8_async",
@@ -319,7 +319,7 @@
     "id": "exp_m1_12",
     "category": "m1-variables-and-types",
     "description": "M1 expanded: UTF-16 surrogate pairs",
-    "ts": "const s = 'A😀B'; console.log(s.length, s.charCodeAt(1), s.codePointAt(1), s.slice(0, 1));"
+    "ts": "const s = 'A\ud83d\ude00B'; console.log(s.length, s.charCodeAt(1), s.codePointAt(1), s.slice(0, 1));"
   },
   {
     "id": "exp_m1_13",
@@ -1255,5 +1255,36 @@
     "category": "m10-memory-and-runtime",
     "description": "M10 expanded: BigInt 5000-iteration Fibonacci",
     "ts": "let a = 0n; let b = 1n; for (let i = 0; i < 500; i++) { const t = a + b; a = b; b = t; } console.log(String(a).length, String(a).slice(0, 10));"
+  },
+  {
+    "id": "feat_proxy_reflect",
+    "category": "m6-objects-and-classes",
+    "description": "Proxy get, set, has, deleteProperty, apply traps and Reflect",
+    "ts": "const log: string[] = []; const target: any = { a: 1, b: 2 }; const p = new Proxy(target, { get(t: any, k: string, r: any) { log.push('get:' + k); return Reflect.get(t, k, r); }, set(t: any, k: string, v: any, r: any) { log.push('set:' + k + '=' + v); return Reflect.set(t, k, v, r); }, has(t: any, k: string) { log.push('has:' + k); return Reflect.has(t, k); }, deleteProperty(t: any, k: string) { log.push('del:' + k); return Reflect.deleteProperty(t, k); } }); console.log(p.a, 'b' in p); p.c = 3; delete p.b; console.log(target.c, 'b' in target, Reflect.ownKeys(target).join(','), log.join('|')); const fnP = new Proxy((x: number) => x + 1, { apply(fn: any, thisArg: any, args: any[]) { return Reflect.apply(fn, thisArg, args) * 10; } }); console.log(fnP(4));"
+  },
+  {
+    "id": "feat_generators_yield",
+    "category": "m7-stdlib",
+    "description": "Generator function*, yield, next(val), yield*, for..of, and spread",
+    "ts": "function* seq(n: number) { for (let i = 1; i <= n; i++) { const boost: any = yield i * 10; if (boost) { yield i * 10 + boost; } } return 99; } const g = seq(2); console.log(g.next().value, g.next(5).value, g.next().value, g.next().done); function* delegator() { yield 0; yield* [1, 2]; yield 3; } console.log([...delegator()].join(',')); const out: number[] = []; for (const v of delegator()) { out.push(v); } console.log(out.join('-'));"
+  },
+  {
+    "id": "feat_esm_circular",
+    "category": "m9-modules-and-errors",
+    "description": "Multi-file ES module circular import and shared state mutation",
+    "files": {
+      "a.mjs": "import { bVal } from './b.mjs';\nexport const aVal = 10;\nexport function getAB() { return aVal + bVal(); }\n",
+      "b.mjs": "import { aVal } from './a.mjs';\nexport function bVal() { return aVal * 2; }\n"
+    },
+    "ts": "import { getAB } from './a.mjs';\nconsole.log(getAB());"
+  },
+  {
+    "id": "feat_esm_live_binding",
+    "category": "m9-modules-and-errors",
+    "description": "Multi-file ES module live binding updates via exported mutator",
+    "files": {
+      "counter.mjs": "export let count = 1;\nexport function inc() { count += 1; }\nexport function getCount() { return count; }\n"
+    },
+    "ts": "import { count, inc, getCount } from './counter.mjs';\nconst before = getCount();\ninc();\nconsole.log(before, count, getCount());"
   }
 ]

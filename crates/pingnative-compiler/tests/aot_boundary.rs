@@ -894,7 +894,7 @@ fn main() {
     // Verify unsupported M5.6+ construct fails explicitly with PING-E1310 (no silent fallback)
     let unsupported_tsx = r#"
 import { useState } from "react";
-function probe() { return new Proxy({}, {}); }
+function probe() { return eval("1"); }
 export default function U() { const [s] = useState(() => probe()); return <text>{s}</text>; }
 "#;
     let unsupported_ir =

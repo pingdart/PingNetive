@@ -140,7 +140,7 @@ fn collect_test_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) -> Result
             collect_test_files(&p, root, out)?;
         } else if p.extension().and_then(|e| e.to_str()) == Some("js") {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !name.starts_with('_') {
+            if !name.starts_with('_') && !name.contains("_FIXTURE") {
                 out.push(p);
             }
         }
@@ -168,6 +168,8 @@ pub fn run_conformance_suite(
     platform: &str,
     report: &str,
     out_path: Option<&Path>,
+    custom_dir: Option<&Path>,
+    limit: Option<usize>,
 ) -> Result<(), String> {
     let conf_dir = repo_root.join("tests/conformance");
     let (pinned_revision, unsupported_set) =
@@ -177,9 +179,14 @@ pub fn run_conformance_suite(
     let assert_js = fs::read_to_string(conf_dir.join("harness/assert.js"))
         .map_err(|e| format!("Failed to read assert.js: {e}"))?;
 
-    let tests_root = conf_dir.join("tests");
+    let tests_root = custom_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| conf_dir.join("tests"));
     let mut files = Vec::new();
     collect_test_files(&tests_root, &tests_root, &mut files)?;
+    if let Some(max) = limit {
+        files.truncate(max);
+    }
 
     let total_discovered = files.len();
     let mut results = Vec::new();

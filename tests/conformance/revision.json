@@ -4,11 +4,8 @@
   "esEdition": "ES2024",
   "disclaimer": "Selected TC39 Test262 conformance subset for PingNative AOT; does not claim full ECMAScript specification compliance.",
   "unsupportedFeatures": [
-    "Proxy",
-    "Reflect",
     "eval",
     "with",
-    "generators",
     "async-iteration",
     "decorators",
     "Temporal",

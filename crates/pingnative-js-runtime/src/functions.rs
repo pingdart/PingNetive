@@ -108,6 +108,20 @@ impl Realm {
     /// (`PING-E1315`) when the call depth limit is exceeded; reports `Unsupported` when no
     /// dispatcher has been registered.
     pub fn call(&mut self, callee: &JsValue, this: JsValue, args: &[JsValue]) -> JsResult<JsValue> {
+        if let JsValue::Object(pid) = callee {
+            if let Some((target, handler)) = self.proxy_parts(*pid)? {
+                let trap = self.get(handler, &crate::property::PropKey::named("apply"))?;
+                if !matches!(trap, JsValue::Undefined | JsValue::Null) {
+                    let arg_arr = self.new_array_from(args.to_vec())?;
+                    return self.call(
+                        &trap,
+                        JsValue::Object(handler),
+                        &[JsValue::Object(target), this, JsValue::Object(arg_arr)],
+                    );
+                }
+                return self.call(&JsValue::Object(target), this, args);
+            }
+        }
         let function = match callee {
             JsValue::Object(id) if self.heap.get(*id)?.is_callable() => *id,
             _ => return Err(self.throw_type_error("value is not a function")),

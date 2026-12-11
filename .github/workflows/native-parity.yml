@@ -35,14 +35,21 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace Tests
+        run: cargo test --workspace
       - name: Build CLI
         run: cargo build -p pingnative-cli
       - name: Run Native Differential Suite
         run: |
           ./target/debug/pingnative test --suite differential --platform ${{ matrix.platform }} --native-only --report json > parity-report-${{ matrix.platform }}.json
+      - name: Run Test262 Conformance Suite
+        run: |
+          ./target/debug/pingnative test --suite conformance --platform ${{ matrix.platform }} --out conformance-report-${{ matrix.platform }}.json
       - name: Upload Parity Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: parity-report-${{ matrix.platform }}
-          path: parity-report-${{ matrix.platform }}.json
+          path: |
+            parity-report-${{ matrix.platform }}.json
+            conformance-report-${{ matrix.platform }}.json
