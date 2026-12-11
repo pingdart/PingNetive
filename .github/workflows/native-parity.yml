@@ -1,0 +1,48 @@
+name: Native Semantic Parity (M1-M11)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  differential-native:
+    name: Native Parity (${{ matrix.os_label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            os_label: macos-arm64
+            platform: macos
+          - os: ubuntu-latest
+            os_label: linux-x64
+            platform: linux
+          - os: windows-latest
+            os_label: windows-x64
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Format & Strict Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build CLI
+        run: cargo build -p pingnative-cli
+      - name: Run Native Differential Suite
+        run: |
+          ./target/debug/pingnative test --suite differential --platform ${{ matrix.platform }} --native-only --report json > parity-report-${{ matrix.platform }}.json
+      - name: Upload Parity Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-report-${{ matrix.platform }}
+          path: parity-report-${{ matrix.platform }}.json

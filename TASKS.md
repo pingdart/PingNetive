@@ -72,16 +72,15 @@
 
 ## Semantic Parity Milestones (`pingnative test --suite differential --platform macos --native-only`)
 - [x] **M1.3 — Advanced Data Type Semantics (`902f702`, `darwin-arm64`)**: **`14 PASS, 0 FAIL, 0 UNVERIFIED_ON_HOST`**. Added `JsValue::BigInt(JsBigInt)` (`i128` compact 24 B layout), `Symbol` + `Symbol.for`/`Symbol.keyFor` global registry, `Number.{MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, ...}`, and ECMA-262 `Math.round`.
-- [ ] **M1.4 — Arbitrary-Precision BigInt (Tracked Technical Debt)**: Upgrade `JsBigInt` from `i128` to a compact `i128` fast path with a heap-allocated arbitrary-precision integer fallback (preserving the 24-byte `JsValue` layout) so arithmetic and literals beyond signed 128-bit range do not overflow.
+- [x] **M1.4 — Arbitrary-Precision BigInt (`darwin-arm64`)**: Replaced fixed `i128` `JsBigInt` with pure-Rust `JsBigInt::Small(i64) | Big(Arc<BigIntRepr>)` in `crates/pingnative-js-runtime/src/bigint.rs` (preserving `size_of::<JsValue>() == 24`), supporting `2n ** 256n`, arbitrary-precision arithmetic, shifts, bitwise ops, and exact `f64` comparisons (`crit_m1_bigint`).
 - [x] **M2 — Operators and Type Conversion (`dba0af8`, `darwin-arm64`)**: **`20 PASS, 0 FAIL, 0 UNVERIFIED_ON_HOST`**. Added M2.1–M2.6 (`ts_m2_1_arithmetic`, `ts_m2_2_comparison_equality`, `ts_m2_3_logical_short_circuit`, `ts_m2_4_bitwise`, `ts_m2_5_optional_chaining_nullish`, `ts_m2_6_compound_assignments`), `?.` / `?.[...]` short-circuit optional chaining, `??=` / `||=` / `&&=` short-circuit logical assignments, `[] == 0` array-to-primitive `==` coercion, and `i64`-typed integer literal emission (`4294967296 | 0`).
-- [x] **M3 — Control Flow Semantic Parity (`darwin-arm64`)**: **`28 PASS, 0 FAIL, 0 UNVERIFIED_ON_HOST`**. Added M3.1–M3.8 (`ts_m3_1_conditions`, `ts_m3_2_for_loops`, `ts_m3_3_while_do_while`, `ts_m3_4_break_continue`, `ts_m3_5_switch_fallthrough`, `ts_m3_6_for_of_for_in`, `ts_m3_7_labeled_statements`, `ts_m3_8_evaluation_order`), `do { ... } while (...)` (`JsStmt::DoWhile`), labeled statements (`JsStmt::Labeled`, `break label;`, `continue label;`), `switch` strict-equality matching with fallthrough and labeled block `break`, `for-in` enumerable own-key iteration (`__ping_heap_for_in_keys`), and `for` loop `<step>` placement so `continue` / `continue label` always executes the step expression.
+- [x] **M3 — Control Flow Semantic Parity (`db194fc`, `darwin-arm64`)**: **`28 PASS, 0 FAIL, 0 UNVERIFIED_ON_HOST`**. Added M3.1–M3.8 (`ts_m3_1_conditions`–`ts_m3_8_evaluation_order`), `do-while`, labeled statements, `switch` fallthrough, `for-in` enumerable keys, and `for` step execution on `continue`.
+- [x] **M1–M10 Critical Regression Suite + M11 CI (`darwin-arm64`)**: **`38 PASS, 0 FAIL, 0 UNVERIFIED_ON_HOST`**. Added `crit_m1_bigint` through `crit_m10_memory_stress`, `M2.7`/`M2.8` property/index logical assignment, `Object.create` + prototype-chain `for-in`, TypeScript `this: Type` erasure, sparse-preserving `Array.map` + `Array.splice`, `class`/`extends`/`super()`/`super` getters/`instanceof`, `RegExp.test`/`Date`/`Uint8Array`/`Array.from`, native `Promise.all` + FIFO microtask queue + `async`/`await`, `try`/`catch`/`finally` + `ErrorKind::SyntaxError`, `.github/workflows/native-parity.yml`, and [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ### Semantic Parity Technical Debt Register
 | ID | Pending Functionality | Priority |
 | --- | --- | --- |
-| `M1.4` | Arbitrary-precision `BigInt` (beyond `i128`) | P1 |
-| `M2.7` | Logical assignment (`??=`, `\|\|=`, `&&=`) on object properties | P0 |
-| `M2.8` | Logical assignment (`??=`, `\|\|=`, `&&=`) on array indexes | P0 |
-| `M2.9` | Custom `valueOf` and `toString` coercion in `==` | P0 |
+| `M2.9` | Custom `valueOf`, `toString`, and `Symbol.toPrimitive` coercion in `==` | P0 |
 | `M2.10` | Optional chaining function calls (`fn?.()`) and continuous-chain short-circuiting (`a?.b.c`) | P0 |
-| `M11` | Same-commit cross-platform verification (Windows, Linux, Android, iOS) | P0 |
+| `M9.1` | Multi-file ES module live bindings and cyclic import differential fixtures | P0 |
+| `M11` | Same-commit cross-platform verification (Windows, Linux, Android, iOS) & TC39 Test262 integration | P0 |

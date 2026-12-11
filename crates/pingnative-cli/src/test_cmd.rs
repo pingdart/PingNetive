@@ -410,7 +410,14 @@ fn main() {
                 actual: "RUSTC_ERROR".into(),
                 duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 native_only_clean: true,
-                detail: err.chars().take(400).collect(),
+                detail: err
+                    .chars()
+                    .rev()
+                    .take(1200)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect(),
             });
             continue;
         }

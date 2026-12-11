@@ -363,8 +363,11 @@ pub struct JsCompilerSession {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct JsClassDef {
+    pub parent: Option<String>,
     pub ctor_fn: Option<usize>,
     pub methods: BTreeMap<String, usize>,
+    pub getters: BTreeMap<String, usize>,
+    pub setters: BTreeMap<String, usize>,
 }
 
 struct ModuleScanState<'a> {
@@ -1540,7 +1543,7 @@ impl JsCompilerSession {
                                         self.bundle.classes.entry(lhs.clone()).or_insert_with(
                                             || JsClassDef {
                                                 ctor_fn: ctor_id,
-                                                methods: BTreeMap::new(),
+                                                ..Default::default()
                                             },
                                         );
                                     if entry.ctor_fn.is_none() {
@@ -3850,6 +3853,13 @@ impl<'a> JsParser<'a> {
             } else {
                 None
             };
+            if params.is_empty()
+                && matches!(&pat, JsPattern::Ident(n) if n == "this")
+                && default.is_none()
+            {
+                let _ = self.eat_kind(&JsTokKind::Comma);
+                continue;
+            }
             params.push(JsParam {
                 pattern: pat,
                 default,
@@ -4038,11 +4048,16 @@ impl<'a> JsParser<'a> {
     ) -> Option<(String, JsClassDef, Vec<(String, usize)>)> {
         let name = self.try_ident()?;
         self.skip_ts_generics();
-        if self.eat_kw("extends") {
-            let _ = self.try_ident();
-        }
+        let parent_name = if self.eat_kw("extends") {
+            self.try_ident()
+        } else {
+            None
+        };
         self.expect_kind(&JsTokKind::LBrace).ok()?;
-        let mut cdef = JsClassDef::default();
+        let mut cdef = JsClassDef {
+            parent: parent_name,
+            ..Default::default()
+        };
         let mut static_methods: Vec<(String, usize)> = Vec::new();
         while self.peek().kind != JsTokKind::RBrace && self.peek().kind != JsTokKind::Eof {
             let before = self.pos;
@@ -4062,9 +4077,11 @@ impl<'a> JsParser<'a> {
                     self.bump();
                 }
             }
-            let is_getter = (self.is_kw("get") || self.is_kw("set"))
+            let is_getter = self.is_kw("get") && matches!(self.peek_n(1).kind, JsTokKind::Ident(_));
+            let is_setter = !is_getter
+                && self.is_kw("set")
                 && matches!(self.peek_n(1).kind, JsTokKind::Ident(_));
-            if is_getter {
+            if is_getter || is_setter {
                 self.bump();
             }
             let mname = if self.peek().kind == JsTokKind::LBracket {
@@ -4119,6 +4136,10 @@ impl<'a> JsParser<'a> {
                         });
                         if mname == "constructor" {
                             cdef.ctor_fn = Some(id);
+                        } else if is_getter {
+                            cdef.getters.insert(mname, id);
+                        } else if is_setter {
+                            cdef.setters.insert(mname, id);
                         } else if is_static {
                             static_methods.push((mname, id));
                         } else {
@@ -4294,6 +4315,14 @@ impl<'a> JsParser<'a> {
                 }
                 return Ok(None);
             }
+        }
+        if self.eat_kw("class") {
+            if let Some((cname, cdef, _statics)) =
+                self.parse_class_def(bundle, local_fns, env_consts, local_classes)
+            {
+                bundle.classes.insert(cname, cdef);
+            }
+            return Ok(None);
         }
         let is_var = self.eat_kw("var");
         if is_var || self.eat_kw("const") || self.eat_kw("let") {
@@ -4571,6 +4600,7 @@ impl<'a> JsParser<'a> {
             if self.eat_kw("catch") {
                 if self.eat_kind(&JsTokKind::LParen) {
                     catch_var = self.try_ident();
+                    self.skip_ts_type_annotation();
                     let _ = self.eat_kind(&JsTokKind::RParen);
                 }
                 catch_body = self.parse_block(bundle, local_fns, env_consts, local_classes)?;

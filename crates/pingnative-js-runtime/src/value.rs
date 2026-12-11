@@ -13,26 +13,7 @@ use crate::string::JsString;
 ///
 /// There is no BigInt variant: BigInt is unsupported until implemented, and the compiler must
 /// reject it with a diagnostic rather than approximate it.
-/// Compact 8-byte-aligned 128-bit signed integer for `JsValue::BigInt`,
-/// keeping `size_of::<JsValue>() == 24`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct JsBigInt([u64; 2]);
-
-impl JsBigInt {
-    pub const fn from_i128(v: i128) -> Self {
-        Self([v as u64, (v >> 64) as u64])
-    }
-
-    pub const fn get(self) -> i128 {
-        (((self.0[1] as u128) << 64) | (self.0[0] as u128)) as i128
-    }
-}
-
-impl std::fmt::Display for JsBigInt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.get())
-    }
-}
+pub use crate::bigint::JsBigInt;
 
 /// Every JavaScript value that generated native code can hold.
 ///
@@ -110,7 +91,7 @@ impl JsValue {
             JsValue::Bool(b) => *b,
             JsValue::Number(n) => !(n.is_nan() || *n == 0.0),
             JsValue::String(s) => !s.is_empty(),
-            JsValue::BigInt(n) => n.get() != 0,
+            JsValue::BigInt(n) => !n.is_zero(),
             JsValue::Symbol(_) | JsValue::Object(_) => true,
         }
     }

@@ -81,13 +81,9 @@ pub fn loose_equals<C: ObjectCoercion>(
         _ if same_type(a, b) => Ok(strict_equals(a, b)),
         (Number(x), String(s)) => Ok(*x == string_to_number(s)),
         (String(s), Number(y)) => Ok(string_to_number(s) == *y),
-        (BigInt(x), Number(y)) | (Number(y), BigInt(x)) => Ok(y.is_finite()
-            && y.fract() == 0.0
-            && *y >= (i128::MIN as f64)
-            && *y <= (i128::MAX as f64)
-            && (*y as i128) == x.get()),
+        (BigInt(x), Number(y)) | (Number(y), BigInt(x)) => Ok(x.eq_f64(*y)),
         (BigInt(x), String(s)) | (String(s), BigInt(x)) => {
-            Ok(s.trim().to_string_lossy().parse::<i128>().ok() == Some(x.get()))
+            Ok(crate::bigint::JsBigInt::from_js_str(&s.to_string_lossy()).as_ref() == Some(x))
         }
         (Bool(x), _) => loose_equals(ctx, &Number(if *x { 1.0 } else { 0.0 }), b),
         (_, Bool(y)) => loose_equals(ctx, a, &Number(if *y { 1.0 } else { 0.0 })),

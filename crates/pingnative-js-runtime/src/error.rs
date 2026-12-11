@@ -39,6 +39,7 @@ pub enum ErrorKind {
     TypeError,
     RangeError,
     ReferenceError,
+    SyntaxError,
 }
 
 impl ErrorKind {
@@ -48,6 +49,7 @@ impl ErrorKind {
             ErrorKind::TypeError => "TypeError",
             ErrorKind::RangeError => "RangeError",
             ErrorKind::ReferenceError => "ReferenceError",
+            ErrorKind::SyntaxError => "SyntaxError",
         }
     }
 }

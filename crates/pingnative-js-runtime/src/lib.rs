@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bigint;
 pub mod collections;
 pub mod equality;
 pub mod error;
@@ -38,6 +39,7 @@ pub mod value;
 mod arrays;
 mod objects;
 
+pub use bigint::JsBigInt;
 pub use collections::{IteratorData, IteratorKind, MapData, SetData, WeakMapData, WeakSetData};
 pub use equality::{loose_equals, same_value, same_value_zero, strict_equals, ObjectCoercion};
 pub use error::{
@@ -56,4 +58,4 @@ pub use property::{PropKey, Property, PropertyDescriptor, PropertySlot};
 pub use realm::{Intrinsics, NativeDispatch, Realm, RealmConfig};
 pub use string::JsString;
 pub use trace::Trace;
-pub use value::{ConversionError, JsBigInt, JsValue, PrimitiveHint};
+pub use value::{ConversionError, JsValue, PrimitiveHint};

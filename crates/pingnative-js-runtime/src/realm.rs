@@ -63,6 +63,7 @@ pub struct Intrinsics {
     pub type_error_prototype: ObjectId,
     pub range_error_prototype: ObjectId,
     pub reference_error_prototype: ObjectId,
+    pub syntax_error_prototype: ObjectId,
     pub map_prototype: ObjectId,
     pub set_prototype: ObjectId,
     pub weak_map_prototype: ObjectId,
@@ -77,6 +78,7 @@ impl Intrinsics {
             ErrorKind::TypeError => self.type_error_prototype,
             ErrorKind::RangeError => self.range_error_prototype,
             ErrorKind::ReferenceError => self.reference_error_prototype,
+            ErrorKind::SyntaxError => self.syntax_error_prototype,
         }
     }
 }
@@ -142,6 +144,7 @@ impl Realm {
         let type_error_prototype = alloc(Some(error_prototype), ObjectKind::Ordinary);
         let range_error_prototype = alloc(Some(error_prototype), ObjectKind::Ordinary);
         let reference_error_prototype = alloc(Some(error_prototype), ObjectKind::Ordinary);
+        let syntax_error_prototype = alloc(Some(error_prototype), ObjectKind::Ordinary);
         let map_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
         let set_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
         let weak_map_prototype = alloc(Some(object_prototype), ObjectKind::Ordinary);
@@ -155,6 +158,7 @@ impl Realm {
             type_error_prototype,
             range_error_prototype,
             reference_error_prototype,
+            syntax_error_prototype,
             map_prototype,
             set_prototype,
             weak_map_prototype,
@@ -183,6 +187,7 @@ impl Realm {
             (type_error_prototype, ErrorKind::TypeError),
             (range_error_prototype, ErrorKind::RangeError),
             (reference_error_prototype, ErrorKind::ReferenceError),
+            (syntax_error_prototype, ErrorKind::SyntaxError),
         ] {
             realm
                 .define_builtin(proto, "name", JsValue::string(kind.name()))
@@ -306,6 +311,7 @@ impl Realm {
             self.intrinsics.type_error_prototype,
             self.intrinsics.range_error_prototype,
             self.intrinsics.reference_error_prototype,
+            self.intrinsics.syntax_error_prototype,
             self.intrinsics.map_prototype,
             self.intrinsics.set_prototype,
             self.intrinsics.weak_map_prototype,
