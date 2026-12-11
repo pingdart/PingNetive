@@ -52,6 +52,9 @@ examples/*/ios/
 google-services.json
 GoogleService-Info.plist
 
+# Local caches (Test262 checkout, generated reports)
+.cache/
+
 # Logs, OS & editor junk
 *.log
 .DS_Store

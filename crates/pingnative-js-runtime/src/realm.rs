@@ -69,6 +69,7 @@ pub struct Intrinsics {
     pub weak_map_prototype: ObjectId,
     pub weak_set_prototype: ObjectId,
     pub iterator_prototype: ObjectId,
+    pub to_primitive_symbol: SymbolId,
 }
 
 impl Intrinsics {
@@ -164,11 +165,12 @@ impl Realm {
             weak_map_prototype,
             weak_set_prototype,
             iterator_prototype,
+            to_primitive_symbol: SymbolId(0),
         };
         let mut realm = Realm {
             id,
             heap,
-            symbols: Vec::new(),
+            symbols: vec![Some(JsString::new("Symbol.toPrimitive"))],
             symbol_registry: std::collections::HashMap::new(),
             intrinsics,
             roots: RootTable::default(),

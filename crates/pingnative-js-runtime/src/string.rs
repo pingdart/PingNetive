@@ -265,6 +265,67 @@ impl JsString {
         }
     }
 
+    /// `String.prototype.split(separator, limit)` for a string (non-regexp) separator.
+    ///
+    /// An empty separator splits into individual UTF-16 code units, matching the
+    /// specification (surrogate pairs therefore produce two entries).
+    pub fn split(&self, separator: &JsString, limit: f64) -> Vec<JsString> {
+        let max = if limit.is_nan() {
+            0
+        } else {
+            to_integer_or_infinity(limit).clamp(0.0, u32::MAX as f64) as usize
+        };
+        if max == 0 {
+            return Vec::new();
+        }
+        if separator.is_empty() {
+            let mut out = Vec::new();
+            for i in 0..self.len() {
+                if out.len() >= max {
+                    break;
+                }
+                out.push(self.sub(i, i + 1));
+            }
+            return out;
+        }
+        let len = self.len();
+        let slen = separator.len();
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let mut last = 0usize;
+        while pos + slen <= len {
+            if self.matches_at(pos, separator) {
+                if out.len() + 1 >= max {
+                    out.push(self.sub(last, pos));
+                    return out;
+                }
+                out.push(self.sub(last, pos));
+                pos += slen;
+                last = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        if out.len() < max {
+            out.push(self.sub(last, len));
+        }
+        out
+    }
+
+    /// `String.prototype.replace(search, replacement)` for a string search and
+    /// string replacement (first occurrence only).
+    pub fn replace_first(&self, search: &JsString, replacement: &JsString) -> JsString {
+        match self.index_of(search, 0.0) {
+            Some(pos) => {
+                let mut units: Vec<u16> = self.code_units().take(pos).collect();
+                units.extend(replacement.code_units());
+                units.extend(self.code_units().skip(pos + search.len()));
+                JsString::from_unit_vec(units)
+            }
+            None => self.clone(),
+        }
+    }
+
     pub fn trim(&self) -> JsString {
         self.trim_with(true, true)
     }
@@ -671,6 +732,47 @@ mod tests {
     fn debug_escapes_unpaired_surrogates() {
         let s = JsString::from_code_units(&[0x61, 0xD83D]);
         assert_eq!(format!("{s:?}"), "\"a\\uD83D\"");
+    }
+
+    #[test]
+    fn split_follows_string_prototype_semantics() {
+        let s = JsString::new("a,b,c");
+        let sep = JsString::new(",");
+        let parts = |v: Vec<JsString>| {
+            v.into_iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parts(s.split(&sep, u32::MAX as f64)), ["a", "b", "c"]);
+        assert_eq!(parts(s.split(&sep, 2.0)), ["a", "b"]);
+        assert_eq!(parts(s.split(&sep, 1.0)), ["a"]);
+        assert_eq!(parts(s.split(&sep, 0.0)), Vec::<String>::new());
+        assert_eq!(
+            parts(JsString::new("abc").split(&JsString::empty(), u32::MAX as f64)),
+            ["a", "b", "c"]
+        );
+        assert_eq!(
+            parts(JsString::new("abc").split(&JsString::new("-"), 10.0)),
+            ["abc"]
+        );
+        assert_eq!(parts(JsString::new(",a,").split(&sep, 10.0)), ["", "a", ""]);
+    }
+
+    #[test]
+    fn replace_first_replaces_only_the_first_match() {
+        let s = JsString::new("foo bar foo");
+        assert_eq!(
+            s.replace_first(&JsString::new("foo"), &JsString::new("baz")),
+            JsString::new("baz bar foo")
+        );
+        assert_eq!(
+            s.replace_first(&JsString::new("missing"), &JsString::new("x")),
+            s
+        );
+        assert_eq!(
+            JsString::new("abc").replace_first(&JsString::empty(), &JsString::new("X")),
+            JsString::new("Xabc")
+        );
     }
 
     #[test]

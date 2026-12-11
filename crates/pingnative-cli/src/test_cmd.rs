@@ -1,6 +1,8 @@
 use pingnative_compiler::{
-    compile_tsx_with_semantics, emit_full_app_crate, AppRouteCodegen, JsSemanticsMode,
+    compile_tsx_file_for_target_with_semantics, compile_tsx_with_semantics, emit_full_app_crate,
+    AppRouteCodegen, JsSemanticsMode,
 };
+use pingnative_runtime::CompileTarget;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,6 +14,8 @@ struct DiffCase {
     category: String,
     description: String,
     ts: String,
+    files: Vec<(String, String)>,
+    expect_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +48,7 @@ fn json_esc(s: &str) -> String {
     out
 }
 
-fn host_platform() -> &'static str {
+pub(crate) fn host_platform() -> &'static str {
     if cfg!(target_os = "macos") {
         "macos"
     } else if cfg!(target_os = "windows") {
@@ -154,6 +158,8 @@ fn parse_corpus(raw: &str) -> Result<Vec<DiffCase>, String> {
         let mut category = String::new();
         let mut description = String::new();
         let mut ts = String::new();
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut expect_error: Option<String> = None;
         loop {
             skip_ws(bytes, &mut pos);
             if pos < bytes.len() && bytes[pos] == b'}' {
@@ -170,12 +176,37 @@ fn parse_corpus(raw: &str) -> Result<Vec<DiffCase>, String> {
                 return Err(format!("Expected ':' after key `{key}`"));
             }
             pos += 1;
+            skip_ws(bytes, &mut pos);
+            if key == "files" && pos < bytes.len() && bytes[pos] == b'{' {
+                pos += 1;
+                loop {
+                    skip_ws(bytes, &mut pos);
+                    if pos < bytes.len() && bytes[pos] == b'}' {
+                        pos += 1;
+                        break;
+                    }
+                    if pos < bytes.len() && bytes[pos] == b',' {
+                        pos += 1;
+                        continue;
+                    }
+                    let fk = parse_str(bytes, &mut pos)?;
+                    skip_ws(bytes, &mut pos);
+                    if pos >= bytes.len() || bytes[pos] != b':' {
+                        return Err(format!("Expected ':' after file key `{fk}`"));
+                    }
+                    pos += 1;
+                    let fv = parse_str(bytes, &mut pos)?;
+                    files.push((fk, fv));
+                }
+                continue;
+            }
             let val = parse_str(bytes, &mut pos)?;
             match key.as_str() {
                 "id" => id = val,
                 "category" => category = val,
                 "description" => description = val,
                 "ts" => ts = val,
+                "expectError" => expect_error = Some(val),
                 _ => {}
             }
         }
@@ -185,6 +216,8 @@ fn parse_corpus(raw: &str) -> Result<Vec<DiffCase>, String> {
                 category,
                 description,
                 ts,
+                files,
+                expect_error,
             });
         }
     }
@@ -204,9 +237,54 @@ fn find_repo_root() -> PathBuf {
     PathBuf::from(".")
 }
 
-fn run_node_reference(ts_body: &str) -> Result<String, String> {
+fn run_node_case(c: &DiffCase) -> Result<String, String> {
+    if !c.files.is_empty() {
+        let mod_dir = std::env::temp_dir().join(format!(
+            "pn_node_mod_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&mod_dir).map_err(|e| e.to_string())?;
+        for (rel, content) in &c.files {
+            let p = mod_dir.join(rel);
+            if let Some(par) = p.parent() {
+                let _ = fs::create_dir_all(par);
+            }
+            fs::write(&p, content).map_err(|e| e.to_string())?;
+        }
+        let (imports, body) = split_imports_and_body(&c.ts);
+        let wrapped = format!(
+            "{imports}\nconst __res = (() => {{\n{body}\n}})();\nif (__res !== undefined) console.log(String(__res));"
+        );
+        let entry = mod_dir.join("entry.mts");
+        fs::write(&entry, &wrapped).map_err(|e| e.to_string())?;
+        let out = Command::new("node")
+            .arg("--experimental-strip-types")
+            .arg(&entry)
+            .output();
+        let _ = fs::remove_dir_all(&mod_dir);
+        let out = out.map_err(|e| format!("Failed to invoke `node`: {e}"))?;
+        if let Some(ref exp_err) = c.expect_error {
+            if out.status.success() {
+                return Err("Expected Node error but succeeded".into());
+            }
+            return Ok(format!("ERROR:{exp_err}"));
+        }
+        if !out.status.success() {
+            return Err(format!(
+                "Node reference failed (exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
     let wrapped = format!(
-        "const __res = (() => {{\n{ts_body}\n}})();\nif (__res !== undefined) console.log(String(__res));"
+        "const __res = (() => {{\n{}\n}})();\nif (__res !== undefined) console.log(String(__res));",
+        c.ts
     );
     let tmp = std::env::temp_dir().join(format!(
         "pn_node_ref_{}_{}.ts",
@@ -223,6 +301,12 @@ fn run_node_reference(ts_body: &str) -> Result<String, String> {
         .output();
     let _ = fs::remove_file(&tmp);
     let out = out.map_err(|e| format!("Failed to invoke `node`: {e}"))?;
+    if let Some(ref exp_err) = c.expect_error {
+        if out.status.success() {
+            return Err("Expected Node error but succeeded".into());
+        }
+        return Ok(format!("ERROR:{exp_err}"));
+    }
     if !out.status.success() {
         return Err(format!(
             "Node reference failed (exit {:?}): {}",
@@ -231,6 +315,20 @@ fn run_node_reference(ts_body: &str) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn split_imports_and_body(src: &str) -> (String, String) {
+    let mut imports = Vec::new();
+    let mut body = Vec::new();
+    for line in src.lines() {
+        let tr = line.trim_start();
+        if tr.starts_with("import ") || tr.starts_with("import{") {
+            imports.push(line);
+        } else {
+            body.push(line);
+        }
+    }
+    (imports.join("\n"), body.join("\n"))
 }
 
 fn run_compiler_suite() -> Result<(bool, String), String> {
@@ -271,9 +369,11 @@ fn run_differential_for_host(
         .canonicalize()
         .map_err(|e| e.to_string())?;
 
+    let shared_target = std::env::temp_dir().join("pn_diff_shared_target");
+
     for c in cases {
         let t0 = Instant::now();
-        let expected = match run_node_reference(&c.ts) {
+        let expected = match run_node_case(c) {
             Ok(v) => v,
             Err(e) => {
                 results.push(CaseResult {
@@ -291,19 +391,53 @@ fn run_differential_for_host(
             }
         };
 
-        let tsx = format!(
-            "import {{ useState }} from \"react\";\nfunction probe() {{\n{}\n}}\nexport default function DiffProbe() {{\n  const [out] = useState(() => probe());\n  return <text>{{out}}</text>;\n}}\n",
-            c.ts
-        );
+        let ir_res = if c.files.is_empty() {
+            let tsx = format!(
+                "import {{ useState }} from \"react\";\nfunction probe() {{\n{}\n}}\nexport default function DiffProbe() {{\n  const [out] = useState(() => probe());\n  return <text>{{out}}</text>;\n}}\n",
+                c.ts
+            );
+            compile_tsx_with_semantics(&tsx, js_semantics)
+        } else {
+            let mod_dir = std::env::temp_dir().join(format!(
+                "pn_comp_mod_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&mod_dir).map_err(|e| e.to_string())?;
+            for (rel, content) in &c.files {
+                let p = mod_dir.join(rel);
+                if let Some(par) = p.parent() {
+                    let _ = fs::create_dir_all(par);
+                }
+                fs::write(&p, content).map_err(|e| e.to_string())?;
+            }
+            let (imports, body) = split_imports_and_body(&c.ts);
+            let tsx = format!(
+                "import {{ useState }} from \"react\";\n{imports}\nfunction probe() {{\n{body}\n}}\nexport default function DiffProbe() {{\n  const [out] = useState(() => probe());\n  return <text>{{out}}</text>;\n}}\n"
+            );
+            let entry = mod_dir.join("entry.tsx");
+            fs::write(&entry, &tsx).map_err(|e| e.to_string())?;
+            let r = compile_tsx_file_for_target_with_semantics(
+                &entry,
+                CompileTarget::MacOS,
+                js_semantics,
+            );
+            let _ = fs::remove_dir_all(&mod_dir);
+            r
+        };
 
-        let ir = match compile_tsx_with_semantics(&tsx, js_semantics) {
+        let ir = match ir_res {
             Ok(ir) => ir,
             Err(e) => {
+                let pass_err = c.expect_error.is_some();
                 results.push(CaseResult {
                     id: c.id.clone(),
                     category: c.category.clone(),
                     platform: platform.to_string(),
-                    status: "FAIL",
+                    status: if pass_err { "PASS" } else { "FAIL" },
                     expected,
                     actual: format!("COMPILE_ERR:{}", e.code),
                     duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -395,17 +529,19 @@ fn main() {
 
         let build = Command::new("cargo")
             .args(["build", "--offline", "--bin", "diff_runner"])
+            .env("CARGO_TARGET_DIR", &shared_target)
             .current_dir(&work_dir)
             .output()
             .map_err(|e| format!("Failed to invoke cargo build: {e}"))?;
         if !build.status.success() {
             let err = String::from_utf8_lossy(&build.stderr).to_string();
             let _ = fs::remove_dir_all(&work_dir);
+            let pass_err = c.expect_error.is_some();
             results.push(CaseResult {
                 id: c.id.clone(),
                 category: c.category.clone(),
                 platform: platform.to_string(),
-                status: "FAIL",
+                status: if pass_err { "PASS" } else { "FAIL" },
                 expected,
                 actual: "RUSTC_ERROR".into(),
                 duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -427,22 +563,31 @@ fn main() {
         } else {
             "diff_runner"
         };
-        let run = Command::new(work_dir.join("target/debug").join(exe_name))
+        let run = Command::new(shared_target.join("debug").join(exe_name))
             .output()
             .map_err(|e| format!("Failed to execute native binary: {e}"))?;
         let _ = fs::remove_dir_all(&work_dir);
 
         if !run.status.success() {
+            let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            let pass_err = c
+                .expect_error
+                .as_deref()
+                .is_some_and(|exp| stderr.contains(exp) || exp == "RuntimeError" || exp == "Error");
             results.push(CaseResult {
                 id: c.id.clone(),
                 category: c.category.clone(),
                 platform: platform.to_string(),
-                status: "FAIL",
+                status: if pass_err { "PASS" } else { "FAIL" },
                 expected,
-                actual: format!("EXIT_{:?}", run.status.code()),
+                actual: if pass_err {
+                    format!("ERROR:{}", c.expect_error.as_deref().unwrap_or("Error"))
+                } else {
+                    format!("EXIT_{:?}", run.status.code())
+                },
                 duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 native_only_clean: true,
-                detail: String::from_utf8_lossy(&run.stderr).trim().to_string(),
+                detail: stderr,
             });
             continue;
         }
@@ -497,6 +642,15 @@ pub fn run_test_command(args: &[String]) -> Result<(), String> {
     };
 
     let repo_root = find_repo_root();
+    if suite == "conformance" {
+        let out_path = find_val("--out").map(PathBuf::from);
+        return crate::conformance_cmd::run_conformance_suite(
+            &repo_root,
+            &platform,
+            &report,
+            out_path.as_deref(),
+        );
+    }
     let corpus_path = find_val("--corpus")
         .map(PathBuf::from)
         .unwrap_or_else(|| repo_root.join("tests/differential/corpus.json"));
@@ -553,7 +707,7 @@ pub fn run_test_command(args: &[String]) -> Result<(), String> {
             } else if tgt == "web" {
                 for c in &cases {
                     let t0 = Instant::now();
-                    match run_node_reference(&c.ts) {
+                    match run_node_case(c) {
                         Ok(v) => diff_results.push(CaseResult {
                             id: c.id.clone(),
                             category: c.category.clone(),

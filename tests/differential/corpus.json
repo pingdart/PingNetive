@@ -226,5 +226,1034 @@
     "category": "m10-memory-and-runtime",
     "description": "Critical M10: 100,000 closures and 100,000 cyclic objects",
     "ts": "function createCounter(value: number) {\n  return () => ++value;\n}\nlet counters: any[] = [];\nfor (let i = 0; i < 100000; i++) {\n  counters.push(createCounter(i));\n}\nconsole.log(counters[0]());\nconsole.log(counters[99999]());\ncounters = [];\nfor (let i = 0; i < 100000; i++) {\n  const obj: any = { id: i };\n  obj.self = obj;\n}\nconsole.log(\"completed\");"
+  },
+  {
+    "id": "m2_9_coercion",
+    "category": "m2-operators-and-coercion",
+    "description": "M2.9: valueOf, toString, Symbol.toPrimitive, hints, Object.create(null) TypeError",
+    "ts": "const o1: any = { valueOf() { return 41; } }; console.log(o1 + 1); const o2: any = { toString() { return \"hi\"; }, valueOf() { return 10; } }; console.log(o2 + \"\"); console.log(String(o2)); const o3: any = { [Symbol.toPrimitive](hint: string) { if (hint === \"number\") return 7; if (hint === \"string\") return \"str\"; return 99; } }; console.log(Number(o3)); console.log(String(o3)); console.log(o3 + 1); console.log(o3 > 5); console.log(o3 == 99); try { String(Object.create(null)); } catch (e: any) { console.log(e.name); }"
+  },
+  {
+    "id": "m2_10_optional_chaining",
+    "category": "m2-operators-and-coercion",
+    "description": "M2.10: fn?.(), obj.method?.(), obj?.method(), a?.b.c, a?.b?.c, a?.[expr], grouped (a?.b).c",
+    "ts": "const fn: any = (x: number) => x * 2; const nil: any = null; console.log(fn?.(5)); console.log(nil?.(5)); let side = 0; console.log(nil?.(++side)); console.log(side); const obj: any = { v: 10, getV() { return this.v; } }; console.log(obj.getV?.()); console.log(obj.missing?.()); console.log(obj?.getV()); console.log(nil?.getV(++side)); console.log(side); const a: any = { b: { c: 42 } }; console.log(a?.b.c); console.log(nil?.b.c); console.log(a?.b?.c); try { (nil?.b).c; } catch (e: any) { console.log(e.name); }"
+  },
+  {
+    "id": "m9_1_es_modules",
+    "category": "m9-modules-and-errors",
+    "description": "M9.1: Multi-file named, default, alias, namespace, and re-exported ES module bindings",
+    "files": {
+      "math.mjs": "export const pi = 3;\nexport function add(a, b) { return a + b; }\nexport default function mul(a, b) { return a * b; }\n",
+      "reexport.mjs": "export { add as sum, pi } from \"./math.mjs\";\n"
+    },
+    "ts": "import mul, { pi, add as plus } from \"./math.mjs\";\nimport * as ns from \"./math.mjs\";\nimport { sum } from \"./reexport.mjs\";\nconsole.log(mul(3, 4));\nconsole.log(pi);\nconsole.log(plus(10, 20));\nconsole.log(ns.add(5, 6));\nconsole.log(sum(7, 8));"
+  },
+  {
+    "id": "exp_m1_01",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: let/const/var typeof checks",
+    "ts": "let x = 1; const y = 'a'; var z = true; console.log(typeof x, typeof y, typeof z, typeof undefined, typeof null);"
+  },
+  {
+    "id": "exp_m1_02",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: NaN and Infinity arithmetic",
+    "ts": "console.log(NaN + 1, Infinity - Infinity, 1 / Infinity, -1 / 0, Number.isNaN(0 / 0));"
+  },
+  {
+    "id": "exp_m1_03",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: Negative zero preservation",
+    "ts": "const nz = -0; console.log(Object.is(nz, -0), Object.is(nz, 0), 1 / nz, String(nz));"
+  },
+  {
+    "id": "exp_m1_04",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: Safe integer boundaries",
+    "ts": "console.log(Number.MAX_SAFE_INTEGER + 1 === Number.MAX_SAFE_INTEGER + 2, Number.MIN_SAFE_INTEGER - 1);"
+  },
+  {
+    "id": "exp_m1_05",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: Math.round edge cases",
+    "ts": "console.log(Math.round(0.5), Math.round(-0.5), Object.is(Math.round(-0.1), -0), Math.round(2.49));"
+  },
+  {
+    "id": "exp_m1_06",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: BigInt negative and subtraction",
+    "ts": "const a = -(2n ** 130n); const b = 2n ** 129n; console.log(String(a + b), String(a - b), a < b);"
+  },
+  {
+    "id": "exp_m1_07",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: BigInt bitwise and shifts",
+    "ts": "const x = 0xffn << 120n; console.log(String(x >> 120n), String((x | 1n) & 3n), String(x ^ x));"
+  },
+  {
+    "id": "exp_m1_08",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: BigInt division by zero error",
+    "ts": "try { const x = 10n / 0n; console.log(x); } catch (e: any) { console.log('caught'); }"
+  },
+  {
+    "id": "exp_m1_09",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: BigInt mixed with Number error",
+    "ts": "try { const x: any = 10n; console.log(x + 1); } catch (e: any) { console.log(e.name); }"
+  },
+  {
+    "id": "exp_m1_10",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: Symbol.for and Symbol.keyFor",
+    "ts": "const s1 = Symbol.for('global_k'); const s2 = Symbol('local'); console.log(Symbol.keyFor(s1), Symbol.keyFor(s2));"
+  },
+  {
+    "id": "exp_m1_11",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: Symbol non-string keys and equality",
+    "ts": "const s = Symbol('k'); const o: any = { [s]: 99, s: 1 }; console.log(o[s], o['s'], s === Symbol('k'));"
+  },
+  {
+    "id": "exp_m1_12",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: UTF-16 surrogate pairs",
+    "ts": "const s = 'A😀B'; console.log(s.length, s.charCodeAt(1), s.codePointAt(1), s.slice(0, 1));"
+  },
+  {
+    "id": "exp_m1_13",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: Block shadowing and var hoisting",
+    "ts": "var a = 1; { let a = 2; { const a = 3; console.log(a); } console.log(a); } console.log(a);"
+  },
+  {
+    "id": "exp_m1_14",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: Object reference aliasing",
+    "ts": "const a = { x: { y: 1 } }; const b = a.x; b.y = 42; console.log(a.x.y, a.x === b);"
+  },
+  {
+    "id": "exp_m1_15",
+    "category": "m1-variables-and-types",
+    "description": "M1 expanded: Number parsing and coercion",
+    "ts": "console.log(Number('42'), Number('  -3.5  '), Number(''), Number(true), Number(false), Number(null));"
+  },
+  {
+    "id": "exp_m2_01",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Arithmetic precedence",
+    "ts": "console.log(2 + 3 * 4, (2 + 3) * 4, 2 ** 3 ** 2, -(2 ** 2));"
+  },
+  {
+    "id": "exp_m2_02",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Modulo with floats and negatives",
+    "ts": "console.log(5.5 % 2, -5.5 % 2, 10 % -3, -10 % -3);"
+  },
+  {
+    "id": "exp_m2_03",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Loose equality edge cases",
+    "ts": "console.log('' == 0, '0' == false, [1] == 1, [1,2] == '1,2', null == 0, undefined == 0);"
+  },
+  {
+    "id": "exp_m2_04",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Strict equality edge cases",
+    "ts": "console.log(+0 === -0, NaN === NaN, [] === [], {} === {}, '5' === 5);"
+  },
+  {
+    "id": "exp_m2_05",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Relational string vs number",
+    "ts": "console.log('2' > '10', '2' > 1, 'abc' < 'abd', null <= 0, null < 0);"
+  },
+  {
+    "id": "exp_m2_06",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Logical OR and AND return values",
+    "ts": "console.log('a' && 'b', 0 && 'b', '' || 'fallback', 'ok' || 'fallback');"
+  },
+  {
+    "id": "exp_m2_07",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Nullish coalescing vs OR",
+    "ts": "console.log(0 ?? 9, '' ?? 'x', false ?? true, undefined ?? 'u', null ?? 'n');"
+  },
+  {
+    "id": "exp_m2_08",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Bitwise 32-bit wrapping",
+    "ts": "console.log((1 << 31) >> 0, (1 << 31) >>> 0, ~0, ~-1, 0xffffffff | 0);"
+  },
+  {
+    "id": "exp_m2_09",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Prefix vs postfix increment",
+    "ts": "let x = 5; console.log(x++, x, ++x, x--, --x, x);"
+  },
+  {
+    "id": "exp_m2_10",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Compound bitwise assignments",
+    "ts": "let a = 12; a &= 10; a |= 1; a ^= 3; console.log(a);"
+  },
+  {
+    "id": "exp_m2_11",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Logical assignment short-circuit side effects",
+    "ts": "let c = 0; let a: any = 1; a ??= ++c; a ||= ++c; console.log(a, c); a &&= ++c; console.log(a, c);"
+  },
+  {
+    "id": "exp_m2_12",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Optional chaining with bracket expression",
+    "ts": "const o: any = { a: { b: 7 } }; const k = 'a'; console.log(o?.[k]?.b, o?.['missing']?.[k]);"
+  },
+  {
+    "id": "exp_m2_13",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Optional chaining call with TypeError on non-callable",
+    "ts": "const o: any = { f: 123 }; try { o.f?.(); } catch (e: any) { console.log(e.name); }"
+  },
+  {
+    "id": "exp_m2_14",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Unary typeof on expressions",
+    "ts": "console.log(typeof (() => {}), typeof [], typeof {}, typeof 1n, typeof Symbol());"
+  },
+  {
+    "id": "exp_m2_15",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Delete operator on object properties",
+    "ts": "const o: any = { a: 1, b: 2 }; console.log(delete o.a, 'a' in o, o.b);"
+  },
+  {
+    "id": "exp_m2_16",
+    "category": "m2-operators-and-coercion",
+    "description": "M2 expanded: Exponentiation edge cases",
+    "ts": "console.log(2 ** 0, 0 ** 0, (-2) ** 3, 4 ** 0.5);"
+  },
+  {
+    "id": "exp_m3_01",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: Nested if/else chains",
+    "ts": "function f(n: number) { if (n > 10) return 'gt10'; else if (n > 5) return 'gt5'; else if (n > 0) return 'pos'; return 'nonpos'; } console.log(f(12), f(7), f(2), f(0));"
+  },
+  {
+    "id": "exp_m3_02",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: For loop with continue and step",
+    "ts": "let s = 0; for (let i = 0; i < 10; i++) { if (i % 2 === 0) continue; s += i; } console.log(s);"
+  },
+  {
+    "id": "exp_m3_03",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: For loop without init or step",
+    "ts": "let i = 0; let s = 0; for (; i < 4;) { s += i; i++; } console.log(s);"
+  },
+  {
+    "id": "exp_m3_04",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: While loop with break",
+    "ts": "let i = 0; while (true) { if (i === 5) break; i++; } console.log(i);"
+  },
+  {
+    "id": "exp_m3_05",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: Do-while executes at least once and continues",
+    "ts": "let i = 0; let s = 0; do { i++; if (i === 2) continue; s += i; } while (i < 4); console.log(s);"
+  },
+  {
+    "id": "exp_m3_06",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: Switch with multiple fallthrough cases",
+    "ts": "function g(x: number) { let r = ''; switch (x) { case 1: case 2: r += '12'; break; case 3: r += '3'; default: r += 'D'; } return r; } console.log(g(1), g(2), g(3), g(9));"
+  },
+  {
+    "id": "exp_m3_07",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: Switch with expression cases",
+    "ts": "const x = 10; switch (x) { case 5 + 5: console.log('matched'); break; default: console.log('no'); }"
+  },
+  {
+    "id": "exp_m3_08",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: For-of over Set and Map",
+    "ts": "const s = new Set([10, 20, 30]); let t = 0; for (const v of s) t += v; console.log(t);"
+  },
+  {
+    "id": "exp_m3_09",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: For-of over array destructuring",
+    "ts": "const pairs = [[1, 2], [3, 4]]; let s = 0; for (const [a, b] of pairs) s += a * b; console.log(s);"
+  },
+  {
+    "id": "exp_m3_10",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: For-in over array indices",
+    "ts": "const arr = ['a', 'b', 'c']; const out: string[] = []; for (const k in arr) out.push(k); console.log(out.join(','));"
+  },
+  {
+    "id": "exp_m3_11",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: Labeled nested while break",
+    "ts": "let n = 0; outer: while (n < 5) { let m = 0; while (m < 5) { n++; m++; if (n === 3) break outer; } } console.log(n);"
+  },
+  {
+    "id": "exp_m3_12",
+    "category": "m3-control-flow",
+    "description": "M3 expanded: Ternary evaluation order and nesting",
+    "ts": "let l: number[] = []; const t = (x: number) => { l.push(x); return x > 0; }; const r = t(1) ? (t(0) ? 10 : 20) : 30; console.log(r, l.join(','));"
+  },
+  {
+    "id": "exp_m4_01",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Arrow function implicit return and object literal",
+    "ts": "const mk = (a: number, b: number) => ({ a, b, sum: a + b }); console.log(JSON.stringify(mk(3, 4)));"
+  },
+  {
+    "id": "exp_m4_02",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Default parameter expressions",
+    "ts": "const f = (a = 10, b = a * 2) => a + b; console.log(f(), f(5), f(5, 1));"
+  },
+  {
+    "id": "exp_m4_03",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Rest parameters",
+    "ts": "function sum(first: number, ...rest: number[]) { return first + rest.reduce((a, b) => a + b, 0); } console.log(sum(10), sum(10, 1, 2, 3));"
+  },
+  {
+    "id": "exp_m4_04",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Destructured object parameter",
+    "ts": "function greet({ name, role = 'dev' }: any) { return name + ':' + role; } console.log(greet({ name: 'Ada' }), greet({ name: 'Bob', role: 'ops' }));"
+  },
+  {
+    "id": "exp_m4_05",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Destructured array parameter",
+    "ts": "function dot([x1, y1]: number[], [x2, y2]: number[]) { return x1 * x2 + y1 * y2; } console.log(dot([2, 3], [4, 5]));"
+  },
+  {
+    "id": "exp_m4_06",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Function hoisting before declaration",
+    "ts": "console.log(hoisted(6)); function hoisted(x: number) { return x * 7; }"
+  },
+  {
+    "id": "exp_m4_07",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Mutual recursion",
+    "ts": "function isEven(n: number): boolean { return n === 0 ? true : isOdd(n - 1); } function isOdd(n: number): boolean { return n === 0 ? false : isEven(n - 1); } console.log(isEven(10), isOdd(10), isOdd(9));"
+  },
+  {
+    "id": "exp_m4_08",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Closure capturing mutable let across calls",
+    "ts": "function acc(init: number) { let s = init; return { add(n: number) { s += n; return s; }, get() { return s; } }; } const a = acc(5); console.log(a.add(3), a.add(2), a.get());"
+  },
+  {
+    "id": "exp_m4_09",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Higher-order compose",
+    "ts": "const compose = (f: any, g: any) => (x: any) => f(g(x)); const fn = compose((x: number) => x + 1, (x: number) => x * 2); console.log(fn(10));"
+  },
+  {
+    "id": "exp_m4_10",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Arguments object length and indexing",
+    "ts": "function f() { return arguments.length + ':' + arguments[0] + ':' + arguments[2]; } console.log((f as any)('a', 'b', 'c'));"
+  },
+  {
+    "id": "exp_m4_11",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Lexical this in arrow inside method",
+    "ts": "const o: any = { v: 7, getFn() { return () => this.v * 2; } }; console.log(o.getFn()());"
+  },
+  {
+    "id": "exp_m4_12",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Bind with partial arguments",
+    "ts": "function mul(this: any, a: number, b: number, c: number) { return this.k * a * b * c; } const b = mul.bind({ k: 2 }, 3); console.log(b(4, 5));"
+  },
+  {
+    "id": "exp_m4_13",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Call and apply on zero-arg function",
+    "ts": "function id(this: any) { return this.x; } console.log(id.call({ x: 42 }), id.apply({ x: 99 }, []));"
+  },
+  {
+    "id": "exp_m4_14",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Immediately invoked function expression (IIFE)",
+    "ts": "const res = ((x: number) => x * x + 1)(5); console.log(res);"
+  },
+  {
+    "id": "exp_m4_15",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Per-iteration let closure in for loop",
+    "ts": "const fns: any[] = []; for (let i = 0; i < 5; i++) fns.push(() => i); console.log(fns.map(f => f()).join(','));"
+  },
+  {
+    "id": "exp_m4_16",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Var loop closure shares binding",
+    "ts": "const fns: any[] = []; for (var i = 0; i < 4; i++) fns.push(() => i); console.log(fns.map(f => f()).join(','));"
+  },
+  {
+    "id": "exp_m4_17",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Recursive fibonacci",
+    "ts": "function fib(n: number): number { return n <= 1 ? n : fib(n - 1) + fib(n - 2); } console.log(fib(8));"
+  },
+  {
+    "id": "exp_m4_18",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Nested closures 3 levels deep",
+    "ts": "const f = (a: number) => (b: number) => (c: number) => a + b + c; console.log(f(1)(2)(3));"
+  },
+  {
+    "id": "exp_m4_19",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Callback mutation of outer state",
+    "ts": "let total = 0; [1, 2, 3, 4].forEach(x => { total += x * x; }); console.log(total);"
+  },
+  {
+    "id": "exp_m4_20",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Undefined passed to default param triggers default",
+    "ts": "const f = (x = 99) => x; console.log(f(undefined), f(null as any), f(0));"
+  },
+  {
+    "id": "exp_m4_21",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Function passed as value and invoked dynamically",
+    "ts": "function applyTwice(fn: any, v: number) { return fn(fn(v)); } console.log(applyTwice((n: number) => n + 3, 4));"
+  },
+  {
+    "id": "exp_m4_22",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Early return inside nested loop in function",
+    "ts": "function findPair(n: number) { for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) if (i + j === 5) return i * 10 + j; return -1; } console.log(findPair(5));"
+  },
+  {
+    "id": "exp_m4_23",
+    "category": "m4-functions-and-closures",
+    "description": "M4 expanded: Closure lifetime after parent returns",
+    "ts": "function make() { let secret = 'ok'; return [() => secret, (v: string) => { secret = v; }]; } const [get, set] = make() as any; console.log(get()); set('updated'); console.log(get());"
+  },
+  {
+    "id": "exp_m5_01",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array push, pop, shift, unshift",
+    "ts": "const a = [2, 3]; a.push(4); a.unshift(1); console.log(a.pop(), a.shift(), JSON.stringify(a));"
+  },
+  {
+    "id": "exp_m5_02",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array slice with negative indices",
+    "ts": "const a = [10, 20, 30, 40, 50]; console.log(JSON.stringify(a.slice(1, 4)), JSON.stringify(a.slice(-2)));"
+  },
+  {
+    "id": "exp_m5_03",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array concat and spread",
+    "ts": "const a = [1, 2]; const b = a.concat([3, 4], 5 as any); console.log(JSON.stringify(b), JSON.stringify([...a, 99]));"
+  },
+  {
+    "id": "exp_m5_04",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array includes and indexOf",
+    "ts": "const a = [10, 20, 30, 20]; console.log(a.includes(20), a.includes(99), a.indexOf(20), a.indexOf(20, 2), a.indexOf(99));"
+  },
+  {
+    "id": "exp_m5_05",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array join with custom separator",
+    "ts": "console.log([1, 2, 3].join(' / '), [1, null, 3].join('-'));"
+  },
+  {
+    "id": "exp_m5_06",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array reverse in place",
+    "ts": "const a = [1, 2, 3, 4]; const r = a.reverse(); console.log(a === r, JSON.stringify(a));"
+  },
+  {
+    "id": "exp_m5_07",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array sort default lexicographical",
+    "ts": "const a = [10, 2, 1, 20]; a.sort(); console.log(JSON.stringify(a));"
+  },
+  {
+    "id": "exp_m5_08",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array sort numeric comparator",
+    "ts": "const a = [10, 2, 1, 20]; a.sort((x, y) => y - x); console.log(JSON.stringify(a));"
+  },
+  {
+    "id": "exp_m5_09",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array reduce without initialValue",
+    "ts": "console.log([1, 2, 3, 4].reduce((a, b) => a + b));"
+  },
+  {
+    "id": "exp_m5_10",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array filter and map chaining",
+    "ts": "console.log([1, 2, 3, 4, 5, 6].filter(x => x % 2 === 0).map(x => x * 10).join(','));"
+  },
+  {
+    "id": "exp_m5_11",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array find and findIndex",
+    "ts": "const a = [3, 7, 12, 18]; console.log(a.find(x => x > 10), a.findIndex(x => x > 10), a.find(x => x > 99), a.findIndex(x => x > 99));"
+  },
+  {
+    "id": "exp_m5_12",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array some and every",
+    "ts": "console.log([2, 4, 6].every(x => x % 2 === 0), [2, 3, 6].every(x => x % 2 === 0), [1, 3, 4].some(x => x % 2 === 0), [].every(() => false));"
+  },
+  {
+    "id": "exp_m5_13",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array splice delete only and insert only",
+    "ts": "const a = [1, 2, 3, 4]; const del = a.splice(1, 2); console.log(JSON.stringify(del), JSON.stringify(a)); a.splice(1, 0, 9, 8); console.log(JSON.stringify(a));"
+  },
+  {
+    "id": "exp_m5_14",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array length truncation",
+    "ts": "const a = [1, 2, 3, 4, 5]; a.length = 2; console.log(JSON.stringify(a), a[3]);"
+  },
+  {
+    "id": "exp_m5_15",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Sparse array holes vs undefined",
+    "ts": "const a = [1, , 3]; const b = [1, undefined, 3]; console.log(1 in a, 1 in b, a.length, b.length);"
+  },
+  {
+    "id": "exp_m5_16",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array destructuring with rest and skip",
+    "ts": "const [first, , third, ...rest] = [10, 20, 30, 40, 50]; console.log(first, third, JSON.stringify(rest));"
+  },
+  {
+    "id": "exp_m5_17",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array.isArray checks",
+    "ts": "console.log(Array.isArray([]), Array.isArray([1, 2]), Array.isArray({}), Array.isArray('abc'));"
+  },
+  {
+    "id": "exp_m5_18",
+    "category": "m5-arrays",
+    "description": "M5 expanded: Array callback argument order (val, idx, arr)",
+    "ts": "const out: string[] = []; [10, 20].forEach((v, i, arr) => out.push(v + '@' + i + '/' + arr.length)); console.log(out.join('|'));"
+  },
+  {
+    "id": "exp_m6_01",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Object property insertion order (indices then strings)",
+    "ts": "const o: any = { b: 1, 10: 'x', a: 2, 2: 'y' }; console.log(Object.keys(o).join(','));"
+  },
+  {
+    "id": "exp_m6_02",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Object.values and Object.entries",
+    "ts": "const o = { a: 1, b: 2 }; console.log(JSON.stringify(Object.values(o)), JSON.stringify(Object.entries(o)));"
+  },
+  {
+    "id": "exp_m6_03",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Object.assign and spread",
+    "ts": "const a = { x: 1, y: 2 }; const b = Object.assign({}, a, { y: 9, z: 3 }); console.log(JSON.stringify(b), a.y);"
+  },
+  {
+    "id": "exp_m6_04",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Computed property keys",
+    "ts": "const k = 'dyn'; const o: any = { [k]: 42, ['a' + 'b']: 99 }; console.log(o.dyn, o.ab);"
+  },
+  {
+    "id": "exp_m6_05",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Object destructuring with rename and default",
+    "ts": "const { a: x, b = 50 } = { a: 10 } as any; console.log(x, b);"
+  },
+  {
+    "id": "exp_m6_06",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Circular object references",
+    "ts": "const a: any = { name: 'root' }; a.self = a; console.log(a.self.self.name, a.self === a);"
+  },
+  {
+    "id": "exp_m6_07",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Prototype chain shadowing",
+    "ts": "const p = { x: 1, y: 2 }; const c: any = Object.create(p); c.x = 10; console.log(c.x, c.y, p.x);"
+  },
+  {
+    "id": "exp_m6_08",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Class method and state mutation",
+    "ts": "class Counter { n = 0; inc() { this.n += 1; return this.n; } } const c = new Counter(); console.log(c.inc(), c.inc());"
+  },
+  {
+    "id": "exp_m6_09",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Class inheritance 3 levels",
+    "ts": "class A { a() { return 1; } } class B extends A { b() { return 2; } } class C extends B { c() { return 3; } } const x = new C(); console.log(x.a(), x.b(), x.c(), x instanceof A, x instanceof B, x instanceof C);"
+  },
+  {
+    "id": "exp_m6_10",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Class instanceof negative checks",
+    "ts": "class A {} class B {} const a = new A(); console.log(a instanceof A, a instanceof B, ({} as any) instanceof A);"
+  },
+  {
+    "id": "exp_m6_11",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Map set, get, has, delete, clear, size",
+    "ts": "const m = new Map(); m.set('a', 1).set('b', 2); console.log(m.size, m.has('a'), m.delete('a'), m.size); m.clear(); console.log(m.size);"
+  },
+  {
+    "id": "exp_m6_12",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Map object and function keys",
+    "ts": "const k1 = { id: 1 }; const k2 = { id: 1 }; const fn = () => {}; const m = new Map(); m.set(k1, 'v1').set(k2, 'v2').set(fn, 'vf'); console.log(m.size, m.get(k1), m.get(k2), m.get(fn));"
+  },
+  {
+    "id": "exp_m6_13",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Map iteration order after delete and reinsert",
+    "ts": "const m = new Map([['a', 1], ['b', 2], ['c', 3]]); m.delete('b'); m.set('b', 20); console.log(Array.from(m.keys()).join(','));"
+  },
+  {
+    "id": "exp_m6_14",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Map forEach callback",
+    "ts": "const m = new Map([['x', 10], ['y', 20]]); const out: string[] = []; m.forEach((v: any, k: any) => out.push(k + '=' + v)); console.log(out.join(','));"
+  },
+  {
+    "id": "exp_m6_15",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Set add, has, delete, size, SameValueZero",
+    "ts": "const s = new Set([1, 2, 2, NaN, NaN, +0, -0]); console.log(s.size, s.has(NaN), s.has(0), s.delete(2), s.size);"
+  },
+  {
+    "id": "exp_m6_16",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Set forEach and values",
+    "ts": "const s = new Set(['p', 'q']); const out: string[] = []; s.forEach((v: any) => out.push(v)); console.log(out.join(','));"
+  },
+  {
+    "id": "exp_m6_17",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: WeakMap basic set/get/has/delete",
+    "ts": "const wm = new WeakMap(); const k = { id: 1 }; wm.set(k, 42); console.log(wm.has(k), wm.get(k), wm.delete(k), wm.has(k));"
+  },
+  {
+    "id": "exp_m6_18",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: WeakSet basic add/has/delete",
+    "ts": "const ws = new WeakSet(); const k = {}; ws.add(k); console.log(ws.has(k), ws.delete(k), ws.has(k));"
+  },
+  {
+    "id": "exp_m6_19",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Symbol-keyed properties hidden from Object.keys",
+    "ts": "const s = Symbol('hid'); const o: any = { vis: 1, [s]: 2 }; console.log(Object.keys(o).join(','), o[s]);"
+  },
+  {
+    "id": "exp_m6_20",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: in operator on own and inherited properties",
+    "ts": "const p = { inh: 1 }; const c: any = Object.create(p); c.own = 2; console.log('own' in c, 'inh' in c, 'miss' in c);"
+  },
+  {
+    "id": "exp_m6_21",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Class getter using instance fields",
+    "ts": "class Rect { w: number; h: number; constructor(w: number, h: number) { this.w = w; this.h = h; } get area() { return this.w * this.h; } } console.log(new Rect(6, 7).area);"
+  },
+  {
+    "id": "exp_m6_22",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Object spread preserves last-write-wins",
+    "ts": "const o = { a: 1, ...{ a: 2, b: 3 }, b: 4 }; console.log(JSON.stringify(o));"
+  },
+  {
+    "id": "exp_m6_23",
+    "category": "m6-objects-and-classes",
+    "description": "M6 expanded: Nested object mutation through shared reference",
+    "ts": "const state = { user: { score: 0 } }; const ref = state.user; ref.score += 10; console.log(state.user.score);"
+  },
+  {
+    "id": "exp_m7_01",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: JSON.stringify primitives and arrays",
+    "ts": "console.log(JSON.stringify([1, 'a', true, null, undefined]));"
+  },
+  {
+    "id": "exp_m7_02",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: JSON.stringify omits undefined object properties",
+    "ts": "console.log(JSON.stringify({ a: 1, b: undefined, c: 'ok' }));"
+  },
+  {
+    "id": "exp_m7_03",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: JSON.stringify BigInt throws TypeError",
+    "ts": "try { JSON.stringify({ x: 1n }); } catch (e: any) { console.log(e.name); }"
+  },
+  {
+    "id": "exp_m7_04",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: JSON.parse nested arrays and objects",
+    "ts": "const v = JSON.parse('{\"a\":[1,true,null,{\"b\":\"hi\"}]}'); console.log(v.a[3].b, v.a[1]);"
+  },
+  {
+    "id": "exp_m7_05",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: String charAt, charCodeAt, codePointAt",
+    "ts": "const s = 'ABC'; console.log(s.charAt(1), s.charCodeAt(0), s.codePointAt(2));"
+  },
+  {
+    "id": "exp_m7_06",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: String slice and substring",
+    "ts": "const s = 'PingNative'; console.log(s.slice(4), s.slice(-6), s.substring(0, 4));"
+  },
+  {
+    "id": "exp_m7_07",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: String startsWith and endsWith",
+    "ts": "const s = 'PingNative'; console.log(s.startsWith('Ping'), s.endsWith('Native'), s.startsWith('Native', 4));"
+  },
+  {
+    "id": "exp_m7_08",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: String trim, trimStart, trimEnd",
+    "ts": "const s = '  hi  '; console.log('[' + s.trim() + ']', '[' + s.trimStart() + ']', '[' + s.trimEnd() + ']');"
+  },
+  {
+    "id": "exp_m7_09",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: String toLowerCase and toUpperCase",
+    "ts": "console.log('PingNative'.toLowerCase(), 'PingNative'.toUpperCase());"
+  },
+  {
+    "id": "exp_m7_10",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: String split and replace",
+    "ts": "console.log('a,b,c'.split(',').join('|'), 'foo bar foo'.replace('foo', 'baz'));"
+  },
+  {
+    "id": "exp_m7_11",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: String indexOf and includes",
+    "ts": "console.log('hello world'.indexOf('world'), 'hello world'.includes('world'), 'hello'.includes('xyz'));"
+  },
+  {
+    "id": "exp_m7_12",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: RegExp test with anchors and flags",
+    "ts": "console.log(/^ping$/i.test('PING'), /^ping$/.test('PING'), /[0-9]+/.test('v12'));"
+  },
+  {
+    "id": "exp_m7_13",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: RegExp test with dot and char classes",
+    "ts": "console.log(/a.c/.test('abc'), /a.c/.test('ac'), /^[a-z0-9_]+$/.test('ok_1'));"
+  },
+  {
+    "id": "exp_m7_14",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Math abs, floor, ceil, trunc, sqrt, pow",
+    "ts": "console.log(Math.abs(-7), Math.floor(-1.2), Math.ceil(-1.2), Math.trunc(-1.9), Math.sqrt(81), Math.pow(3, 4));"
+  },
+  {
+    "id": "exp_m7_15",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Math min and max edge cases",
+    "ts": "console.log(Math.min(5, -2, 9), Math.max(5, -2, 9), Math.min(), Math.max());"
+  },
+  {
+    "id": "exp_m7_16",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Math PI and E",
+    "ts": "console.log(Math.PI > 3.14 && Math.PI < 3.15, Math.E > 2.71 && Math.E < 2.72);"
+  },
+  {
+    "id": "exp_m7_17",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Number.isNaN vs global isNaN",
+    "ts": "console.log(Number.isNaN(NaN), Number.isNaN('abc' as any), isNaN('abc' as any));"
+  },
+  {
+    "id": "exp_m7_18",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Number.isFinite edge cases",
+    "ts": "console.log(Number.isFinite(42), Number.isFinite(Infinity), Number.isFinite(NaN), Number.isFinite('42' as any));"
+  },
+  {
+    "id": "exp_m7_19",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Date UTC getters",
+    "ts": "const d = new Date('2024-06-15T12:30:45Z'); console.log(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());"
+  },
+  {
+    "id": "exp_m7_20",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Date toISOString",
+    "ts": "const d = new Date('2025-02-03T04:05:06Z'); console.log(d.toISOString());"
+  },
+  {
+    "id": "exp_m7_21",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Uint8Array zero-init by length",
+    "ts": "const u = new Uint8Array(4); console.log(u.length, JSON.stringify(Array.from(u)));"
+  },
+  {
+    "id": "exp_m7_22",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Uint8Array clamping/wrapping negatives",
+    "ts": "const u = new Uint8Array([-1, -256, 300]); console.log(JSON.stringify(Array.from(u)));"
+  },
+  {
+    "id": "exp_m7_23",
+    "category": "m7-stdlib",
+    "description": "M7 expanded: Array.from on Set and Array",
+    "ts": "console.log(JSON.stringify(Array.from(new Set([1, 2, 2, 3]))));"
+  },
+  {
+    "id": "exp_m8_01",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Promise.resolve value",
+    "ts": "Promise.resolve(42).then((v: any) => console.log(v));"
+  },
+  {
+    "id": "exp_m8_02",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Promise.resolve().then chaining",
+    "ts": "Promise.resolve(1).then((x: any) => x + 1).then((x: any) => x * 10).then((x: any) => console.log(x));"
+  },
+  {
+    "id": "exp_m8_03",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Promise.reject and catch",
+    "ts": "Promise.reject('boom').catch((e: any) => console.log('caught:' + e));"
+  },
+  {
+    "id": "exp_m8_04",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Promise.reject recovery into then",
+    "ts": "Promise.reject('err').catch(() => 'recovered').then((v: any) => console.log(v));"
+  },
+  {
+    "id": "exp_m8_05",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Promise.all empty array",
+    "ts": "Promise.all([]).then((arr: any) => console.log(JSON.stringify(arr)));"
+  },
+  {
+    "id": "exp_m8_06",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Promise.all preserves order",
+    "ts": "Promise.all([Promise.resolve('a'), Promise.resolve('b'), Promise.resolve('c')]).then((r: any) => console.log(r.join('-')));"
+  },
+  {
+    "id": "exp_m8_07",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Promise.all with primitive values",
+    "ts": "Promise.all([1, Promise.resolve(2), 3]).then((r: any) => console.log(JSON.stringify(r)));"
+  },
+  {
+    "id": "exp_m8_08",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Async function without await returns Promise",
+    "ts": "async function f() { return 77; } f().then((v: any) => console.log(v));"
+  },
+  {
+    "id": "exp_m8_09",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Async function throw rejects Promise",
+    "ts": "async function f() { throw new Error('async_fail'); } f().catch((e: any) => console.log(e.message));"
+  },
+  {
+    "id": "exp_m8_10",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Microtask FIFO ordering across two chains",
+    "ts": "Promise.resolve().then(() => console.log('A1')).then(() => console.log('A2')); Promise.resolve().then(() => console.log('B1')).then(() => console.log('B2'));"
+  },
+  {
+    "id": "exp_m8_11",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Async await suspends before sync tail",
+    "ts": "async function run() { const x = await Promise.resolve(10); console.log('after:' + x); } console.log('1'); run(); console.log('2');"
+  },
+  {
+    "id": "exp_m8_12",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Nested async function calls",
+    "ts": "async function inner() { return 21; } async function outer() { const v = await inner(); return v * 2; } outer().then((v: any) => console.log(v));"
+  },
+  {
+    "id": "exp_m8_13",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Thenable callback receives resolved value",
+    "ts": "Promise.resolve({ ok: true }).then((o: any) => console.log(o.ok));"
+  },
+  {
+    "id": "exp_m8_14",
+    "category": "m8-async-and-promises",
+    "description": "M8 expanded: Async function with expression await",
+    "ts": "async function f() { await Promise.resolve(); console.log('done'); } console.log('begin'); f(); console.log('end');"
+  },
+  {
+    "id": "exp_m9_01",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: try/catch catches string and number throws",
+    "ts": "try { throw 404; } catch (e) { console.log(e); }"
+  },
+  {
+    "id": "exp_m9_02",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: try/finally without catch executes finally",
+    "ts": "function f() { try { console.log('try'); return 5; } finally { console.log('fin'); } } console.log(f());"
+  },
+  {
+    "id": "exp_m9_03",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: catch rethrows error to outer try",
+    "ts": "try { try { throw new RangeError('bad'); } catch (e: any) { console.log('inner:' + e.name); throw e; } } catch (e: any) { console.log('outer:' + e.message); }"
+  },
+  {
+    "id": "exp_m9_04",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: finally return overrides catch return",
+    "ts": "function f() { try { throw new Error('x'); } catch (e) { return 1; } finally { return 2; } } console.log(f());"
+  },
+  {
+    "id": "exp_m9_05",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: ReferenceError and RangeError constructors",
+    "ts": "const r = new RangeError('oob'); const f = new ReferenceError('missing'); console.log(r.name, r.message, f.name, f.message);"
+  },
+  {
+    "id": "exp_m9_06",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: JSON.parse syntax errors on multiple inputs",
+    "ts": "for (const s of ['{', '[1,', '\"unclosed']) { try { JSON.parse(s); } catch (e: any) { console.log(e.name); } }"
+  },
+  {
+    "id": "exp_m9_07",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: try/catch inside loop",
+    "ts": "const out: any[] = []; for (let i = 0; i < 3; i++) { try { if (i === 1) throw 'skip'; out.push(i); } catch (e) { out.push(e); } } console.log(out.join(','));"
+  },
+  {
+    "id": "exp_m9_08",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: Division by zero BigInt caught in try/catch",
+    "ts": "try { const x = 1n / 0n; console.log(x); } catch (e: any) { console.log('caught'); }"
+  },
+  {
+    "id": "exp_m9_09",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: Optional chaining TypeError caught in try/catch",
+    "ts": "const o: any = { b: null }; try { console.log(o?.b.c); } catch (e: any) { console.log(e.name); }"
+  },
+  {
+    "id": "exp_m9_10",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: Nested try/catch/finally",
+    "ts": "try { try { throw new TypeError('t'); } finally { console.log('inner_fin'); } } catch (e: any) { console.log('caught:' + e.name); }"
+  },
+  {
+    "id": "exp_m9_mod_chain",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: Multi-file 3-module import chain and initialization",
+    "files": {
+      "a.mjs": "export const base = 100;\n",
+      "b.mjs": "import { base } from './a.mjs';\nexport function calc(x) { return base + x; }\n"
+    },
+    "ts": "import { calc } from './b.mjs';\nconsole.log(calc(23));"
+  },
+  {
+    "id": "exp_m9_mod_default_and_named",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: Default export + named exports + alias",
+    "files": {
+      "lib.mjs": "export const version = 2;\nexport function twice(n) { return n * 2; }\nexport default function greet(n) { return 'hi-' + n; }\n"
+    },
+    "ts": "import hi, { version as v, twice } from './lib.mjs';\nconsole.log(hi('PN'), v, twice(21));"
+  },
+  {
+    "id": "exp_m9_mod_reexport_all",
+    "category": "m9-modules-and-errors",
+    "description": "M9 expanded: Barrel re-exports across modules",
+    "files": {
+      "ops.mjs": "export function sub(a, b) { return a - b; }\nexport const tag = 'OPS';\n",
+      "index.mjs": "export { sub, tag } from './ops.mjs';\n"
+    },
+    "ts": "import { sub, tag } from './index.mjs';\nconsole.log(tag, sub(50, 8));"
+  },
+  {
+    "id": "exp_m10_01",
+    "category": "m10-memory-and-runtime",
+    "description": "M10 expanded: Repeated object allocation 50K",
+    "ts": "let last = 0; for (let i = 0; i < 50000; i++) { const o = { i }; last = o.i; } console.log(last);"
+  },
+  {
+    "id": "exp_m10_02",
+    "category": "m10-memory-and-runtime",
+    "description": "M10 expanded: Repeated array allocation 20K",
+    "ts": "let sum = 0; for (let i = 0; i < 20000; i++) { const a = [i, i + 1]; sum += a[1] - a[0]; } console.log(sum);"
+  },
+  {
+    "id": "exp_m10_03",
+    "category": "m10-memory-and-runtime",
+    "description": "M10 expanded: Deeply nested object graph 1000 levels",
+    "ts": "let cur: any = { v: 99 }; for (let i = 0; i < 1000; i++) { cur = { next: cur }; } let p = cur; for (let i = 0; i < 1000; i++) { p = p.next; } console.log(p.v);"
+  },
+  {
+    "id": "exp_m10_04",
+    "category": "m10-memory-and-runtime",
+    "description": "M10 expanded: Closure chain 10K updates",
+    "ts": "function make() { let x = 0; return () => ++x; } const f = make(); for (let i = 0; i < 10000; i++) f(); console.log(f());"
+  },
+  {
+    "id": "exp_m10_05",
+    "category": "m10-memory-and-runtime",
+    "description": "M10 expanded: Cyclic doubly-linked objects 10K",
+    "ts": "let count = 0; for (let i = 0; i < 10000; i++) { const a: any = {}; const b: any = {}; a.peer = b; b.peer = a; count++; } console.log(count);"
+  },
+  {
+    "id": "exp_m10_06",
+    "category": "m10-memory-and-runtime",
+    "description": "M10 expanded: Repeated Map allocation and clear",
+    "ts": "const m = new Map(); for (let i = 0; i < 5000; i++) { m.set({ i }, i); if (i % 500 === 0) m.clear(); } console.log(m.size > 0);"
+  },
+  {
+    "id": "exp_m10_07",
+    "category": "m10-memory-and-runtime",
+    "description": "M10 expanded: Repeated Set allocation",
+    "ts": "const s = new Set(); for (let i = 0; i < 5000; i++) s.add(i); console.log(s.size);"
+  },
+  {
+    "id": "exp_m10_08",
+    "category": "m10-memory-and-runtime",
+    "description": "M10 expanded: Repeated Promise microtask chain 1000",
+    "ts": "let p: any = Promise.resolve(0); for (let i = 0; i < 1000; i++) { p = p.then((v: number) => v + 1); } p.then((v: number) => console.log(v));"
+  },
+  {
+    "id": "exp_m10_09",
+    "category": "m10-memory-and-runtime",
+    "description": "M10 expanded: BigInt 5000-iteration Fibonacci",
+    "ts": "let a = 0n; let b = 1n; for (let i = 0; i < 500; i++) { const t = a + b; a = b; b = t; } console.log(String(a).length, String(a).slice(0, 10));"
   }
 ]

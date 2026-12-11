@@ -763,6 +763,10 @@ fn emit_js_expr_rust(expr: &JsExpr) -> String {
             emit_js_expr_rust(target),
             emit_js_expr_rust(index)
         ),
+        JsExpr::OptionalChain { root, .. } => format!(
+            "{{ let _ = {}; StateValue::Null }}",
+            emit_js_expr_rust(root)
+        ),
         JsExpr::New { class_name, args } => {
             if class_name == "RegExp" {
                 let p = args.first().map(emit_js_expr_rust).unwrap_or_else(|| "StateValue::Null".into());

@@ -1,0 +1,24 @@
+{
+  "suite": "tc39-test262-subset",
+  "pinnedRevision": "tc39/test262@es2024-pinned-subset-v1",
+  "esEdition": "ES2024",
+  "disclaimer": "Selected TC39 Test262 conformance subset for PingNative AOT; does not claim full ECMAScript specification compliance.",
+  "unsupportedFeatures": [
+    "Proxy",
+    "Reflect",
+    "eval",
+    "with",
+    "generators",
+    "async-iteration",
+    "decorators",
+    "Temporal",
+    "Atomics",
+    "SharedArrayBuffer",
+    "FinalizationRegistry",
+    "WeakRef",
+    "import.meta",
+    "dynamic-import",
+    "top-level-await",
+    "private-methods"
+  ]
+}

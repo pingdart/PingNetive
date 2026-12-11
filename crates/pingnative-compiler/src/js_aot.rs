@@ -216,6 +216,13 @@ pub enum JsBinOp {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum JsOptStep {
+    Prop { prop: String, optional: bool },
+    Index { index: JsExpr, optional: bool },
+    Call { args: Vec<JsExpr>, optional: bool },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum JsExpr {
     Undefined,
     Lit(StateValue),
@@ -260,6 +267,10 @@ pub enum JsExpr {
     OptionalIndex {
         target: Box<JsExpr>,
         index: Box<JsExpr>,
+    },
+    OptionalChain {
+        root: Box<JsExpr>,
+        steps: Vec<JsOptStep>,
     },
     Call {
         callee: Box<JsExpr>,
@@ -368,6 +379,8 @@ pub struct JsClassDef {
     pub methods: BTreeMap<String, usize>,
     pub getters: BTreeMap<String, usize>,
     pub setters: BTreeMap<String, usize>,
+    /// Instance field initializers in declaration order (`field = expr`).
+    pub fields: Vec<(String, JsExpr)>,
 }
 
 struct ModuleScanState<'a> {
@@ -4148,7 +4161,26 @@ impl<'a> JsParser<'a> {
                     }
                 }
             } else {
-                self.skip_stmt();
+                // Field declaration (`n = 0`, `n: number = 0`, `n?: number`, or `n;`).
+                // The initializer is parsed even for static fields so the token
+                // stream stays aligned, but only instance fields are recorded.
+                if self.peek().kind == JsTokKind::Question {
+                    self.bump();
+                }
+                self.skip_ts_type_annotation();
+                let init = if self.eat_kind(&JsTokKind::Equal) {
+                    self.parse_expr(bundle, local_fns, env_consts, local_classes)
+                        .ok()?
+                } else {
+                    JsExpr::Undefined
+                };
+                if !is_static {
+                    cdef.fields.push((mname, init));
+                }
+                // Do not use `skip_stmt` here: a field without a trailing
+                // semicolon is terminated by ASI, and skipping to the next
+                // `}` would consume the class body terminator.
+                self.skip_semi();
             }
             if self.pos == before {
                 self.bump();
@@ -4994,35 +5026,95 @@ impl<'a> JsParser<'a> {
         local_classes: &HashMap<String, String>,
     ) -> Result<JsExpr, CompileError> {
         let mut expr = self.parse_primary(bundle, local_fns, env_consts, local_classes)?;
+        let mut opt_steps: Option<(JsExpr, Vec<JsOptStep>)> = None;
         loop {
             if self.eat_kind(&JsTokKind::Dot) {
                 let prop = self.try_ident().unwrap_or_default();
-                expr = JsExpr::Prop {
-                    target: Box::new(expr),
-                    prop,
-                };
-            } else if self.eat_kind(&JsTokKind::OptionalDot) {
-                if self.eat_kind(&JsTokKind::LBracket) {
-                    let idx = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
-                    self.expect_kind(&JsTokKind::RBracket)?;
-                    expr = JsExpr::OptionalIndex {
-                        target: Box::new(expr),
-                        index: Box::new(idx),
-                    };
+                if let Some((_, ref mut steps)) = opt_steps {
+                    steps.push(JsOptStep::Prop {
+                        prop,
+                        optional: false,
+                    });
                 } else {
-                    let prop = self.try_ident().unwrap_or_default();
-                    expr = JsExpr::OptionalProp {
+                    expr = JsExpr::Prop {
                         target: Box::new(expr),
                         prop,
                     };
                 }
+            } else if self.eat_kind(&JsTokKind::OptionalDot) {
+                if opt_steps.is_none() {
+                    // Preserve `obj` as root when `obj.method?.()` is parsed so `this` stays `obj`.
+                    if let JsExpr::Prop { target, prop } = expr {
+                        opt_steps = Some((
+                            *target,
+                            vec![JsOptStep::Prop {
+                                prop,
+                                optional: false,
+                            }],
+                        ));
+                    } else if let JsExpr::Index { target, index } = expr {
+                        opt_steps = Some((
+                            *target,
+                            vec![JsOptStep::Index {
+                                index: *index,
+                                optional: false,
+                            }],
+                        ));
+                    } else {
+                        opt_steps = Some((expr, Vec::new()));
+                    }
+                    expr = JsExpr::Undefined;
+                }
+                let steps = &mut opt_steps.as_mut().unwrap().1;
+                if self.eat_kind(&JsTokKind::LBracket) {
+                    let idx = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+                    self.expect_kind(&JsTokKind::RBracket)?;
+                    steps.push(JsOptStep::Index {
+                        index: idx,
+                        optional: true,
+                    });
+                } else if self.peek().kind == JsTokKind::LParen {
+                    self.bump();
+                    let mut args = Vec::new();
+                    while self.peek().kind != JsTokKind::RParen
+                        && self.peek().kind != JsTokKind::Eof
+                    {
+                        let is_spread = self.eat_kind(&JsTokKind::DotDotDot);
+                        let arg_e =
+                            self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+                        args.push(if is_spread {
+                            JsExpr::Spread(Box::new(arg_e))
+                        } else {
+                            arg_e
+                        });
+                        let _ = self.eat_kind(&JsTokKind::Comma);
+                    }
+                    self.expect_kind(&JsTokKind::RParen)?;
+                    steps.push(JsOptStep::Call {
+                        args,
+                        optional: true,
+                    });
+                } else {
+                    let prop = self.try_ident().unwrap_or_default();
+                    steps.push(JsOptStep::Prop {
+                        prop,
+                        optional: true,
+                    });
+                }
             } else if self.eat_kind(&JsTokKind::LBracket) {
                 let idx = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
                 self.expect_kind(&JsTokKind::RBracket)?;
-                expr = JsExpr::Index {
-                    target: Box::new(expr),
-                    index: Box::new(idx),
-                };
+                if let Some((_, ref mut steps)) = opt_steps {
+                    steps.push(JsOptStep::Index {
+                        index: idx,
+                        optional: false,
+                    });
+                } else {
+                    expr = JsExpr::Index {
+                        target: Box::new(expr),
+                        index: Box::new(idx),
+                    };
+                }
             } else if self.peek().kind == JsTokKind::LParen {
                 self.bump();
                 let mut args = Vec::new();
@@ -5037,11 +5129,19 @@ impl<'a> JsParser<'a> {
                     let _ = self.eat_kind(&JsTokKind::Comma);
                 }
                 self.expect_kind(&JsTokKind::RParen)?;
-                expr = JsExpr::Call {
-                    callee: Box::new(expr),
-                    args,
-                };
-            } else if matches!(expr, JsExpr::Var(_))
+                if let Some((_, ref mut steps)) = opt_steps {
+                    steps.push(JsOptStep::Call {
+                        args,
+                        optional: false,
+                    });
+                } else {
+                    expr = JsExpr::Call {
+                        callee: Box::new(expr),
+                        args,
+                    };
+                }
+            } else if opt_steps.is_none()
+                && matches!(expr, JsExpr::Var(_))
                 && (self.eat_kind(&JsTokKind::PlusPlus) || self.eat_kind(&JsTokKind::MinusMinus))
             {
                 let inc = self.tokens[self.pos - 1].kind == JsTokKind::PlusPlus;
@@ -5051,6 +5151,12 @@ impl<'a> JsParser<'a> {
             } else {
                 break;
             }
+        }
+        if let Some((root, steps)) = opt_steps {
+            expr = JsExpr::OptionalChain {
+                root: Box::new(root),
+                steps,
+            };
         }
         Ok(expr)
     }
@@ -5317,9 +5423,33 @@ impl<'a> JsParser<'a> {
                     if self.eat_kind(&JsTokKind::LBracket) {
                         let k = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
                         self.expect_kind(&JsTokKind::RBracket)?;
-                        self.expect_kind(&JsTokKind::Colon)?;
-                        let v = self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
-                        entries.push(JsObjItem::Computed { key: k, val: v });
+                        if self.peek().kind == JsTokKind::LParen {
+                            let (params, rest) =
+                                self.parse_params(bundle, local_fns, env_consts, local_classes)?;
+                            let body =
+                                self.parse_block(bundle, local_fns, env_consts, local_classes)?;
+                            let captures = collect_captured_consts(&body, &params, env_consts);
+                            let fid = bundle.push_fn(JsFuncIr {
+                                id: 0,
+                                name: "<computed_method>".into(),
+                                source_file: self.file_name.to_string(),
+                                params,
+                                rest_param: rest,
+                                body,
+                                captures,
+                                is_async: false,
+                                is_arrow: false,
+                            });
+                            entries.push(JsObjItem::Computed {
+                                key: k,
+                                val: JsExpr::FnRef(fid),
+                            });
+                        } else {
+                            self.expect_kind(&JsTokKind::Colon)?;
+                            let v =
+                                self.parse_expr(bundle, local_fns, env_consts, local_classes)?;
+                            entries.push(JsObjItem::Computed { key: k, val: v });
+                        }
                     } else {
                         let mut is_getter_or_async = false;
                         let mut is_obj_method_async = false;
@@ -5588,6 +5718,20 @@ fn collect_expr_vars(expr: &JsExpr, out: &mut HashSet<String>) {
         JsExpr::Index { target, index } | JsExpr::OptionalIndex { target, index } => {
             collect_expr_vars(target, out);
             collect_expr_vars(index, out);
+        }
+        JsExpr::OptionalChain { root, steps } => {
+            collect_expr_vars(root, out);
+            for st in steps {
+                match st {
+                    JsOptStep::Prop { .. } => {}
+                    JsOptStep::Index { index, .. } => collect_expr_vars(index, out),
+                    JsOptStep::Call { args, .. } => {
+                        for a in args {
+                            collect_expr_vars(a, out);
+                        }
+                    }
+                }
+            }
         }
         JsExpr::Call { callee, args } | JsExpr::NewExpr { callee, args } => {
             collect_expr_vars(callee, out);
@@ -7061,7 +7205,9 @@ fn resolve_expr_alias(
             base.path.push(RuntimePathKey::Index(idx));
             Some(base)
         }
-        JsExpr::OptionalProp { .. } | JsExpr::OptionalIndex { .. } => None,
+        JsExpr::OptionalProp { .. }
+        | JsExpr::OptionalIndex { .. }
+        | JsExpr::OptionalChain { .. } => None,
         JsExpr::Assign { target, .. } => resolve_expr_alias(target, bundle, frame),
         JsExpr::Call { callee, args } => {
             if let JsExpr::Prop { target, prop } = callee.as_ref() {
@@ -8464,6 +8610,41 @@ fn eval_js_expr_inner(
                 bundle,
                 frame,
             )
+        }
+        JsExpr::OptionalChain { root, steps } => {
+            let mut cur = eval_js_expr_in(root, bundle, frame)?;
+            for st in steps {
+                match st {
+                    JsOptStep::Prop { prop, optional } => {
+                        if *optional && matches!(cur, StateValue::Null) {
+                            return Ok(StateValue::Null);
+                        }
+                        cur = eval_js_expr_in(
+                            &JsExpr::Prop {
+                                target: Box::new(JsExpr::Lit(cur)),
+                                prop: prop.clone(),
+                            },
+                            bundle,
+                            frame,
+                        )?;
+                    }
+                    JsOptStep::Index { index, optional } => {
+                        if *optional && matches!(cur, StateValue::Null) {
+                            return Ok(StateValue::Null);
+                        }
+                        cur = eval_js_expr_in(
+                            &JsExpr::Index {
+                                target: Box::new(JsExpr::Lit(cur)),
+                                index: Box::new(index.clone()),
+                            },
+                            bundle,
+                            frame,
+                        )?;
+                    }
+                    JsOptStep::Call { .. } => return Ok(StateValue::Null),
+                }
+            }
+            Ok(cur)
         }
         JsExpr::Index { target, index } => {
             let tgt = eval_js_expr_in(target, bundle, frame)?;

@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 mod android_dev_server;
 mod config;
+mod conformance_cmd;
 mod deps_cmd;
 mod desktop_shell;
 mod font_sync;

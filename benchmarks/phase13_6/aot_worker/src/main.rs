@@ -387,7 +387,7 @@ fn main() {
                 }
             }
         }
-        let _ = fs::remove_dir_all(&work_dir);
+        if std::env::var("PN_KEEP_WORK").is_err() { let _ = fs::remove_dir_all(&work_dir); }
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
             "{{\"ok\":true,\"binaryExecuted\":true,\"evaluatorExcluded\":true,\"compileAndRunMs\":{:.2},\"jsFns\":{},\"probes\":[{}]}}",
@@ -399,7 +399,7 @@ fn main() {
     }
 
     let run = Command::new(&bin_path).arg(actions_arg).output();
-    let _ = fs::remove_dir_all(&work_dir);
+    if std::env::var("PN_KEEP_WORK").is_err() { let _ = fs::remove_dir_all(&work_dir); }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     match run {

@@ -6920,6 +6920,24 @@ impl<'a> Parser<'a> {
                         )? {
                             if let Some(d) = default_name {
                                 if is_namespace_import {
+                                    let mut ns_obj = BTreeMap::new();
+                                    for (ek, ev) in &loaded.exports {
+                                        match ev {
+                                            JsExportTarget::Function(id)
+                                            | JsExportTarget::ClassCtor(id) => {
+                                                ns_obj.insert(
+                                                    ek.clone(),
+                                                    StateValue::Text(format!("__ping_fn__:{id}")),
+                                                );
+                                            }
+                                            JsExportTarget::Const(v) => {
+                                                ns_obj.insert(ek.clone(), v.clone());
+                                            }
+                                            JsExportTarget::IconSvg(_) => {}
+                                        }
+                                    }
+                                    self.js_const_vars
+                                        .insert(d.clone(), StateValue::Object(ns_obj));
                                     self.js_ns_vars.insert(d, loaded.exports.clone());
                                 } else if let Some(tgt) = loaded.exports.get("default") {
                                     match tgt {
