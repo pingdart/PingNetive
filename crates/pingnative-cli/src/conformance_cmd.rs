@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use pingnative_compiler::{
     compile_tsx_file_for_target_with_semantics, emit_full_app_crate, AppRouteCodegen,
@@ -15,6 +15,7 @@ struct Test262Meta {
     description: String,
     flags: Vec<String>,
     features: Vec<String>,
+    includes: Vec<String>,
     negative_phase: Option<String>,
     negative_type: Option<String>,
 }
@@ -83,6 +84,14 @@ fn parse_frontmatter(src: &str) -> Test262Meta {
                 let f = item.trim();
                 if !f.is_empty() {
                     meta.features.push(f.to_string());
+                }
+            }
+        } else if let Some(v) = trimmed.strip_prefix("includes:") {
+            let inner = v.trim().trim_start_matches('[').trim_end_matches(']');
+            for item in inner.split(',') {
+                let f = item.trim();
+                if !f.is_empty() {
+                    meta.includes.push(f.to_string());
                 }
             }
         } else if trimmed == "negative:" {
@@ -196,7 +205,10 @@ pub fn run_conformance_suite(
     let shared_target_dir = std::env::temp_dir().join("pn_diff_shared_target");
     let crates_dir = repo_root.join("crates");
 
-    for file_path in files {
+    for (idx, file_path) in files.into_iter().enumerate() {
+        if total_discovered > 50 && (idx == 0 || (idx + 1) % 100 == 0) {
+            eprintln!("[conformance] {}/{} ...", idx + 1, total_discovered);
+        }
         let rel = file_path
             .strip_prefix(&tests_root)
             .unwrap_or(&file_path)
@@ -275,17 +287,43 @@ pub fn run_conformance_suite(
             }
         }
 
+        let mut extra_includes = String::new();
+        for inc in &meta.includes {
+            if inc == "sta.js" || inc == "assert.js" {
+                continue;
+            }
+            let mut inc_path = conf_dir.join("harness").join(inc);
+            if !inc_path.is_file() {
+                // Walk up from `tests_root` to find upstream `harness/` directory.
+                let mut cur = tests_root.clone();
+                for _ in 0..6 {
+                    let cand = cur.join("harness").join(inc);
+                    if cand.is_file() {
+                        inc_path = cand;
+                        break;
+                    }
+                    if !cur.pop() {
+                        break;
+                    }
+                }
+            }
+            if let Ok(content) = fs::read_to_string(&inc_path) {
+                extra_includes.push_str(&content);
+                extra_includes.push('\n');
+            }
+        }
+
         let entry_name = if is_module { "entry.mts" } else { "entry.tsx" };
         let entry_path = dir.join(entry_name);
         let composed = if is_raw {
             format!("import {{ useState }} from \"react\";\nfunction probe() {{\n{raw_src}\n}}\nexport default function ConfProbe() {{ const [out] = useState(() => probe()); return <text>{{out}}</text>; }}\n")
         } else if is_module {
             let (imports, body) = split_imports_and_body(&raw_src);
-            format!("import {{ useState }} from \"react\";\n{imports}\nfunction probe() {{\n{sta_js}\n{assert_js}\n{body}\n}}\nexport default function ConfProbe() {{ const [out] = useState(() => probe()); return <text>{{out}}</text>; }}\n")
+            format!("import {{ useState }} from \"react\";\n{imports}\nfunction probe() {{\n{sta_js}\n{assert_js}\n{extra_includes}\n{body}\n}}\nexport default function ConfProbe() {{ const [out] = useState(() => probe()); return <text>{{out}}</text>; }}\n")
         } else if is_strict {
-            format!("import {{ useState }} from \"react\";\nfunction probe() {{\n\"use strict\";\n{sta_js}\n{assert_js}\n{raw_src}\n}}\nexport default function ConfProbe() {{ const [out] = useState(() => probe()); return <text>{{out}}</text>; }}\n")
+            format!("import {{ useState }} from \"react\";\nfunction probe() {{\n\"use strict\";\n{sta_js}\n{assert_js}\n{extra_includes}\n{raw_src}\n}}\nexport default function ConfProbe() {{ const [out] = useState(() => probe()); return <text>{{out}}</text>; }}\n")
         } else {
-            format!("import {{ useState }} from \"react\";\nfunction probe() {{\n{sta_js}\n{assert_js}\n{raw_src}\n}}\nexport default function ConfProbe() {{ const [out] = useState(() => probe()); return <text>{{out}}</text>; }}\n")
+            format!("import {{ useState }} from \"react\";\nfunction probe() {{\n{sta_js}\n{assert_js}\n{extra_includes}\n{raw_src}\n}}\nexport default function ConfProbe() {{ const [out] = useState(() => probe()); return <text>{{out}}</text>; }}\n")
         };
         fs::write(&entry_path, &composed).map_err(|e| e.to_string())?;
 
@@ -328,6 +366,35 @@ pub fn run_conformance_suite(
                 continue;
             }
         };
+
+        if let Err(codegen_err) =
+            pingnative_compiler::js_aot::emit_rust_js_bundle_heap(&ir.js_bundle)
+        {
+            let _ = fs::remove_dir_all(&dir);
+            if meta.negative_phase.as_deref() == Some("parse") {
+                results.push(ConformanceResult {
+                    id: rel,
+                    flags: meta.flags,
+                    features: meta.features,
+                    status: "PASS",
+                    duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    detail: format!(
+                        "Negative parse/codegen error matched: {}",
+                        codegen_err.lines().next().unwrap_or("")
+                    ),
+                });
+            } else {
+                results.push(ConformanceResult {
+                    id: rel,
+                    flags: meta.flags,
+                    features: meta.features,
+                    status: "FAIL",
+                    duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    detail: format!("Codegen error: {codegen_err}"),
+                });
+            }
+            continue;
+        }
 
         let work_dir = dir.join("aot_app");
         emit_full_app_crate(
@@ -397,10 +464,38 @@ fn main() {
         }
 
         let bin_path = shared_target_dir.join("debug/conf_runner");
-        let run = Command::new(&bin_path)
-            .output()
-            .map_err(|e| format!("Failed to run conf_runner: {e}"))?;
+        let mut child = Command::new(&bin_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn conf_runner: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let timed_out = loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break false,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    break true;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break false,
+            }
+        };
+        let run = child
+            .wait_with_output()
+            .map_err(|e| format!("Failed to wait conf_runner: {e}"))?;
         let _ = fs::remove_dir_all(&dir);
+        if timed_out {
+            results.push(ConformanceResult {
+                id: rel,
+                flags: meta.flags,
+                features: meta.features,
+                status: "FAIL",
+                duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                detail: "Runtime timeout (>5s)".into(),
+            });
+            continue;
+        }
 
         let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();

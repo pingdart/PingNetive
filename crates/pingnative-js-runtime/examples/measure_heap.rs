@@ -358,7 +358,9 @@ fn main() {
         }),
     );
     add("new_array", {
-        let mut r = Realm::new();
+        let mut cfg = pingnative_js_runtime::RealmConfig::default();
+        cfg.limits.max_bytes = 1024 * 1024 * 1024;
+        let mut r = Realm::with_config(cfg);
         bench(200_000, || {
             black_box(r.new_array().unwrap());
         })
@@ -382,14 +384,18 @@ fn main() {
         })
     });
     add("array_push (amortized, 1M pushes)", {
-        let mut r = Realm::new();
+        let mut cfg = pingnative_js_runtime::RealmConfig::default();
+        cfg.limits.max_bytes = 1024 * 1024 * 1024;
+        let mut r = Realm::with_config(cfg);
         let a = r.new_array().unwrap();
         bench(200_000, || {
             r.array_push(a, &[black_box(JsValue::Number(1.0))]).unwrap();
         })
     });
     add("push + pop pair", {
-        let mut r = Realm::new();
+        let mut cfg = pingnative_js_runtime::RealmConfig::default();
+        cfg.limits.max_bytes = 1024 * 1024 * 1024;
+        let mut r = Realm::with_config(cfg);
         let a = r.new_array().unwrap();
         bench(1_000_000, || {
             r.array_push(a, &[JsValue::Number(1.0)]).unwrap();
@@ -397,7 +403,9 @@ fn main() {
         })
     });
     add("shift + push pair (100-element array, O(n))", {
-        let mut r = Realm::new();
+        let mut cfg = pingnative_js_runtime::RealmConfig::default();
+        cfg.limits.max_bytes = 1024 * 1024 * 1024;
+        let mut r = Realm::with_config(cfg);
         let a = r
             .new_array_from((0..100).map(f64::from).map(JsValue::Number).collect())
             .unwrap();
@@ -407,7 +415,9 @@ fn main() {
         })
     });
     add("unshift + pop pair (100-element array, O(n))", {
-        let mut r = Realm::new();
+        let mut cfg = pingnative_js_runtime::RealmConfig::default();
+        cfg.limits.max_bytes = 1024 * 1024 * 1024;
+        let mut r = Realm::with_config(cfg);
         let a = r
             .new_array_from((0..100).map(f64::from).map(JsValue::Number).collect())
             .unwrap();
@@ -417,7 +427,9 @@ fn main() {
         })
     });
     add("sparse write at a new index", {
-        let mut r = Realm::new();
+        let mut cfg = pingnative_js_runtime::RealmConfig::default();
+        cfg.limits.max_bytes = 1024 * 1024 * 1024;
+        let mut r = Realm::with_config(cfg);
         let a = r.new_array().unwrap();
         r.put(a, PropKey::Index(5_000_000), JsValue::Number(1.0))
             .unwrap();
@@ -437,33 +449,49 @@ fn main() {
         ("linked list", 1_000_000usize),
         ("binary tree (depth 19)", 1 << 19),
     ] {
-        let mut r = Realm::new();
+        let mut cfg = pingnative_js_runtime::RealmConfig::default();
+        cfg.limits.max_bytes = 1024 * 1024 * 1024;
+        let mut r = Realm::with_config(cfg);
         let (k_next, k_v, k_left, k_right) = (key("next"), key("v"), key("left"), key("right"));
         let before = snapshot();
         let t = Instant::now();
         let ids: Vec<ObjectId> = if label == "linked list" {
             let mut head = r.new_object().unwrap();
+            let head_root =
+                r.add_root(JsValue::Object(head), pingnative_js_runtime::RootKind::Host);
             let mut all = vec![head];
             for i in 1..count {
                 let node = r.new_object().unwrap();
+                let tmp = r.add_root(JsValue::Object(node), pingnative_js_runtime::RootKind::Host);
                 r.put(node, k_next.clone(), JsValue::Object(head)).unwrap();
                 r.put(node, k_v.clone(), JsValue::Number(i as f64)).unwrap();
+                r.update_root(head_root, JsValue::Object(node)).unwrap();
+                r.remove_root(tmp).unwrap();
                 head = node;
                 all.push(node);
             }
             all
         } else {
             let mut all: Vec<ObjectId> = Vec::with_capacity(count);
+            let mut tree_root = None;
             for i in 0..count {
                 let node = r.new_object().unwrap();
-                r.put(node, k_v.clone(), JsValue::Number(i as f64)).unwrap();
-                if i > 0 {
+                if i == 0 {
+                    tree_root = Some(
+                        r.add_root(JsValue::Object(node), pingnative_js_runtime::RootKind::Host),
+                    );
+                } else {
+                    let tmp =
+                        r.add_root(JsValue::Object(node), pingnative_js_runtime::RootKind::Host);
                     let parent = all[(i - 1) / 2];
                     let side = if i % 2 == 1 { &k_left } else { &k_right };
                     r.put(parent, side.clone(), JsValue::Object(node)).unwrap();
+                    r.remove_root(tmp).unwrap();
                 }
+                r.put(node, k_v.clone(), JsValue::Number(i as f64)).unwrap();
                 all.push(node);
             }
+            let _ = tree_root;
             all
         };
         let build = t.elapsed();

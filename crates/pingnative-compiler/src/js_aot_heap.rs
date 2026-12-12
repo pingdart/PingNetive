@@ -3002,6 +3002,11 @@ fn emit_scope_read(chain: &HeapScopeChain, name: &str) -> Result<String, String>
         "Error" | "TypeError" | "RangeError" | "ReferenceError" | "SyntaxError" => Ok(format!(
             "{{ let __ctor = __realm.new_object()?; __realm.set(__ctor, pingnative_js_runtime::property::PropKey::named(\"name\"), pingnative_js_runtime::JsValue::string({name:?}))?; pingnative_js_runtime::JsValue::Object(__ctor) }}"
         )),
+        "Number" => Ok("{ let __num = __realm.new_object()?; \
+            for (__k, __v) in [(\"NaN\", f64::NAN), (\"MAX_VALUE\", f64::MAX), (\"MIN_VALUE\", 5e-324_f64), (\"MAX_SAFE_INTEGER\", 9007199254740991.0_f64), (\"MIN_SAFE_INTEGER\", -9007199254740991.0_f64), (\"POSITIVE_INFINITY\", f64::INFINITY), (\"NEGATIVE_INFINITY\", f64::NEG_INFINITY), (\"EPSILON\", f64::EPSILON)] { \
+                __realm.define_own_property(__num, pingnative_js_runtime::property::PropKey::named(__k), pingnative_js_runtime::property::PropertyDescriptor { value: Some(pingnative_js_runtime::JsValue::Number(__v)), writable: Some(false), enumerable: Some(false), configurable: Some(false), get: None, set: None })?; \
+            } \
+            pingnative_js_runtime::JsValue::Object(__num) }".to_string()),
         _ => Err(format!(
             "PING-E1310: ReferenceError: `{name}` is not defined in heap mode"
         )),
@@ -4113,6 +4118,34 @@ fn emit_heap_expr(expr: &JsExpr, chain: &HeapScopeChain) -> Result<String, Strin
                         "{{ let __a0 = {arg0}; let __msg = match __a0 {{ pingnative_js_runtime::JsValue::Undefined => String::new(), ref __v => __ping_heap_to_string(__v)?.to_string_lossy() }}; match __realm.throw_error({kind_expr}, &__msg) {{ pingnative_js_runtime::Abrupt::Throw(__eo) => __eo, _ => pingnative_js_runtime::JsValue::Undefined }} }}"
                     ))
                 }
+                "Array" => {
+                    if args.is_empty() {
+                        Ok("pingnative_js_runtime::JsValue::Object(__realm.new_array()?)".to_string())
+                    } else if args.len() == 1 {
+                        Ok(format!(
+                            "{{ let __a0 = {arg0}; match __a0 {{ \
+                                pingnative_js_runtime::JsValue::Number(__n) => {{ \
+                                    if !__n.is_finite() || __n < 0.0 || __n.fract() != 0.0 || __n > (u32::MAX as f64) {{ \
+                                        return Err(__realm.throw_range_error(\"Invalid array length\")); \
+                                    }} \
+                                    let __arr = __realm.new_array()?; \
+                                    __realm.array_set_length_u32(__arr, __n as u32)?; \
+                                    pingnative_js_runtime::JsValue::Object(__arr) \
+                                }} \
+                                __other => pingnative_js_runtime::JsValue::Object(__realm.new_array_from(vec![__other])?), \
+                            }} }}"
+                        ))
+                    } else {
+                        let arg_codes: Vec<String> = args
+                            .iter()
+                            .map(|a| emit_heap_expr(a, chain))
+                            .collect::<Result<_, _>>()?;
+                        Ok(format!(
+                            "pingnative_js_runtime::JsValue::Object(__realm.new_array_from(vec![{}])?)",
+                            arg_codes.join(", ")
+                        ))
+                    }
+                }
                 "Map" => {
                     if args.is_empty() {
                         Ok("pingnative_js_runtime::JsValue::Object(__realm.new_map()?)".to_string())
@@ -4342,6 +4375,31 @@ fn emit_heap_call(
                 Ok(format!(
                     "{{ let __a = {a}; pingnative_js_runtime::JsValue::Number(__ping_heap_to_number_realm(__realm, &__a)?) }}"
                 ))
+            }
+            "Array" => {
+                if arg_codes.is_empty() {
+                    Ok("pingnative_js_runtime::JsValue::Object(__realm.new_array()?)".to_string())
+                } else if arg_codes.len() == 1 {
+                    let a0 = &arg_codes[0];
+                    Ok(format!(
+                        "{{ let __a0 = {a0}; match __a0 {{ \
+                            pingnative_js_runtime::JsValue::Number(__n) => {{ \
+                                if !__n.is_finite() || __n < 0.0 || __n.fract() != 0.0 || __n > (u32::MAX as f64) {{ \
+                                    return Err(__realm.throw_range_error(\"Invalid array length\")); \
+                                }} \
+                                let __arr = __realm.new_array()?; \
+                                __realm.array_set_length_u32(__arr, __n as u32)?; \
+                                pingnative_js_runtime::JsValue::Object(__arr) \
+                            }} \
+                            __other => pingnative_js_runtime::JsValue::Object(__realm.new_array_from(vec![__other])?), \
+                        }} }}"
+                    ))
+                } else {
+                    Ok(format!(
+                        "pingnative_js_runtime::JsValue::Object(__realm.new_array_from(vec![{}])?)",
+                        arg_codes.join(", ")
+                    ))
+                }
             }
             "Boolean" => {
                 let a = arg_codes

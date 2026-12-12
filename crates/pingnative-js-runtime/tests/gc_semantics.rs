@@ -581,3 +581,58 @@ fn deterministic_randomized_heap_graphs_preserve_reachable_and_reclaim_unreachab
         }
     }
 }
+
+#[test]
+fn proxy_module_env_and_rooted_construction_under_gc_pressure() {
+    let mut realm = Realm::new();
+    let baseline = realm.stats().live_objects;
+
+    // 1. Proxy keeps target and handler alive while rooted; all three reclaim when unrooted.
+    let target = realm.new_object().unwrap();
+    let t_root = realm.root_object(target, RootKind::Host);
+    let handler = realm.new_object().unwrap();
+    let h_root = realm.root_object(handler, RootKind::Host);
+    let proxy = realm.new_proxy(target, handler).unwrap();
+    let p_root = realm.root_object(proxy, RootKind::Host);
+    realm.remove_root(t_root).unwrap();
+    realm.remove_root(h_root).unwrap();
+
+    // 2. Module env intrinsic root preserves live module bindings across GC.
+    let mod_obj = realm.new_object().unwrap();
+    let mod_env = realm.intrinsics().module_env;
+    realm
+        .put(mod_env, k("live"), JsValue::Object(mod_obj))
+        .unwrap();
+
+    let r1 = realm.collect_garbage().unwrap();
+    assert!(realm.heap().contains(proxy));
+    assert!(realm.heap().contains(target));
+    assert!(realm.heap().contains(handler));
+    assert!(realm.heap().contains(mod_obj));
+    assert_eq!(r1.live_objects, baseline + 4);
+
+    // 3. Rooted linked-list construction under default automatic GC pressure (5,000 nodes).
+    let mut head = realm.new_object().unwrap();
+    let head_root = realm.root_object(head, RootKind::Host);
+    for i in 1..5_000 {
+        let node = realm.new_object().unwrap();
+        let tmp = realm.root_object(node, RootKind::Host);
+        realm.put(node, k("next"), JsValue::Object(head)).unwrap();
+        realm.put(node, k("v"), JsValue::Number(i as f64)).unwrap();
+        realm.update_root(head_root, JsValue::Object(node)).unwrap();
+        realm.remove_root(tmp).unwrap();
+        head = node;
+    }
+    let r2 = realm.collect_garbage().unwrap();
+    assert_eq!(r2.live_objects, baseline + 4 + 5_000);
+
+    // Unroot proxy & linked list; only module_env binding remains live.
+    realm.remove_root(p_root).unwrap();
+    realm.remove_root(head_root).unwrap();
+    let r3 = realm.collect_garbage().unwrap();
+    assert!(!realm.heap().contains(proxy));
+    assert!(!realm.heap().contains(target));
+    assert!(!realm.heap().contains(handler));
+    assert!(realm.heap().contains(mod_obj));
+    assert_eq!(r3.live_objects, baseline + 1);
+}

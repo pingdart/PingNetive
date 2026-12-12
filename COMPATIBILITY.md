@@ -6,7 +6,7 @@
 
 | Platform | Differential Pass (`211`) | Fail | Unverified | Conformance (`25` discovered / `24` selected) | Notes |
 | --- | --- | --- | --- | --- | --- |
-| **macOS (`darwin-arm64`)** | **211** | **0** | **0** | **24 PASS, 0 FAIL, 1 UNSUPPORTED_FEATURE (`eval`)** | Verified via `pingnative test --suite differential` & `--suite conformance` (`tests/conformance/report_macos.json`); upstream `tc39/test262@a0d14da` `types/number` sample: `19/21 PASS` (`report_upstream_sample.json`). |
+| **macOS (`darwin-arm64`)** | **211** | **0** | **0** | **24 PASS, 0 FAIL, 1 UNSUPPORTED_FEATURE (`eval`)** | Verified via `pingnative test --suite differential` & `--suite conformance` (`tests/conformance/report_macos.json`); upstream `tc39/test262@a0d14da` `types/number` (`21/21 PASS`, `report_upstream_sample.json`) & 1,145-test sample (`430 PASS, 696 FAIL, 19 UNSUPPORTED_FEATURE`, `report_upstream_1000.json`). |
 | **Windows (`x64`)** | 0 | 0 | 211 | `UNVERIFIED_ON_HOST` | Requires `windows-latest` CI runner in `.github/workflows/native-parity.yml` (`gh` CLI unavailable locally). |
 | **Linux (`x64`)** | 0 | 0 | 211 | `UNVERIFIED_ON_HOST` | Requires `ubuntu-latest` CI runner in `.github/workflows/native-parity.yml` (`gh` CLI unavailable locally). |
 | **Android (`arm64-v8a` / `x86_64`)** | 0 | 0 | 211 | `UNVERIFIED_ON_HOST` | `aarch64-linux-android` Rust target not installed on this host. |
